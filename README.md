@@ -1,0 +1,76 @@
+# OwO Print
+
+[![Apple Silicon M-Series](https://img.shields.io/badge/Apple_Silicon-M--Series_(arm64)-C8A86B?style=flat-square&labelColor=17191D)](.owo-spec/policies/apple-silicon-performance.md)
+[![100% FOSS — Apache-2.0](https://img.shields.io/badge/100%25_FOSS-Apache--2.0-56D364?style=flat-square&labelColor=17191D)](LICENSE)
+[![LAN-Only Peripheral](https://img.shields.io/badge/Network-LAN--Only_(RFC_1918)-39C5CF?style=flat-square&labelColor=17191D)](.owo-spec/products/owo-print.md)
+[![Security-to-a-Fault](https://img.shields.io/badge/Security-Fail_Closed-7C5CFF?style=flat-square&labelColor=17191D)](.owo-spec/policies/security.md)
+
+100% local, LAN-only 3D printer control, headless slicing wrapper (`OrcaSlicer` / `BambuStudio` CLI), live bed camera/telemetry WebView (`owo ui print`), and Pillar 5 MCP server (`owo_print_*`) built exclusively for **Apple Silicon M-series Macs** (`aarch64-apple-darwin`) — Layer 2 of **[The OwO Line](https://constdecimalserrno.dev/owo/)**.
+
+> Works with any CLI or MCP coding agent - Claude Code, Codex, Antigravity, OpenCode, Goose, Aider, or your own shell scripts. Free and open source forever, zero telemetry, zero Bambu Cloud, zero vendor lock-in.
+
+**Built exclusively for Apple Silicon M-series Macs (`M1`-`M4+`):** `OwO Print` targets **Bambu Lab H2C (Vortek multi-hotend)** in **LAN Only + Developer Mode** (extensible to other Bambu Lab and Klipper printers via `PrinterBackend`), enforces a fail-closed **RFC 1918 / link-local LAN-only boundary** (zero internet, zero cloud, public IPs rejected fail-closed), keeps Bambu Access Codes strictly in macOS Keychain (`WhenUnlockedThisDeviceOnly`), and gates every physical printer action (`start_print`, `set_temps`, `stop_print`, `send_gcode`) behind a 1-click human **Micro-Approval Card** showing the live bed camera frame, temperatures, and Vortek/AMS filament mapping.
+
+## The OwO Line
+
+Every tool in **[The OwO Line](https://constdecimalserrno.dev/owo/)** works standalone with zero lock-in and shares one visual language, charter, and security contract.
+
+| Layer | Product(s) | Repository | What it does |
+|---|---|---|---|
+| **Common Hub** | **OwO Spec** | [`OwO-Workshop/owo-spec`](https://github.com/OwO-Workshop/owo-spec) | Master charter, security & Apple Silicon policies, product design docs, JSON Schemas (`schemas/v1/`), Brand Kit, tokens, shared `themes/`, local WebView `ui-kit/` |
+| **Layer 0** | **OwO Harness & OwO Monitor** | [`OwO-Workshop/owo-harness`](https://github.com/OwO-Workshop/owo-harness) | Agent-agnostic pull-only rules, skills, guides, status line, browser control panel, and native Apple Silicon Rust TUI keep-awake dashboard |
+| **Layer 1 (Control)** | **OwO Control**, `owo` CLI, `owo ui` & `owo mcp` | [`OwO-Workshop/owo-control`](https://github.com/OwO-Workshop/owo-control) | Unified `owo` CLI, on-demand local WebView server (`owo ui <product>`), `owo-config-core`, standalone zero-network `owo mcp` router, `owo-hw-broker`, and 3-zone verified installer |
+| **Layer 1 (Cockpit)** | **OwO Mux & OwO Buddy** | [`OwO-Workshop/owo-mux`](https://github.com/OwO-Workshop/owo-mux) | Native Apple Silicon Rust/GPUI Metal Agent Cockpit + generic terminal-space `WKWebView` host (`owo-ui://` `AF_UNIX`, 0 TCP ports) |
+| **Layer 1 (Voice)** | **OwO Speak** | [`OwO-Workshop/owo-speak`](https://github.com/OwO-Workshop/owo-speak) | Native Apple Silicon zero-network local dictation (`Fn` floating Metal pill) and encrypted `.owoe` raw meeting transcription |
+| **Layer 2 (Hardware)** | **OwO Terminal, OwO Pad, OwO Studio & OwO Helper** | [`OwO-Workshop/owo-hardware`](https://github.com/OwO-Workshop/owo-hardware) | 100% FOSS (`build123d` + `KiCad 10` + `Blender 5.2.1 LTS`) CNC aluminum/brass AMOLED/audio companion (`ESP32-S3`), snap-on 3-key hot-swap keypad (`RP2040`/QMK), Hardware Studio, and macOS hotkey daemon |
+| **Layer 2 (Fabrication)** | **OwO Print** *(this repo)* | **[`OwO-Workshop/owo-print`](https://github.com/OwO-Workshop/owo-print)** | **100% local, LAN-only 3D printer control, headless slicing wrapper (`OrcaSlicer`/`BambuStudio` CLI), live bed camera/telemetry WebView (`owo ui print`), and Pillar 5 MCP (`owo_print_*`)** |
+| **Distribution** | **Homebrew Tap** | [`OwO-Workshop/homebrew-tap`](https://github.com/OwO-Workshop/homebrew-tap) | À-la-carte Apple Silicon (`aarch64-apple-darwin`) Homebrew casks & formulae (`brew tap OwO-Workshop/tap`) with zero forced transitive installs |
+
+## Bambu Lab H2C LAN-Only + Developer Mode Quickstart
+
+1. **Enable LAN Only + Developer Mode on your H2C:**
+   - On the printer touchscreen: `Settings` -> `Network` -> enable **LAN Only Mode**, then enable **Developer Mode**.
+   - Note the printer's **LAN IP** (for example `192.168.1.50`), **Serial Number**, and **Access Code**.
+2. **Store non-secret profile metadata in `~/.config/owo/print.toml` (`0600`):**
+   ```toml
+   schema_version = 1
+   default_printer = "h2c-desk"
+
+   [slicer]
+   backend = "orca-slicer"
+
+   [printers.h2c-desk]
+   label = "Bambu Lab H2C"
+   lan_ip = "192.168.1.50"
+   serial = "01P00A000000001"
+   model = "bambu-h2c"
+   backend = "bambu-lan"
+   developer_mode = true
+   vortek_hotends = 6
+   ams_units = 1
+   ```
+   *(Never put your Access Code in `print.toml` — `schemas/v1/print.schema.json` rejects secret keys fail-closed. Access Codes live strictly in macOS Keychain with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`.)*
+3. **Build and verify locally on Apple Silicon:**
+   ```bash
+   ./scripts/ci.sh
+   cargo run --locked -p owo-print-cli -- --help
+   cargo run --locked -p owo-print-cli -- validate-ip 192.168.1.50
+   ```
+
+## Workspace Layout
+
+- `crates/owo-print-core` — pure-Rust domain primitives (`LanIpValidator`, `LanPrinterIp`, `PrinterId`, and upcoming `PrinterBackend` / `SlicerBackend` / Physical Safety Gate contracts).
+- `crates/owo-print-cli` — native Apple Silicon `owo-print` CLI skeleton (`--version`, `--help`, IP/ID validation helpers; upcoming `owo-printd` LAN daemon and `owo-print mcp` stdio bridge).
+- `.owo-spec/` — read-only synced mirror of [`OwO-Workshop/owo-spec`](https://github.com/OwO-Workshop/owo-spec) verified in CI (`check-owo-spec.yml`). See [`.owo-spec/products/owo-print.md`](.owo-spec/products/owo-print.md) for the complete product design document.
+
+## Security & Physical Safety Guarantees
+
+- **Strict RFC 1918 / Link-Local LAN-Only Boundary:** Only pinned IPv4 literals in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, or `169.254.0.0/16` are accepted. Public IPs, loopback (`127.0.0.0/8`, `::1`), CGNAT, and DNS hostnames fail closed before any socket is created.
+- **Pillar 5 Physical Safety Gate:** Read/slice/camera inspection runs directly via `owo_print_*` MCP; `start_print`, `set_temps`, `stop_print`, and `send_gcode` **always** resolve to `prompt-user`, staging a 1-click human Micro-Approval Card showing the live bed camera frame, current/target temps, and Vortek/AMS filament mapping.
+- **Zero `.unwrap()` / `.expect()` / `panic!()`:** Denied across all workspace and test targets in `Cargo.toml`.
+
+## Licensing & Trademarks
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (verbatim 201-line official text). No CLA (`Inbound = Outbound`) — see [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [TRADEMARK.md](TRADEMARK.md).
+
+**Non-affiliation notice:** The OwO Line (`OwO Print`, `OwO Mux`, `OwO Speak`, `OwO Control`, `OwO Terminal`, `OwO Pad`, `OwO Studio`, `OwO Helper`, `OwO Harness`, `OwO Monitor`) is an independent open-source project by [`constdecimalserrno`](https://constdecimalserrno.dev/). It is **not affiliated with, endorsed by, or sponsored by OWO / OWO Game (Boreal Technology S.L.)**, maker of wearable haptic gaming vests, nor by **Bambu Lab**, **OrcaSlicer**, **Klipper**, Anthropic, OpenAI, or Google.

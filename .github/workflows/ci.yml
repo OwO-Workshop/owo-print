@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (Apple Silicon macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans
+      - name: Run CI checks (License, ADR-0002, fmt, clippy, test)
+        run: /bin/bash ./scripts/ci.sh
+      - name: Verify arm64 release binary
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bins
+          BIN="target/release/owo-print"
+          file "$BIN"
+          file "$BIN" | grep -q "arm64"
+          "$BIN" --version
+          "$BIN" --help

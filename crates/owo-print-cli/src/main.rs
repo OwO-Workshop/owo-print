@@ -1,0 +1,113 @@
+use std::env;
+use std::process::ExitCode;
+
+use owo_print_core::{LanIpValidator, PrinterId};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const HELP_TEXT: &str = "\
+owo-print — 100% local, LAN-only 3D printer CLI for Apple Silicon Macs (The OwO Line)
+
+USAGE:
+  owo-print [OPTIONS] [COMMAND]
+
+OPTIONS:
+  -h, --help                 Show this help message
+  -V, --version              Show version information
+
+COMMANDS:
+  validate-ip <IPV4>         Validate a pinned RFC 1918 / link-local LAN printer IP
+  validate-id <PRINTER_ID>   Validate a canonical printer profile ID
+";
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommandOutput {
+    Ok(String),
+    Err(String),
+}
+
+fn run_args<I, S>(args: I) -> CommandOutput
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let tail = collected.get(1..).unwrap_or(&[]);
+
+    match tail {
+        [] => CommandOutput::Ok(HELP_TEXT.to_owned()),
+        [flag] if flag == "-h" || flag == "--help" => CommandOutput::Ok(HELP_TEXT.to_owned()),
+        [flag] if flag == "-V" || flag == "--version" => {
+            CommandOutput::Ok(format!("owo-print {VERSION}\n"))
+        }
+        [cmd, value] if cmd == "validate-ip" => match LanIpValidator::parse(value) {
+            Ok(ip) => CommandOutput::Ok(format!("OK: {ip} is a valid LAN-only printer IP\n")),
+            Err(err) => CommandOutput::Err(format!("error: {err}\n")),
+        },
+        [cmd, value] if cmd == "validate-id" => match PrinterId::parse(value) {
+            Ok(id) => CommandOutput::Ok(format!("OK: {id} is a valid printer ID\n")),
+            Err(err) => CommandOutput::Err(format!("error: {err}\n")),
+        },
+        _ => CommandOutput::Err(
+            "error: unrecognized arguments (run `owo-print --help`)\n".to_owned(),
+        ),
+    }
+}
+
+fn main() -> ExitCode {
+    match run_args(env::args()) {
+        CommandOutput::Ok(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        CommandOutput::Err(err) => {
+            eprint!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prints_version_and_help() {
+        assert_eq!(
+            run_args(["owo-print", "--version"]),
+            CommandOutput::Ok(format!("owo-print {VERSION}\n"))
+        );
+        assert_eq!(
+            run_args(["owo-print", "-V"]),
+            CommandOutput::Ok(format!("owo-print {VERSION}\n"))
+        );
+        assert_eq!(
+            run_args(["owo-print", "--help"]),
+            CommandOutput::Ok(HELP_TEXT.to_owned())
+        );
+        assert_eq!(
+            run_args(["owo-print"]),
+            CommandOutput::Ok(HELP_TEXT.to_owned())
+        );
+    }
+
+    #[test]
+    fn validates_lan_ip_and_printer_id_via_cli() {
+        assert_eq!(
+            run_args(["owo-print", "validate-ip", "192.168.1.50"]),
+            CommandOutput::Ok("OK: 192.168.1.50 is a valid LAN-only printer IP\n".to_owned())
+        );
+        assert!(matches!(
+            run_args(["owo-print", "validate-ip", "8.8.8.8"]),
+            CommandOutput::Err(_)
+        ));
+        assert_eq!(
+            run_args(["owo-print", "validate-id", "h2c-desk"]),
+            CommandOutput::Ok("OK: h2c-desk is a valid printer ID\n".to_owned())
+        );
+        assert!(matches!(
+            run_args(["owo-print", "validate-id", "../bad"]),
+            CommandOutput::Err(_)
+        ));
+    }
+}

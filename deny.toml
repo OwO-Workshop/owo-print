@@ -1,0 +1,46 @@
+# cargo-deny configuration for OwO Print (OwO-Workshop/owo-print)
+# Enforces LAN-only peripheral discipline (.owo-spec/products/owo-print.md)
+# and OSI-permissive licensing across all workspace crates.
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Ban general internet HTTP/cloud client crates so OwO Print stays strictly LAN-only.
+deny = [
+    { crate = "reqwest", reason = "LAN-only policy: general internet HTTP clients are banned" },
+    { crate = "ureq", reason = "LAN-only policy: general internet HTTP clients are banned" },
+    { crate = "curl", reason = "LAN-only policy: libcurl bindings are banned" },
+    { crate = "curl-sys", reason = "LAN-only policy: libcurl bindings are banned" },
+    { crate = "surf", reason = "LAN-only policy: general internet HTTP clients are banned" },
+    { crate = "isahc", reason = "LAN-only policy: general internet HTTP clients are banned" },
+    { crate = "attohttpc", reason = "LAN-only policy: general internet HTTP clients are banned" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
