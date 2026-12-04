@@ -9,21 +9,23 @@ pub mod camera;
 pub mod ftps;
 pub mod mqtt;
 pub mod tls;
+mod transport;
 
 pub use camera::{
     BAMBU_CAMERA_USERNAME, BAMBU_LEGACY_CAMERA_PORT, BAMBU_RTSPS_PORT, BambuCameraConfig,
-    BambuCameraStreamer, DEFAULT_CAMERA_CHANNEL_CAPACITY, H264RtpDepacketizer, JPEG_EOI, JPEG_SOI,
-    LEGACY_AUTH_COMMAND, LEGACY_AUTH_MAGIC, LEGACY_AUTH_PACKET_LEN, LEGACY_FRAME_HEADER_LEN,
-    LegacyAuthPacket, LegacyFrameHeader, MAX_FRAME_BYTES, RTSPS_STREAM_PATH,
-    ResolvedCameraProtocol, RtspsDecoderMode, RtspsSdpInfo, RtspsVideoCodec,
-    build_ffmpeg_videotoolbox_args, build_legacy_auth_packet, parse_legacy_frame_header,
-    parse_sdp_video_track, read_legacy_frame, resolve_camera_protocol, validate_jpeg_frame,
+    BambuCameraStreamer, DEFAULT_CAMERA_CHANNEL_CAPACITY, H264RtpDepacketizer, HevcRtpDepacketizer,
+    JPEG_EOI, JPEG_SOI, JpegStreamExtractor, LEGACY_AUTH_COMMAND, LEGACY_AUTH_MAGIC,
+    LEGACY_AUTH_PACKET_LEN, LEGACY_FRAME_HEADER_LEN, LegacyAuthPacket, LegacyFrameHeader,
+    MAX_FRAME_BYTES, MIN_JPEG_BYTES, RTSPS_STREAM_PATH, ResolvedCameraProtocol, RtspsDecoderMode,
+    RtspsSdpInfo, RtspsVideoCodec, build_ffmpeg_videotoolbox_args, build_legacy_auth_packet,
+    parse_legacy_frame_header, parse_sdp_video_track, read_legacy_frame, resolve_camera_protocol,
+    validate_jpeg_frame,
 };
 pub use ftps::{
     BAMBU_FTPS_PORT, BAMBU_FTPS_USERNAME, BambuFtpsConfig, BambuFtpsUploader, DEFAULT_PLATE_INDEX,
-    FTPS_IO_TIMEOUT_SECS, FTPS_UPLOAD_CHUNK_BYTES, ResolvedUploadTarget, Validated3mfMeta,
-    parse_pasv_response, resolve_upload_paths, sanitize_remote_dir, sanitize_remote_filename,
-    validate_3mf_bytes, validate_3mf_file,
+    FTPS_IO_TIMEOUT_SECS, FTPS_UPLOAD_CHUNK_BYTES, MAX_REMOTE_SEGMENT_LEN, ResolvedUploadTarget,
+    Validated3mfMeta, parse_pasv_response, resolve_upload_paths, sanitize_remote_dir,
+    sanitize_remote_filename, validate_3mf_bytes, validate_3mf_file,
 };
 
 pub use mqtt::client::{BambuMqttClient, BambuMqttConfig, MqttSessionError};

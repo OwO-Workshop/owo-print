@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! H2C / H2D / X1 local RTSPS (`:322`) TCP-interleaved TLS demuxer and Apple Silicon
-//! `VideoToolbox` piped hardware decoder with strict Access Code hygiene (zero credentials
-//! in URLs, error strings, logs, or subprocess argv).
+//! H2C / H2D / X1 local RTSPS (`:322`) TCP-interleaved TLS demuxer (RFC 2326, RFC 6184 H.264,
+//! RFC 7798 HEVC) and Apple Silicon `VideoToolbox` piped hardware decoder with strict Access Code
+//! hygiene (zero credentials in URLs, error strings, logs, or subprocess argv).
 
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use owo_print_core::{AccessCode, CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError};
@@ -20,14 +20,19 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
-use crate::camera::legacy_6000::{JPEG_EOI, JPEG_SOI};
+use crate::camera::legacy_6000::JPEG_SOI;
 use crate::camera::{
-    BAMBU_CAMERA_USERNAME, BambuCameraConfig, RtspsDecoderMode, current_timestamp_ms,
+    BAMBU_CAMERA_USERNAME, BambuCameraConfig, CAMERA_SHUTDOWN_TIMEOUT_SECS, RtspsDecoderMode,
+    current_timestamp_ms,
 };
 use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config};
+use crate::transport::{map_tls_error, read_bounded_utf8_line};
 
 /// Canonical Bambu Lab H2C / H2D / X1 RTSPS live stream path.
 pub const RTSPS_STREAM_PATH: &str = "/streaming/live/1";
+
+/// Standard RTSP success status code (`200 OK`).
+const RTSP_STATUS_OK: u16 = 200;
 
 /// Maximum byte length of a single RTSP response header line.
 const RTSP_MAX_LINE_BYTES: usize = 4096;
@@ -38,10 +43,16 @@ const RTSP_MAX_HEADER_LINES: usize = 64;
 /// Maximum SDP body size accepted from RTSP `DESCRIBE` (64 KiB).
 const RTSP_MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Maximum consecutive non-`$` lines skipped in the interleaved demuxer before failing closed.
+const RTSP_MAX_SKIPPED_TEXT_LINES: usize = 64;
+
 /// Minimum RFC 3550 RTP fixed header length in bytes.
 const RTP_MIN_HEADER_LEN: usize = 12;
 
-/// RFC 6184 H.264 Annex-B 4-byte start code.
+/// Expected RFC 3550 RTP protocol version.
+const RTP_VERSION_2: u8 = 2;
+
+/// Annex-B 4-byte NAL start code (`00 00 00 01`).
 const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
 /// RFC 6184 H.264 NAL unit type for STAP-A aggregation packets.
@@ -49,6 +60,12 @@ const H264_NAL_STAP_A: u8 = 24;
 
 /// RFC 6184 H.264 NAL unit type for FU-A fragmentation units.
 const H264_NAL_FU_A: u8 = 28;
+
+/// RFC 7798 HEVC NAL unit type for Aggregation Packets (AP).
+const HEVC_NAL_AP: u8 = 48;
+
+/// RFC 7798 HEVC NAL unit type for Fragmentation Units (FU).
+const HEVC_NAL_FU: u8 = 49;
 
 /// Default RTP interleaved channel index negotiated via `interleaved=0-1`.
 const DEFAULT_RTP_INTERLEAVED_CHANNEL: u8 = 0;
@@ -61,6 +78,15 @@ const DECODER_STDOUT_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Default `ffmpeg` binary name looked up in `PATH` under `RtspsDecoderMode::AutoVideoToolbox`.
 const DEFAULT_FFMPEG_BIN: &str = "ffmpeg";
+
+/// JPEG marker byte constants used by `JpegStreamExtractor`.
+const JPEG_MARKER_PREFIX: u8 = 0xFF;
+const JPEG_MARKER_SOI_LO: u8 = 0xD8;
+const JPEG_MARKER_EOI_LO: u8 = 0xD9;
+const JPEG_MARKER_SOS_LO: u8 = 0xDA;
+const JPEG_MARKER_RST0_LO: u8 = 0xD0;
+const JPEG_MARKER_RST7_LO: u8 = 0xD7;
+const JPEG_MARKER_TEM_LO: u8 = 0x01;
 
 /// Video codec announced in the RTSPS `DESCRIBE` SDP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,14 +125,18 @@ pub fn build_ffmpeg_videotoolbox_args(codec: RtspsVideoCodec) -> Vec<&'static st
         "image2pipe",
         "-vcodec",
         "mjpeg",
+        "-pix_fmt",
+        "yuvj420p",
+        "-strict",
+        "-1",
         "-q:v",
         "5",
         "pipe:1",
     ]
 }
 
-/// Parses an RTSP `DESCRIBE` SDP payload for the video track control URI, codec, and H.264
-/// `sprop-parameter-sets` SPS/PPS NAL units.
+/// Parses an RTSP `DESCRIBE` SDP payload for the video track control URI, codec, and H.264/HEVC
+/// parameter-set NAL units (`sprop-parameter-sets`, `sprop-vps`, `sprop-sps`, `sprop-pps`).
 pub fn parse_sdp_video_track(sdp: &str, base_url: &str) -> Result<RtspsSdpInfo, PrintError> {
     let mut in_video_section = false;
     let mut saw_video_section = false;
@@ -139,19 +169,25 @@ pub fn parse_sdp_video_track(sdp: &str, base_url: &str) -> Result<RtspsSdpInfo, 
                 track_control = Some(trimmed.to_owned());
             }
         } else if let Some(fmtp) = line.strip_prefix("a=fmtp:") {
-            for param in fmtp.split(';') {
-                let cleaned = param
-                    .trim()
-                    .split_once(' ')
-                    .map_or(param.trim(), |(_, rhs)| rhs.trim());
-                if let Some(sprop) = cleaned.strip_prefix("sprop-parameter-sets=") {
+            let params_str = fmtp
+                .trim()
+                .split_once(' ')
+                .map_or(fmtp.trim(), |(_, rest)| rest.trim());
+            for param in params_str.split(';') {
+                let item = param.trim();
+                let sprop_list = item
+                    .strip_prefix("sprop-parameter-sets=")
+                    .or_else(|| item.strip_prefix("sprop-vps="))
+                    .or_else(|| item.strip_prefix("sprop-sps="))
+                    .or_else(|| item.strip_prefix("sprop-pps="));
+                if let Some(sprop) = sprop_list {
                     for b64_nal in sprop.split(',') {
                         let trimmed = b64_nal.trim();
-                        if !trimmed.is_empty()
-                            && let Ok(decoded) = base64_decode(trimmed)
-                            && !decoded.is_empty()
-                        {
-                            sprop_nalus.push(decoded);
+                        if !trimmed.is_empty() {
+                            let decoded = base64_decode(trimmed)?;
+                            if !decoded.is_empty() {
+                                sprop_nalus.push(decoded);
+                            }
                         }
                     }
                 }
@@ -165,30 +201,174 @@ pub fn parse_sdp_video_track(sdp: &str, base_url: &str) -> Result<RtspsSdpInfo, 
         ));
     }
 
-    let control_uri = match track_control {
-        Some(ctrl) if ctrl.starts_with("rtsps://") || ctrl.starts_with("rtsp://") => {
-            // Only accept an absolute control URI if it stays on the exact same base URL prefix.
-            if ctrl.starts_with(base_url) {
-                ctrl
-            } else {
-                return Err(PrintError::NonLanAddressRejected(
-                    "RTSPS SDP a=control redirected outside the pinned printer stream URL"
-                        .to_owned(),
-                ));
-            }
-        }
-        Some(rel) => {
-            let trimmed_base = base_url.trim_end_matches('/');
-            let trimmed_rel = rel.trim_start_matches('/');
-            format!("{trimmed_base}/{trimmed_rel}")
-        }
-        None => base_url.to_owned(),
-    };
+    let control_uri = resolve_sdp_control_uri(track_control.as_deref(), base_url)?;
 
     Ok(RtspsSdpInfo {
         control_uri,
         codec,
         sprop_nalus,
+    })
+}
+
+fn resolve_sdp_control_uri(
+    track_control: Option<&str>,
+    base_url: &str,
+) -> Result<String, PrintError> {
+    let Some(ctrl) = track_control else {
+        return Ok(base_url.to_owned());
+    };
+
+    if ctrl
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(PrintError::ProtocolError(
+            "RTSPS SDP a=control contains invalid whitespace or control characters".to_owned(),
+        ));
+    }
+
+    let (base_authority, base_host_only) = parse_base_rtsp_authority(base_url)?;
+
+    if let Some((scheme, rest)) = ctrl.split_once("://") {
+        if !(scheme.eq_ignore_ascii_case("rtsps") || scheme.eq_ignore_ascii_case("rtsp")) {
+            return Err(PrintError::NonLanAddressRejected(format!(
+                "RTSPS SDP a=control used disallowed scheme '{scheme}'"
+            )));
+        }
+
+        let (ctrl_authority, ctrl_path) = match rest.find(['/', '?']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+
+        // Block userinfo/authority spoofing (`@`) and verify authority matches pinned printer IP[:port].
+        let authority_matches = !ctrl_authority.contains('@')
+            && (ctrl_authority == base_authority
+                || (base_authority.ends_with(":322") && ctrl_authority == base_host_only));
+        if !authority_matches {
+            return Err(PrintError::NonLanAddressRejected(
+                "RTSPS SDP a=control redirected outside the pinned printer authority".to_owned(),
+            ));
+        }
+
+        // Preserve pinned rtsps://<authority> while keeping the printer's relative track path.
+        return Ok(format!("rtsps://{base_authority}{ctrl_path}"));
+    }
+
+    // Reject ambiguous `scheme:...` values (e.g. `javascript:` or `file:`) before a `/`.
+    if let Some(colon_idx) = ctrl.find(':') {
+        let slash_idx = ctrl.find('/').unwrap_or(ctrl.len());
+        if colon_idx < slash_idx {
+            return Err(PrintError::NonLanAddressRejected(
+                "RTSPS SDP a=control contains an unexpected URI scheme".to_owned(),
+            ));
+        }
+    }
+
+    if ctrl.starts_with('/') {
+        Ok(format!("rtsps://{base_authority}{ctrl}"))
+    } else {
+        let trimmed_base = base_url.trim_end_matches('/');
+        Ok(format!("{trimmed_base}/{ctrl}"))
+    }
+}
+
+fn parse_base_rtsp_authority(base_url: &str) -> Result<(&str, &str), PrintError> {
+    let rest = base_url.strip_prefix("rtsps://").ok_or_else(|| {
+        PrintError::ProtocolError("RTSPS base_url must start with 'rtsps://'".to_owned())
+    })?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty() {
+        return Err(PrintError::ProtocolError(
+            "RTSPS base_url missing host authority".to_owned(),
+        ));
+    }
+    let host_only = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host);
+    Ok((authority, host_only))
+}
+
+struct ParsedRtpPacket<'a> {
+    marker: bool,
+    timestamp: u32,
+    payload: &'a [u8],
+}
+
+fn parse_rtp_packet(rtp_packet: &[u8]) -> Result<ParsedRtpPacket<'_>, PrintError> {
+    if rtp_packet.len() < RTP_MIN_HEADER_LEN {
+        return Err(PrintError::ProtocolError(format!(
+            "RTP packet shorter than {RTP_MIN_HEADER_LEN}-byte header ({} bytes)",
+            rtp_packet.len()
+        )));
+    }
+
+    let version = rtp_packet[0] >> 6;
+    if version != RTP_VERSION_2 {
+        return Err(PrintError::ProtocolError(format!(
+            "unsupported RTP version {version} (expected {RTP_VERSION_2})"
+        )));
+    }
+
+    let padding = (rtp_packet[0] & 0x20) != 0;
+    let extension = (rtp_packet[0] & 0x10) != 0;
+    let csrc_count = usize::from(rtp_packet[0] & 0x0F);
+    let marker = (rtp_packet[1] & 0x80) != 0;
+    let timestamp =
+        u32::from_be_bytes([rtp_packet[4], rtp_packet[5], rtp_packet[6], rtp_packet[7]]);
+
+    let mut offset = RTP_MIN_HEADER_LEN
+        .checked_add(csrc_count * 4)
+        .ok_or_else(|| PrintError::ProtocolError("RTP CSRC offset overflow".to_owned()))?;
+    if offset > rtp_packet.len() {
+        return Err(PrintError::ProtocolError(
+            "RTP packet truncated inside CSRC list".to_owned(),
+        ));
+    }
+
+    if extension {
+        let ext_end = offset
+            .checked_add(4)
+            .ok_or_else(|| PrintError::ProtocolError("RTP extension offset overflow".to_owned()))?;
+        let ext_hdr = rtp_packet.get(offset..ext_end).ok_or_else(|| {
+            PrintError::ProtocolError("RTP packet truncated inside extension header".to_owned())
+        })?;
+        let ext_words = usize::from(u16::from_be_bytes([ext_hdr[2], ext_hdr[3]]));
+        let ext_bytes = ext_words
+            .checked_mul(4)
+            .ok_or_else(|| PrintError::ProtocolError("RTP extension length overflow".to_owned()))?;
+        offset = ext_end
+            .checked_add(ext_bytes)
+            .ok_or_else(|| PrintError::ProtocolError("RTP extension end overflow".to_owned()))?;
+        if offset > rtp_packet.len() {
+            return Err(PrintError::ProtocolError(
+                "RTP packet truncated inside header extension".to_owned(),
+            ));
+        }
+    }
+
+    let mut payload_end = rtp_packet.len();
+    if padding {
+        let pad_len = usize::from(*rtp_packet.last().ok_or_else(|| {
+            PrintError::ProtocolError("empty RTP packet with padding flag".to_owned())
+        })?);
+        let available = payload_end
+            .checked_sub(offset)
+            .ok_or_else(|| PrintError::ProtocolError("RTP payload bounds underflow".to_owned()))?;
+        if pad_len == 0 || pad_len > available {
+            return Err(PrintError::ProtocolError(
+                "invalid RTP padding length".to_owned(),
+            ));
+        }
+        payload_end = payload_end
+            .checked_sub(pad_len)
+            .ok_or_else(|| PrintError::ProtocolError("RTP padding underflow".to_owned()))?;
+    }
+
+    Ok(ParsedRtpPacket {
+        marker,
+        timestamp,
+        payload: &rtp_packet[offset..payload_end],
     })
 }
 
@@ -199,8 +379,8 @@ pub struct H264RtpDepacketizer {
     pending_sprop_nalus: Vec<Vec<u8>>,
     current_timestamp: Option<u32>,
     access_unit: Vec<u8>,
-    fua_buffer: Vec<u8>,
-    in_fua: bool,
+    fragment_buffer: Vec<u8>,
+    in_fragment: bool,
 }
 
 impl H264RtpDepacketizer {
@@ -213,111 +393,55 @@ impl H264RtpDepacketizer {
             pending_sprop_nalus: sprop_nalus,
             current_timestamp: None,
             access_unit: Vec::new(),
-            fua_buffer: Vec::new(),
-            in_fua: false,
+            fragment_buffer: Vec::new(),
+            in_fragment: false,
         }
     }
 
-    /// Consumes one raw RTP packet and returns zero or one completed Annex-B access unit.
-    pub fn push_rtp_packet(&mut self, rtp_packet: &[u8]) -> Result<Option<Vec<u8>>, PrintError> {
-        if rtp_packet.len() < RTP_MIN_HEADER_LEN {
-            return Err(PrintError::ProtocolError(format!(
-                "RTP packet shorter than 12-byte header ({} bytes)",
-                rtp_packet.len()
-            )));
+    /// Consumes one raw RTP packet and returns zero, one, or two completed Annex-B access units.
+    pub fn push_rtp_packet(&mut self, rtp_packet: &[u8]) -> Result<Vec<Vec<u8>>, PrintError> {
+        let parsed = parse_rtp_packet(rtp_packet)?;
+        if parsed.payload.is_empty() {
+            return Ok(Vec::new());
         }
 
-        let version = rtp_packet[0] >> 6;
-        if version != 2 {
-            return Err(PrintError::ProtocolError(format!(
-                "unsupported RTP version {version} (expected 2)"
-            )));
-        }
-
-        let padding = (rtp_packet[0] & 0x20) != 0;
-        let extension = (rtp_packet[0] & 0x10) != 0;
-        let csrc_count = usize::from(rtp_packet[0] & 0x0F);
-        let marker = (rtp_packet[1] & 0x80) != 0;
-        let timestamp =
-            u32::from_be_bytes([rtp_packet[4], rtp_packet[5], rtp_packet[6], rtp_packet[7]]);
-
-        let mut offset = RTP_MIN_HEADER_LEN
-            .checked_add(csrc_count * 4)
-            .ok_or_else(|| PrintError::ProtocolError("RTP CSRC offset overflow".to_owned()))?;
-        if offset > rtp_packet.len() {
-            return Err(PrintError::ProtocolError(
-                "RTP packet truncated inside CSRC list".to_owned(),
-            ));
-        }
-
-        if extension {
-            let ext_hdr = rtp_packet.get(offset..offset + 4).ok_or_else(|| {
-                PrintError::ProtocolError("RTP packet truncated inside extension header".to_owned())
-            })?;
-            let ext_words = usize::from(u16::from_be_bytes([ext_hdr[2], ext_hdr[3]]));
-            offset = offset
-                .checked_add(4)
-                .and_then(|v| v.checked_add(ext_words * 4))
-                .ok_or_else(|| {
-                    PrintError::ProtocolError("RTP extension length overflow".to_owned())
-                })?;
-            if offset > rtp_packet.len() {
-                return Err(PrintError::ProtocolError(
-                    "RTP packet truncated inside header extension".to_owned(),
-                ));
-            }
-        }
-
-        let mut payload_end = rtp_packet.len();
-        if padding {
-            let pad_len = usize::from(*rtp_packet.last().ok_or_else(|| {
-                PrintError::ProtocolError("empty RTP packet with padding flag".to_owned())
-            })?);
-            if pad_len == 0 || pad_len > payload_end.saturating_sub(offset) {
-                return Err(PrintError::ProtocolError(
-                    "invalid RTP padding length".to_owned(),
-                ));
-            }
-            payload_end -= pad_len;
-        }
-
-        let payload = &rtp_packet[offset..payload_end];
-        if payload.is_empty() {
-            return Ok(None);
-        }
-
-        let mut completed = None;
+        let mut completed = Vec::new();
         if let Some(prev_ts) = self.current_timestamp
-            && prev_ts != timestamp
-            && !self.access_unit.is_empty()
+            && prev_ts != parsed.timestamp
         {
-            completed = Some(std::mem::take(&mut self.access_unit));
-            self.in_fua = false;
-            self.fua_buffer.clear();
+            // Always discard incomplete FU-A state across timestamp boundaries.
+            self.in_fragment = false;
+            self.fragment_buffer.clear();
+            if !self.access_unit.is_empty() {
+                completed.push(std::mem::take(&mut self.access_unit));
+            }
         }
-        self.current_timestamp = Some(timestamp);
+        self.current_timestamp = Some(parsed.timestamp);
 
+        let payload = parsed.payload;
         let nal_type = payload[0] & 0x1F;
         match nal_type {
             1..=23 => {
-                self.in_fua = false;
-                self.fua_buffer.clear();
+                self.in_fragment = false;
+                self.fragment_buffer.clear();
                 self.append_annex_b_nal(payload)?;
             }
             H264_NAL_STAP_A => {
-                self.in_fua = false;
-                self.fua_buffer.clear();
+                self.in_fragment = false;
+                self.fragment_buffer.clear();
                 let mut pos = 1usize;
                 while pos < payload.len() {
-                    let len_bytes = payload.get(pos..pos + 2).ok_or_else(|| {
+                    let len_end = pos.checked_add(2).ok_or_else(|| {
+                        PrintError::ProtocolError("STAP-A length offset overflow".to_owned())
+                    })?;
+                    let len_bytes = payload.get(pos..len_end).ok_or_else(|| {
                         PrintError::ProtocolError("truncated STAP-A NALU length".to_owned())
                     })?;
                     let nal_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
-                    pos += 2;
-                    let nal_end = pos.checked_add(nal_len).ok_or_else(|| {
+                    let nal_end = len_end.checked_add(nal_len).ok_or_else(|| {
                         PrintError::ProtocolError("STAP-A NALU offset overflow".to_owned())
                     })?;
-                    let nal = payload.get(pos..nal_end).ok_or_else(|| {
+                    let nal = payload.get(len_end..nal_end).ok_or_else(|| {
                         PrintError::ProtocolError("truncated STAP-A NALU payload".to_owned())
                     })?;
                     if !nal.is_empty() {
@@ -336,58 +460,62 @@ impl H264RtpDepacketizer {
                 let fu_header = payload[1];
                 let is_start = (fu_header & 0x80) != 0;
                 let is_end = (fu_header & 0x40) != 0;
+                if is_start && is_end {
+                    self.in_fragment = false;
+                    self.fragment_buffer.clear();
+                    return Err(PrintError::ProtocolError(
+                        "invalid H.264 FU-A packet with both S and E bits set".to_owned(),
+                    ));
+                }
+
                 let reconstructed_nal_header = (fu_indicator & 0xE0) | (fu_header & 0x1F);
                 let frag = &payload[2..];
 
                 if is_start {
-                    self.fua_buffer.clear();
-                    self.in_fua = true;
+                    self.fragment_buffer.clear();
+                    self.in_fragment = true;
                     let needed = 1usize.checked_add(frag.len()).ok_or_else(|| {
                         PrintError::ProtocolError("FU-A fragment length overflow".to_owned())
                     })?;
                     if needed > self.max_frame_bytes {
-                        self.in_fua = false;
+                        self.in_fragment = false;
                         return Err(PrintError::ProtocolError(format!(
                             "RTSPS FU-A fragment exceeds max_frame_bytes ({})",
                             self.max_frame_bytes
                         )));
                     }
-                    self.fua_buffer.push(reconstructed_nal_header);
-                    self.fua_buffer.extend_from_slice(frag);
-                } else if self.in_fua {
-                    let next_len =
-                        self.fua_buffer
-                            .len()
-                            .checked_add(frag.len())
-                            .ok_or_else(|| {
-                                PrintError::ProtocolError(
-                                    "FU-A reassembly length overflow".to_owned(),
-                                )
-                            })?;
+                    self.fragment_buffer.push(reconstructed_nal_header);
+                    self.fragment_buffer.extend_from_slice(frag);
+                } else if self.in_fragment {
+                    let next_len = self
+                        .fragment_buffer
+                        .len()
+                        .checked_add(frag.len())
+                        .ok_or_else(|| {
+                            PrintError::ProtocolError("FU-A reassembly length overflow".to_owned())
+                        })?;
                     if next_len > self.max_frame_bytes {
-                        self.in_fua = false;
-                        self.fua_buffer.clear();
+                        self.in_fragment = false;
+                        self.fragment_buffer.clear();
                         return Err(PrintError::ProtocolError(format!(
                             "RTSPS FU-A reassembled frame exceeds max_frame_bytes ({})",
                             self.max_frame_bytes
                         )));
                     }
-                    self.fua_buffer.extend_from_slice(frag);
+                    self.fragment_buffer.extend_from_slice(frag);
                 }
 
-                if is_end && self.in_fua {
-                    let assembled = std::mem::take(&mut self.fua_buffer);
-                    self.in_fua = false;
+                if is_end && self.in_fragment {
+                    let assembled = std::mem::take(&mut self.fragment_buffer);
+                    self.in_fragment = false;
                     self.append_annex_b_nal(&assembled)?;
                 }
             }
-            _ => {
-                // Ignore unsupported auxiliary NAL packetization types without failing the stream.
-            }
+            _ => {}
         }
 
-        if marker && !self.access_unit.is_empty() && completed.is_none() {
-            completed = Some(std::mem::take(&mut self.access_unit));
+        if parsed.marker && !self.access_unit.is_empty() {
+            completed.push(std::mem::take(&mut self.access_unit));
         }
 
         Ok(completed)
@@ -424,8 +552,399 @@ impl H264RtpDepacketizer {
     }
 }
 
+/// Pure RFC 7798 HEVC/H.265 RTP depacketizer assembling bounded Annex-B access units.
+#[derive(Debug)]
+pub struct HevcRtpDepacketizer {
+    max_frame_bytes: usize,
+    pending_sprop_nalus: Vec<Vec<u8>>,
+    current_timestamp: Option<u32>,
+    access_unit: Vec<u8>,
+    fragment_buffer: Vec<u8>,
+    in_fragment: bool,
+}
+
+impl HevcRtpDepacketizer {
+    /// Creates a new bounded HEVC RTP depacketizer, optionally prepending SDP VPS/SPS/PPS NALUs.
+    #[must_use]
+    pub fn new(max_frame_bytes: usize, sprop_nalus: Vec<Vec<u8>>) -> Self {
+        Self {
+            max_frame_bytes,
+            pending_sprop_nalus: sprop_nalus,
+            current_timestamp: None,
+            access_unit: Vec::new(),
+            fragment_buffer: Vec::new(),
+            in_fragment: false,
+        }
+    }
+
+    /// Consumes one raw HEVC RTP packet and returns zero, one, or two completed Annex-B units.
+    pub fn push_rtp_packet(&mut self, rtp_packet: &[u8]) -> Result<Vec<Vec<u8>>, PrintError> {
+        let parsed = parse_rtp_packet(rtp_packet)?;
+        if parsed.payload.len() < 2 {
+            return Ok(Vec::new());
+        }
+
+        let mut completed = Vec::new();
+        if let Some(prev_ts) = self.current_timestamp
+            && prev_ts != parsed.timestamp
+        {
+            self.in_fragment = false;
+            self.fragment_buffer.clear();
+            if !self.access_unit.is_empty() {
+                completed.push(std::mem::take(&mut self.access_unit));
+            }
+        }
+        self.current_timestamp = Some(parsed.timestamp);
+
+        let payload = parsed.payload;
+        let nal_type = (payload[0] >> 1) & 0x3F;
+        match nal_type {
+            0..=47 => {
+                self.in_fragment = false;
+                self.fragment_buffer.clear();
+                self.append_annex_b_nal(payload)?;
+            }
+            HEVC_NAL_AP => {
+                self.in_fragment = false;
+                self.fragment_buffer.clear();
+                let mut pos = 2usize;
+                while pos < payload.len() {
+                    let len_end = pos.checked_add(2).ok_or_else(|| {
+                        PrintError::ProtocolError("HEVC AP length offset overflow".to_owned())
+                    })?;
+                    let len_bytes = payload.get(pos..len_end).ok_or_else(|| {
+                        PrintError::ProtocolError("truncated HEVC AP NALU length".to_owned())
+                    })?;
+                    let nal_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+                    let nal_end = len_end.checked_add(nal_len).ok_or_else(|| {
+                        PrintError::ProtocolError("HEVC AP NALU offset overflow".to_owned())
+                    })?;
+                    let nal = payload.get(len_end..nal_end).ok_or_else(|| {
+                        PrintError::ProtocolError("truncated HEVC AP NALU payload".to_owned())
+                    })?;
+                    if !nal.is_empty() {
+                        self.append_annex_b_nal(nal)?;
+                    }
+                    pos = nal_end;
+                }
+            }
+            HEVC_NAL_FU => {
+                if payload.len() < 3 {
+                    return Err(PrintError::ProtocolError(
+                        "truncated HEVC FU fragment".to_owned(),
+                    ));
+                }
+                let hdr0 = payload[0];
+                let hdr1 = payload[1];
+                let fu_header = payload[2];
+                let is_start = (fu_header & 0x80) != 0;
+                let is_end = (fu_header & 0x40) != 0;
+                if is_start && is_end {
+                    self.in_fragment = false;
+                    self.fragment_buffer.clear();
+                    return Err(PrintError::ProtocolError(
+                        "invalid HEVC FU packet with both S and E bits set".to_owned(),
+                    ));
+                }
+                let fu_type = fu_header & 0x3F;
+                let reconstructed_hdr0 = (hdr0 & 0x81) | (fu_type << 1);
+                let frag = &payload[3..];
+
+                if is_start {
+                    self.fragment_buffer.clear();
+                    self.in_fragment = true;
+                    let needed = 2usize.checked_add(frag.len()).ok_or_else(|| {
+                        PrintError::ProtocolError("HEVC FU fragment length overflow".to_owned())
+                    })?;
+                    if needed > self.max_frame_bytes {
+                        self.in_fragment = false;
+                        return Err(PrintError::ProtocolError(format!(
+                            "RTSPS HEVC FU fragment exceeds max_frame_bytes ({})",
+                            self.max_frame_bytes
+                        )));
+                    }
+                    self.fragment_buffer.push(reconstructed_hdr0);
+                    self.fragment_buffer.push(hdr1);
+                    self.fragment_buffer.extend_from_slice(frag);
+                } else if self.in_fragment {
+                    let next_len = self
+                        .fragment_buffer
+                        .len()
+                        .checked_add(frag.len())
+                        .ok_or_else(|| {
+                            PrintError::ProtocolError(
+                                "HEVC FU reassembly length overflow".to_owned(),
+                            )
+                        })?;
+                    if next_len > self.max_frame_bytes {
+                        self.in_fragment = false;
+                        self.fragment_buffer.clear();
+                        return Err(PrintError::ProtocolError(format!(
+                            "RTSPS HEVC FU frame exceeds max_frame_bytes ({})",
+                            self.max_frame_bytes
+                        )));
+                    }
+                    self.fragment_buffer.extend_from_slice(frag);
+                }
+
+                if is_end && self.in_fragment {
+                    let assembled = std::mem::take(&mut self.fragment_buffer);
+                    self.in_fragment = false;
+                    self.append_annex_b_nal(&assembled)?;
+                }
+            }
+            _ => {}
+        }
+
+        if parsed.marker && !self.access_unit.is_empty() {
+            completed.push(std::mem::take(&mut self.access_unit));
+        }
+
+        Ok(completed)
+    }
+
+    fn append_annex_b_nal(&mut self, nal: &[u8]) -> Result<(), PrintError> {
+        if !self.pending_sprop_nalus.is_empty() {
+            let sprops = std::mem::take(&mut self.pending_sprop_nalus);
+            for sprop in sprops {
+                self.push_bounded_nal(&sprop)?;
+            }
+        }
+        self.push_bounded_nal(nal)
+    }
+
+    fn push_bounded_nal(&mut self, nal: &[u8]) -> Result<(), PrintError> {
+        let added = ANNEX_B_START_CODE
+            .len()
+            .checked_add(nal.len())
+            .and_then(|v| self.access_unit.len().checked_add(v))
+            .ok_or_else(|| {
+                PrintError::ProtocolError("RTSPS HEVC Annex-B length overflow".to_owned())
+            })?;
+        if added > self.max_frame_bytes {
+            self.access_unit.clear();
+            return Err(PrintError::ProtocolError(format!(
+                "RTSPS HEVC Annex-B access unit exceeds max_frame_bytes ({})",
+                self.max_frame_bytes
+            )));
+        }
+        self.access_unit.extend_from_slice(&ANNEX_B_START_CODE);
+        self.access_unit.extend_from_slice(nal);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JpegScanState {
+    SeekingSoi { prev_ff: bool },
+    HeadersExpectPrefix,
+    HeadersMarkerType,
+    SegmentLenHi { is_sos: bool },
+    SegmentLenLo { hi: u8, is_sos: bool },
+    SegmentBody { remaining: usize, is_sos: bool },
+    EntropyScan { prev_ff: bool },
+}
+
+/// Segment-aware bounded MJPEG stream framer that skips length-prefixed JPEG headers (`APPn`,
+/// `DQT`, `DHT`, `COM`, `SOF`, `SOS`) before scanning entropy-coded data for unstuffed `0xFF 0xD9`.
+#[derive(Debug)]
+pub struct JpegStreamExtractor {
+    max_frame_bytes: usize,
+    state: JpegScanState,
+    buffer: Vec<u8>,
+}
+
+impl JpegStreamExtractor {
+    /// Creates a new bounded JPEG stream extractor capped at `max_frame_bytes` per frame.
+    #[must_use]
+    pub fn new(max_frame_bytes: usize) -> Self {
+        Self {
+            max_frame_bytes,
+            state: JpegScanState::SeekingSoi { prev_ff: false },
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Feeds raw bytes from an MJPEG pipe and returns all completed JPEG frames.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>, PrintError> {
+        let mut frames = Vec::new();
+        for &byte in chunk {
+            if let Some(frame) = self.push_byte(byte)? {
+                frames.push(frame);
+            }
+        }
+        Ok(frames)
+    }
+
+    fn push_byte(&mut self, byte: u8) -> Result<Option<Vec<u8>>, PrintError> {
+        match self.state {
+            JpegScanState::SeekingSoi { prev_ff } => {
+                if prev_ff && byte == JPEG_MARKER_SOI_LO {
+                    self.buffer.clear();
+                    self.buffer.extend_from_slice(&JPEG_SOI);
+                    self.state = JpegScanState::HeadersExpectPrefix;
+                } else {
+                    self.state = JpegScanState::SeekingSoi {
+                        prev_ff: byte == JPEG_MARKER_PREFIX,
+                    };
+                }
+                Ok(None)
+            }
+            JpegScanState::HeadersExpectPrefix => {
+                self.append_bounded_byte(byte)?;
+                if byte == JPEG_MARKER_PREFIX {
+                    self.state = JpegScanState::HeadersMarkerType;
+                } else {
+                    self.reset();
+                }
+                Ok(None)
+            }
+            JpegScanState::HeadersMarkerType => {
+                self.append_bounded_byte(byte)?;
+                match byte {
+                    JPEG_MARKER_PREFIX => {}
+                    JPEG_MARKER_SOI_LO => {
+                        self.buffer.clear();
+                        self.buffer.extend_from_slice(&JPEG_SOI);
+                        self.state = JpegScanState::HeadersExpectPrefix;
+                    }
+                    JPEG_MARKER_EOI_LO => {
+                        let frame = std::mem::take(&mut self.buffer);
+                        self.state = JpegScanState::SeekingSoi { prev_ff: false };
+                        return Ok(Some(frame));
+                    }
+                    0x00 | JPEG_MARKER_TEM_LO | JPEG_MARKER_RST0_LO..=JPEG_MARKER_RST7_LO => {
+                        self.state = JpegScanState::HeadersExpectPrefix;
+                    }
+                    JPEG_MARKER_SOS_LO => {
+                        self.state = JpegScanState::SegmentLenHi { is_sos: true };
+                    }
+                    _ => {
+                        self.state = JpegScanState::SegmentLenHi { is_sos: false };
+                    }
+                }
+                Ok(None)
+            }
+            JpegScanState::SegmentLenHi { is_sos } => {
+                self.append_bounded_byte(byte)?;
+                self.state = JpegScanState::SegmentLenLo { hi: byte, is_sos };
+                Ok(None)
+            }
+            JpegScanState::SegmentLenLo { hi, is_sos } => {
+                self.append_bounded_byte(byte)?;
+                let seg_len = usize::from(u16::from_be_bytes([hi, byte]));
+                if seg_len < 2 {
+                    self.reset();
+                    return Err(PrintError::ProtocolError(format!(
+                        "invalid JPEG segment length {seg_len} (< 2)"
+                    )));
+                }
+                let remaining = seg_len - 2;
+                if remaining == 0 {
+                    self.state = if is_sos {
+                        JpegScanState::EntropyScan { prev_ff: false }
+                    } else {
+                        JpegScanState::HeadersExpectPrefix
+                    };
+                } else {
+                    self.state = JpegScanState::SegmentBody { remaining, is_sos };
+                }
+                Ok(None)
+            }
+            JpegScanState::SegmentBody { remaining, is_sos } => {
+                self.append_bounded_byte(byte)?;
+                let next_rem = remaining - 1;
+                if next_rem == 0 {
+                    self.state = if is_sos {
+                        JpegScanState::EntropyScan { prev_ff: false }
+                    } else {
+                        JpegScanState::HeadersExpectPrefix
+                    };
+                } else {
+                    self.state = JpegScanState::SegmentBody {
+                        remaining: next_rem,
+                        is_sos,
+                    };
+                }
+                Ok(None)
+            }
+            JpegScanState::EntropyScan { prev_ff } => {
+                self.append_bounded_byte(byte)?;
+                if prev_ff {
+                    match byte {
+                        0x00 | JPEG_MARKER_RST0_LO..=JPEG_MARKER_RST7_LO => {
+                            self.state = JpegScanState::EntropyScan { prev_ff: false };
+                        }
+                        JPEG_MARKER_PREFIX => {
+                            self.state = JpegScanState::EntropyScan { prev_ff: true };
+                        }
+                        JPEG_MARKER_EOI_LO => {
+                            let frame = std::mem::take(&mut self.buffer);
+                            self.state = JpegScanState::SeekingSoi { prev_ff: false };
+                            return Ok(Some(frame));
+                        }
+                        JPEG_MARKER_SOS_LO => {
+                            self.state = JpegScanState::SegmentLenHi { is_sos: true };
+                        }
+                        _ => {
+                            self.state = JpegScanState::SegmentLenHi { is_sos: false };
+                        }
+                    }
+                } else {
+                    self.state = JpegScanState::EntropyScan {
+                        prev_ff: byte == JPEG_MARKER_PREFIX,
+                    };
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn append_bounded_byte(&mut self, byte: u8) -> Result<(), PrintError> {
+        if self.buffer.len() >= self.max_frame_bytes {
+            self.reset();
+            return Err(PrintError::ProtocolError(format!(
+                "decoded VideoToolbox JPEG frame exceeded max_frame_bytes ({})",
+                self.max_frame_bytes
+            )));
+        }
+        self.buffer.push(byte);
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.buffer.clear();
+        self.state = JpegScanState::SeekingSoi { prev_ff: false };
+    }
+}
+
+enum VideoDepacketizer {
+    H264(H264RtpDepacketizer),
+    Hevc(HevcRtpDepacketizer),
+}
+
+impl VideoDepacketizer {
+    fn new(codec: RtspsVideoCodec, max_frame_bytes: usize, sprop_nalus: Vec<Vec<u8>>) -> Self {
+        match codec {
+            RtspsVideoCodec::H264 => {
+                Self::H264(H264RtpDepacketizer::new(max_frame_bytes, sprop_nalus))
+            }
+            RtspsVideoCodec::Hevc => {
+                Self::Hevc(HevcRtpDepacketizer::new(max_frame_bytes, sprop_nalus))
+            }
+        }
+    }
+
+    fn push_rtp_packet(&mut self, rtp_packet: &[u8]) -> Result<Vec<Vec<u8>>, PrintError> {
+        match self {
+            Self::H264(inner) => inner.push_rtp_packet(rtp_packet),
+            Self::Hevc(inner) => inner.push_rtp_packet(rtp_packet),
+        }
+    }
+}
+
 /// Connects to `<lan_ip>:322` over pinned TLS, performs RFC 2326 RTSP negotiation with zeroized
-/// Basic auth headers, and streams decoded JPEG (VideoToolbox) or raw Annex-B `CameraFrame`s.
+/// Basic auth headers, and streams decoded JPEG (VideoToolbox) or raw H.264 Annex-B `CameraFrame`s.
 pub(crate) async fn start_rtsps_stream(
     config: &BambuCameraConfig,
     access_code: AccessCode,
@@ -464,16 +983,7 @@ pub(crate) async fn start_rtsps_stream(
     let tls = timeout(config.io_timeout, connector.connect(server_name, tcp))
         .await
         .map_err(|_| PrintError::ProtocolError("RTSPS TLS handshake timed out".to_owned()))?
-        .map_err(|err| {
-            if let Some(mismatch) = verifier.last_mismatch() {
-                PrintError::TlsPinMismatch {
-                    expected: mismatch.expected,
-                    actual: mismatch.actual,
-                }
-            } else {
-                PrintError::ProtocolError(format!("RTSPS TLS handshake failed: {err}"))
-            }
-        })?;
+        .map_err(|err| map_tls_error(&verifier, "RTSPS TLS handshake failed", err))?;
 
     let mut reader = BufReader::new(tls);
 
@@ -499,11 +1009,19 @@ pub(crate) async fn start_rtsps_stream(
     let maybe_decoder =
         spawn_videotoolbox_decoder(&decoder_mode, sdp_info.codec, max_frame_bytes, tx.clone())?;
 
+    if sdp_info.codec == RtspsVideoCodec::Hevc && maybe_decoder.is_none() {
+        return Err(PrintError::ProtocolError(
+            "HEVC RTSPS stream requires Apple Silicon VideoToolbox ffmpeg decoder (raw HEVC frame format is unsupported)"
+                .to_owned(),
+        ));
+    }
+
     tokio::spawn(async move {
-        let mut depacketizer = H264RtpDepacketizer::new(max_frame_bytes, sdp_info.sprop_nalus);
+        let mut depacketizer =
+            VideoDepacketizer::new(sdp_info.codec, max_frame_bytes, sdp_info.sprop_nalus);
         let decoder = maybe_decoder;
 
-        loop {
+        'stream: loop {
             let next_packet = tokio::select! {
                 biased;
                 () = tx.closed() => break,
@@ -523,42 +1041,46 @@ pub(crate) async fn start_rtsps_stream(
                 continue;
             }
 
-            let maybe_au = match sdp_info.codec {
-                RtspsVideoCodec::H264 => depacketizer.push_rtp_packet(&payload),
-                RtspsVideoCodec::Hevc => {
-                    extract_raw_rtp_payload(&payload, max_frame_bytes).map(Some)
-                }
-            };
-
-            match maybe_au {
-                Ok(Some(au_bytes)) => {
-                    if let Some(ref dec) = decoder {
-                        if dec.feed(au_bytes).is_err() {
-                            break;
-                        }
-                    } else {
-                        let frame = CameraFrame {
-                            format: CameraFrameFormat::H264AnnexB,
-                            bytes: au_bytes,
-                            timestamp_ms: current_timestamp_ms(),
-                            width: None,
-                            height: None,
-                        };
-                        if tx.send(Ok(frame)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                Ok(None) => {}
+            let access_units = match depacketizer.push_rtp_packet(&payload) {
+                Ok(units) => units,
                 Err(err) => {
                     let _ = tx.send(Err(err)).await;
                     break;
                 }
+            };
+
+            for access_unit in access_units {
+                if let Some(ref dec) = decoder {
+                    let feed_res = tokio::select! {
+                        biased;
+                        () = tx.closed() => break 'stream,
+                        res = dec.feed(access_unit) => res,
+                    };
+                    if feed_res.is_err() {
+                        break 'stream;
+                    }
+                } else {
+                    let frame = CameraFrame {
+                        format: CameraFrameFormat::H264AnnexB,
+                        bytes: access_unit,
+                        timestamp_ms: current_timestamp_ms(),
+                        width: None,
+                        height: None,
+                    };
+                    if tx.send(Ok(frame)).await.is_err() {
+                        break 'stream;
+                    }
+                }
             }
         }
 
+        // Explicitly drop decoder first so `Child` is killed immediately on stream drop.
         drop(decoder);
-        let _ = reader.get_mut().shutdown().await;
+        let _ = timeout(
+            Duration::from_secs(CAMERA_SHUTDOWN_TIMEOUT_SECS),
+            reader.get_mut().shutdown(),
+        )
+        .await;
     });
 
     Ok(rx)
@@ -570,7 +1092,6 @@ async fn perform_rtsp_handshake(
     auth_header: &Zeroizing<String>,
     io_timeout: Duration,
 ) -> Result<(RtspsSdpInfo, u8), PrintError> {
-    // 1. OPTIONS
     let options_resp = send_rtsp_request(
         reader,
         "OPTIONS",
@@ -583,7 +1104,6 @@ async fn perform_rtsp_handshake(
     .await?;
     expect_rtsp_ok(&options_resp, "OPTIONS")?;
 
-    // 2. DESCRIBE
     let describe_resp = send_rtsp_request(
         reader,
         "DESCRIBE",
@@ -600,7 +1120,6 @@ async fn perform_rtsp_handshake(
     })?;
     let sdp_info = parse_sdp_video_track(&sdp_text, stream_url)?;
 
-    // 3. SETUP with TCP interleaved transport
     let setup_resp = send_rtsp_request(
         reader,
         "SETUP",
@@ -620,13 +1139,21 @@ async fn perform_rtsp_handshake(
         .ok_or_else(|| {
             PrintError::ProtocolError("RTSPS SETUP response missing Session header".to_owned())
         })?;
+    if session_id
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(PrintError::ProtocolError(
+            "RTSPS SETUP Session header contains invalid control or whitespace characters"
+                .to_owned(),
+        ));
+    }
 
     let rtp_channel = setup_resp
         .header("transport")
         .and_then(parse_interleaved_rtp_channel)
         .unwrap_or(DEFAULT_RTP_INTERLEAVED_CHANNEL);
 
-    // 4. PLAY
     let play_resp = send_rtsp_request(
         reader,
         "PLAY",
@@ -667,14 +1194,24 @@ async fn send_rtsp_request(
     extra_headers: &[(&str, &str)],
     io_timeout: Duration,
 ) -> Result<RtspResponse, PrintError> {
-    let mut req = Zeroizing::new(Vec::with_capacity(256));
-    req.extend_from_slice(format!("{method} {uri} RTSP/1.0\r\nCSeq: {cseq}\r\n").as_bytes());
-    req.extend_from_slice(b"User-Agent: owo-print\r\n");
+    let head = format!("{method} {uri} RTSP/1.0\r\nCSeq: {cseq}\r\nUser-Agent: owo-print\r\n");
+    let extra_bytes: usize = extra_headers
+        .iter()
+        .map(|(k, v)| k.len() + 2 + v.len() + 2)
+        .sum();
+    // Exact capacity prevents reallocation after copying the Authorization header bytes.
+    let exact_len = head.len() + b"Authorization: ".len() + auth_header.len() + 2 + extra_bytes + 2;
+
+    let mut req = Zeroizing::new(Vec::with_capacity(exact_len));
+    req.extend_from_slice(head.as_bytes());
     req.extend_from_slice(b"Authorization: ");
     req.extend_from_slice(auth_header.as_bytes());
     req.extend_from_slice(b"\r\n");
     for (k, v) in extra_headers {
-        req.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        req.extend_from_slice(k.as_bytes());
+        req.extend_from_slice(b": ");
+        req.extend_from_slice(v.as_bytes());
+        req.extend_from_slice(b"\r\n");
     }
     req.extend_from_slice(b"\r\n");
 
@@ -696,7 +1233,8 @@ async fn read_rtsp_response<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     io_timeout: Duration,
 ) -> Result<RtspResponse, PrintError> {
-    let status_line = read_bounded_rtsp_line(reader, io_timeout).await?;
+    let status_line =
+        read_bounded_utf8_line(reader, RTSP_MAX_LINE_BYTES, io_timeout, "RTSPS").await?;
     let trimmed_status = status_line.trim_end_matches(['\r', '\n']);
     let mut status_parts = trimmed_status.splitn(3, ' ');
     let version = status_parts.next().unwrap_or("");
@@ -716,32 +1254,50 @@ async fn read_rtsp_response<R: AsyncRead + Unpin>(
     let reason = status_parts.next().unwrap_or("").to_owned();
 
     let mut headers = Vec::new();
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut saw_header_end = false;
+
     for _ in 0..RTSP_MAX_HEADER_LINES {
-        let line = read_bounded_rtsp_line(reader, io_timeout).await?;
+        let line = read_bounded_utf8_line(reader, RTSP_MAX_LINE_BYTES, io_timeout, "RTSPS").await?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
+            saw_header_end = true;
             break;
         }
         if let Some((name, val)) = trimmed.split_once(':') {
             let k = name.trim().to_owned();
             let v = val.trim().to_owned();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.parse::<usize>().map_err(|_| {
+                let parsed_len = v.parse::<usize>().map_err(|_| {
                     PrintError::ProtocolError(format!("invalid RTSPS Content-Length: '{v}'"))
                 })?;
-                if content_length > RTSP_MAX_BODY_BYTES {
+                if parsed_len > RTSP_MAX_BODY_BYTES {
                     return Err(PrintError::ProtocolError(format!(
-                        "RTSPS response body ({content_length} bytes) exceeds limit ({RTSP_MAX_BODY_BYTES})"
+                        "RTSPS response body ({parsed_len} bytes) exceeds limit ({RTSP_MAX_BODY_BYTES})"
                     )));
                 }
+                if let Some(prev) = content_length
+                    && prev != parsed_len
+                {
+                    return Err(PrintError::ProtocolError(
+                        "RTSPS response contained conflicting Content-Length headers".to_owned(),
+                    ));
+                }
+                content_length = Some(parsed_len);
             }
             headers.push((k, v));
         }
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
+    if !saw_header_end {
+        return Err(PrintError::ProtocolError(format!(
+            "RTSPS response exceeded maximum header limit ({RTSP_MAX_HEADER_LINES})"
+        )));
+    }
+
+    let body_len = content_length.unwrap_or(0);
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 {
         timeout(io_timeout, reader.read_exact(&mut body))
             .await
             .map_err(|_| {
@@ -760,36 +1316,8 @@ async fn read_rtsp_response<R: AsyncRead + Unpin>(
     })
 }
 
-async fn read_bounded_rtsp_line<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-    io_timeout: Duration,
-) -> Result<String, PrintError> {
-    let mut buf = Vec::with_capacity(128);
-    let read = timeout(
-        io_timeout,
-        reader
-            .take((RTSP_MAX_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut buf),
-    )
-    .await
-    .map_err(|_| PrintError::ProtocolError("RTSPS response read timed out".to_owned()))??;
-
-    if read == 0 {
-        return Err(PrintError::ProtocolError(
-            "RTSPS server closed connection unexpectedly".to_owned(),
-        ));
-    }
-    if buf.len() > RTSP_MAX_LINE_BYTES {
-        return Err(PrintError::ProtocolError(format!(
-            "RTSPS response line exceeded {RTSP_MAX_LINE_BYTES} bytes"
-        )));
-    }
-    String::from_utf8(buf)
-        .map_err(|_| PrintError::ProtocolError("RTSPS server sent non-UTF-8 header".to_owned()))
-}
-
 fn expect_rtsp_ok(resp: &RtspResponse, method: &str) -> Result<(), PrintError> {
-    if resp.status_code == 200 {
+    if resp.status_code == RTSP_STATUS_OK {
         return Ok(());
     }
     Err(PrintError::ProtocolError(format!(
@@ -811,6 +1339,7 @@ fn parse_interleaved_rtp_channel(transport: &str) -> Option<u8> {
 async fn read_interleaved_packet<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<Option<(u8, Vec<u8>)>, PrintError> {
+    let mut skipped_lines = 0usize;
     loop {
         let mut first = [0u8; 1];
         let n = reader.read(&mut first).await.map_err(|err| {
@@ -834,59 +1363,49 @@ async fn read_interleaved_packet<R: AsyncRead + Unpin>(
             return Ok(Some((channel, payload)));
         }
 
-        // Skip any server-initiated RTSP text keepalive line cleanly (bounded).
+        skipped_lines += 1;
+        if skipped_lines > RTSP_MAX_SKIPPED_TEXT_LINES {
+            return Err(PrintError::ProtocolError(format!(
+                "RTSPS stream exceeded {RTSP_MAX_SKIPPED_TEXT_LINES} non-interleaved text lines"
+            )));
+        }
+
         let mut discard = Vec::new();
-        let _ = reader
+        let skipped = reader
             .take(RTSP_MAX_LINE_BYTES as u64)
             .read_until(b'\n', &mut discard)
-            .await;
-    }
-}
-
-fn extract_raw_rtp_payload(
-    rtp_packet: &[u8],
-    max_frame_bytes: usize,
-) -> Result<Vec<u8>, PrintError> {
-    if rtp_packet.len() < RTP_MIN_HEADER_LEN {
-        return Err(PrintError::ProtocolError(
-            "HEVC RTP packet shorter than 12-byte header".to_owned(),
-        ));
-    }
-    let payload = &rtp_packet[RTP_MIN_HEADER_LEN..];
-    if payload.len() > max_frame_bytes {
-        return Err(PrintError::ProtocolError(format!(
-            "HEVC RTP payload exceeds max_frame_bytes ({max_frame_bytes})"
-        )));
-    }
-    Ok(payload.to_vec())
-}
-
-struct PipedVideoToolboxDecoder {
-    stdin_tx: Option<std_mpsc::SyncSender<Vec<u8>>>,
-    _child_guard: Arc<ChildKillGuard>,
-}
-
-impl PipedVideoToolboxDecoder {
-    fn feed(&self, annex_b_frame: Vec<u8>) -> Result<(), ()> {
-        let Some(ref tx) = self.stdin_tx else {
-            return Err(());
-        };
-        tx.send(annex_b_frame).map_err(|_| ())
+            .await
+            .map_err(|err| {
+                PrintError::ProtocolError(format!("RTSPS interleaved text skip failed: {err}"))
+            })?;
+        if skipped == 0 {
+            return Ok(None);
+        }
     }
 }
 
 struct ChildKillGuard {
-    child: std::sync::Mutex<Option<Child>>,
+    child: Child,
 }
 
 impl Drop for ChildKillGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct PipedVideoToolboxDecoder {
+    stdin_tx: mpsc::Sender<Vec<u8>>,
+    _child_guard: ChildKillGuard,
+}
+
+impl PipedVideoToolboxDecoder {
+    async fn feed(&self, annex_b_frame: Vec<u8>) -> Result<(), PrintError> {
+        self.stdin_tx
+            .send(annex_b_frame)
+            .await
+            .map_err(|_| PrintError::ProtocolError("VideoToolbox decoder stdin closed".to_owned()))
     }
 }
 
@@ -937,82 +1456,69 @@ fn spawn_videotoolbox_decoder(
         ));
     };
 
-    let child_guard = Arc::new(ChildKillGuard {
-        child: std::sync::Mutex::new(Some(child)),
-    });
+    // Guard owns `Child` directly (no Arc clones in worker threads) so dropping the decoder
+    // kills and reaps the subprocess immediately even if stdout is blocked.
+    let child_guard = ChildKillGuard { child };
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(DECODER_PIPE_QUEUE_CAPACITY);
 
-    let (stdin_tx, stdin_rx) = std_mpsc::sync_channel::<Vec<u8>>(DECODER_PIPE_QUEUE_CAPACITY);
-    let writer_guard = Arc::clone(&child_guard);
-    let _writer_thread = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("owo-rtsps-vt-in".to_owned())
         .spawn(move || {
-            let _keep = writer_guard;
-            while let Ok(bytes) = stdin_rx.recv() {
+            while let Some(bytes) = stdin_rx.blocking_recv() {
                 if child_stdin.write_all(&bytes).is_err() || child_stdin.flush().is_err() {
                     break;
                 }
             }
             drop(child_stdin);
-        });
+        })
+        .map_err(|err| {
+            PrintError::ProtocolError(format!("failed spawning decoder stdin thread: {err}"))
+        })?;
 
-    let reader_guard = Arc::clone(&child_guard);
-    let _reader_thread = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("owo-rtsps-vt-out".to_owned())
         .spawn(move || {
-            let _keep = reader_guard;
             let mut buf = [0u8; DECODER_STDOUT_CHUNK_BYTES];
-            let mut current_frame: Vec<u8> = Vec::new();
-            let mut in_frame = false;
+            let mut extractor = JpegStreamExtractor::new(max_frame_bytes);
 
-            while let Ok(n) = child_stdout.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                for &byte in &buf[..n] {
-                    if !in_frame {
-                        if current_frame.last().copied() == Some(JPEG_SOI[0]) && byte == JPEG_SOI[1]
-                        {
-                            current_frame.clear();
-                            current_frame.extend_from_slice(&JPEG_SOI);
-                            in_frame = true;
-                        } else {
-                            current_frame.clear();
-                            if byte == JPEG_SOI[0] {
-                                current_frame.push(byte);
+            loop {
+                match child_stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => match extractor.push_bytes(&buf[..n]) {
+                        Ok(frames) => {
+                            for jpeg_bytes in frames {
+                                let frame = CameraFrame {
+                                    format: CameraFrameFormat::Jpeg,
+                                    bytes: jpeg_bytes,
+                                    timestamp_ms: current_timestamp_ms(),
+                                    width: None,
+                                    height: None,
+                                };
+                                if frame_tx.blocking_send(Ok(frame)).is_err() {
+                                    return;
+                                }
                             }
                         }
-                        continue;
-                    }
-
-                    if current_frame.len() >= max_frame_bytes {
+                        Err(err) => {
+                            let _ = frame_tx.blocking_send(Err(err));
+                            return;
+                        }
+                    },
+                    Err(err) => {
                         let _ = frame_tx.blocking_send(Err(PrintError::ProtocolError(format!(
-                            "decoded VideoToolbox JPEG frame exceeded max_frame_bytes ({max_frame_bytes})"
+                            "VideoToolbox decoder stdout read failed: {err}"
                         ))));
                         return;
                     }
-
-                    let prev = current_frame.last().copied();
-                    current_frame.push(byte);
-                    if prev == Some(JPEG_EOI[0]) && byte == JPEG_EOI[1] {
-                        let completed = std::mem::take(&mut current_frame);
-                        in_frame = false;
-                        let frame = CameraFrame {
-                            format: CameraFrameFormat::Jpeg,
-                            bytes: completed,
-                            timestamp_ms: current_timestamp_ms(),
-                            width: None,
-                            height: None,
-                        };
-                        if frame_tx.blocking_send(Ok(frame)).is_err() {
-                            return;
-                        }
-                    }
                 }
             }
-        });
+        })
+        .map_err(|err| {
+            PrintError::ProtocolError(format!("failed spawning decoder stdout thread: {err}"))
+        })?;
 
     Ok(Some(PipedVideoToolboxDecoder {
-        stdin_tx: Some(stdin_tx),
+        stdin_tx,
         _child_guard: child_guard,
     }))
 }
@@ -1034,7 +1540,8 @@ fn build_basic_auth_header(username: &str, access_code: &AccessCode) -> Zeroizin
 
 fn base64_encode(input: &[u8]) -> Zeroizing<String> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Zeroizing::new(String::with_capacity(input.len().div_ceil(3) * 4));
+    let cap = input.len().div_ceil(3).saturating_mul(4);
+    let mut out = Zeroizing::new(String::with_capacity(cap));
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
         let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
@@ -1065,20 +1572,39 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, PrintError> {
         ));
     }
 
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.as_chunks::<4>().0 {
+    let chunks = bytes.as_chunks::<4>().0;
+    let last_idx = chunks.len() - 1;
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx == last_idx;
         let v0 = decode_b64_byte(chunk[0])?;
         let v1 = decode_b64_byte(chunk[1])?;
         out.push((v0 << 2) | (v1 >> 4));
 
-        if chunk[2] != b'=' {
-            let v2 = decode_b64_byte(chunk[2])?;
-            out.push((v1 << 4) | (v2 >> 2));
-            if chunk[3] != b'=' {
-                let v3 = decode_b64_byte(chunk[3])?;
-                out.push((v2 << 6) | v3);
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(PrintError::ProtocolError(
+                    "invalid base64 padding in SDP parameter".to_owned(),
+                ));
             }
+            continue;
         }
+
+        let v2 = decode_b64_byte(chunk[2])?;
+        out.push((v1 << 4) | (v2 >> 2));
+
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err(PrintError::ProtocolError(
+                    "invalid base64 padding in SDP parameter".to_owned(),
+                ));
+            }
+            continue;
+        }
+
+        let v3 = decode_b64_byte(chunk[3])?;
+        out.push((v2 << 6) | v3);
     }
     Ok(out)
 }

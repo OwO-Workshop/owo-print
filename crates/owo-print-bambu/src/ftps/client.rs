@@ -7,7 +7,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use owo_print_core::{
@@ -19,18 +19,19 @@ use rustls::client::{ClientSessionMemoryCache, Resumption};
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
-use crate::ftps::validate::{resolve_upload_paths, validate_3mf_file};
+use crate::ftps::validate::{open_and_validate_3mf_file, resolve_upload_paths};
 use crate::ftps::{
     BAMBU_FTPS_USERNAME, DEFAULT_PLATE_INDEX, FTPS_IO_TIMEOUT_SECS, FTPS_UPLOAD_CHUNK_BYTES,
 };
 use crate::tls::{PinnedLanCertVerifier, lan_crypto_provider, parse_sha256_hex};
+use crate::transport::{encode_hex_lower, load_access_code, map_tls_error, read_bounded_utf8_line};
 
 /// Capacity of the shared `rustls` `ClientSessionMemoryCache` across control & PASV data sockets.
 const FTPS_SESSION_CACHE_CAPACITY: usize = 32;
@@ -41,8 +42,19 @@ const FTPS_MAX_RESPONSE_LINE_BYTES: usize = 4096;
 /// Maximum number of lines accepted in a multi-line RFC 959 FTP reply.
 const FTPS_MAX_RESPONSE_LINES: usize = 64;
 
-/// Maximum timeout in seconds when polling control channel after a data-channel write error.
+/// Maximum timeout in seconds when polling control channel after a data-channel failure.
 const FTPS_ERROR_REPLY_TIMEOUT_SECS: u64 = 2;
+
+/// Standard RFC 959 / RFC 4217 FTP response status codes used in the upload sequence.
+const FTP_CODE_DATA_ALREADY_OPEN: u16 = 125;
+const FTP_CODE_FILE_OK_OPENING_DATA: u16 = 150;
+const FTP_CODE_COMMAND_OK: u16 = 200;
+const FTP_CODE_SERVICE_READY: u16 = 220;
+const FTP_CODE_TRANSFER_COMPLETE: u16 = 226;
+const FTP_CODE_ENTERING_PASSIVE: u16 = 227;
+const FTP_CODE_USER_LOGGED_IN: u16 = 230;
+const FTP_CODE_FILE_ACTION_OK: u16 = 250;
+const FTP_CODE_NEED_PASSWORD: u16 = 331;
 
 /// Validated configuration for `BambuFtpsUploader`.
 ///
@@ -124,8 +136,8 @@ impl BambuFtpsUploader {
     pub fn captured_tls_fingerprint(&self) -> Option<String> {
         self.last_captured_fingerprint
             .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Validates `local_path` (plate 1) and `target`, then uploads over Implicit FTPS (`:990`).
@@ -147,22 +159,26 @@ impl BambuFtpsUploader {
         plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
-        // PROG-064: validate remote target and local .3mf archive before opening any socket.
+        // PROG-064: validate remote target and open/validate local .3mf fd before any socket I/O.
         let resolved = resolve_upload_paths(&target)?;
-        let validated_meta = validate_3mf_file(local_path, plate_index)?;
+        let path_owned = local_path.to_path_buf();
+        let (std_file, validated_meta) = tokio::task::spawn_blocking(move || {
+            open_and_validate_3mf_file(&path_owned, plate_index)
+        })
+        .await
+        .map_err(|err| PrintError::ProtocolError(format!("3MF validation task failed: {err}")))??;
+        let async_file = File::from_std(std_file);
 
-        let access_code = self
-            .credentials
-            .get_access_code(&self.config.serial)?
-            .ok_or_else(|| {
-                PrintError::KeychainError(format!(
-                    "missing LAN access code in credential store for printer '{}'",
-                    self.config.serial
-                ))
-            })?;
+        let access_code = load_access_code(self.credentials.as_ref(), &self.config.serial)?;
 
+        // Lock subsequent uploads on this uploader to the TOFU-captured fingerprint if no static pin.
+        let effective_pin = self
+            .config
+            .tls_cert_sha256
+            .clone()
+            .or_else(|| self.captured_tls_fingerprint());
         let verifier = Arc::new(PinnedLanCertVerifier::from_optional_pin(
-            self.config.tls_cert_sha256.as_deref(),
+            effective_pin.as_deref(),
         )?);
         let tls_config = build_ftps_tls_config(Arc::clone(&verifier))?;
         let connector = TlsConnector::from(Arc::clone(&tls_config));
@@ -191,23 +207,29 @@ impl BambuFtpsUploader {
         .map_err(|_| PrintError::ProtocolError("FTPS control TLS handshake timed out".to_owned()))?
         .map_err(|err| map_tls_error(&verifier, "FTPS control TLS handshake failed", err))?;
 
-        if let Some(fp) = verifier.captured_fingerprint_hex()
-            && let Ok(mut guard) = self.last_captured_fingerprint.lock()
-        {
+        if let Some(fp) = verifier.captured_fingerprint_hex() {
+            let mut guard = self
+                .last_captured_fingerprint
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             *guard = Some(fp);
         }
 
         let mut ctrl = BufReader::new(ctrl_tls);
         let greeting = read_ftp_reply(&mut ctrl, self.config.io_timeout).await?;
-        expect_ftp_code(&greeting, &[220], "FTPS greeting")?;
+        expect_ftp_code(&greeting, &[FTP_CODE_SERVICE_READY], "FTPS greeting")?;
 
         // Authenticate with USER bblp + zeroized PASS <access_code>.
         let user_cmd = format!("USER {BAMBU_FTPS_USERNAME}\r\n");
         let user_reply =
             send_ftp_command(&mut ctrl, user_cmd.as_bytes(), self.config.io_timeout).await?;
-        expect_ftp_code(&user_reply, &[230, 331], "USER")?;
+        expect_ftp_code(
+            &user_reply,
+            &[FTP_CODE_USER_LOGGED_IN, FTP_CODE_NEED_PASSWORD],
+            "USER",
+        )?;
 
-        if user_reply.code == 331 {
+        if user_reply.code == FTP_CODE_NEED_PASSWORD {
             let mut pass_cmd = Zeroizing::new(Vec::with_capacity(
                 5 + access_code.expose_secret().len() + 2,
             ));
@@ -218,22 +240,28 @@ impl BambuFtpsUploader {
             drop(pass_cmd);
             drop(access_code);
             let pass_reply = pass_res?;
-            expect_ftp_code(&pass_reply, &[230], "PASS")?;
+            // Omit server reply text on PASS failure so a hostile server echoing the password cannot leak it.
+            if pass_reply.code != FTP_CODE_USER_LOGGED_IN {
+                return Err(PrintError::ProtocolError(format!(
+                    "FTPS PASS rejected with code {}",
+                    pass_reply.code
+                )));
+            }
         } else {
             drop(access_code);
         }
 
         let pbsz_reply = send_ftp_command(&mut ctrl, b"PBSZ 0\r\n", self.config.io_timeout).await?;
-        expect_ftp_code(&pbsz_reply, &[200], "PBSZ 0")?;
+        expect_ftp_code(&pbsz_reply, &[FTP_CODE_COMMAND_OK], "PBSZ 0")?;
 
         let prot_reply = send_ftp_command(&mut ctrl, b"PROT P\r\n", self.config.io_timeout).await?;
-        expect_ftp_code(&prot_reply, &[200], "PROT P")?;
+        expect_ftp_code(&prot_reply, &[FTP_CODE_COMMAND_OK], "PROT P")?;
 
         let type_reply = send_ftp_command(&mut ctrl, b"TYPE I\r\n", self.config.io_timeout).await?;
-        expect_ftp_code(&type_reply, &[200], "TYPE I")?;
+        expect_ftp_code(&type_reply, &[FTP_CODE_COMMAND_OK], "TYPE I")?;
 
         let pasv_reply = send_ftp_command(&mut ctrl, b"PASV\r\n", self.config.io_timeout).await?;
-        expect_ftp_code(&pasv_reply, &[227], "PASV")?;
+        expect_ftp_code(&pasv_reply, &[FTP_CODE_ENTERING_PASSIVE], "PASV")?;
 
         // Fail closed if server returns a non-LAN or foreign IP in 227 response.
         let data_addr = parse_pasv_response(&pasv_reply.text, self.config.addr)?;
@@ -254,18 +282,37 @@ impl BambuFtpsUploader {
         let stor_cmd = format!("STOR {}\r\n", resolved.remote_path);
         let stor_reply =
             send_ftp_command(&mut ctrl, stor_cmd.as_bytes(), self.config.io_timeout).await?;
-        expect_ftp_code(&stor_reply, &[125, 150], "STOR")?;
+        expect_ftp_code(
+            &stor_reply,
+            &[FTP_CODE_DATA_ALREADY_OPEN, FTP_CODE_FILE_OK_OPENING_DATA],
+            "STOR",
+        )?;
 
-        let mut data_tls = timeout(
+        let data_tls_res = timeout(
             self.config.io_timeout,
             connector.connect(server_name, data_tcp),
         )
-        .await
-        .map_err(|_| PrintError::ProtocolError("FTPS data TLS handshake timed out".to_owned()))?
-        .map_err(|err| map_tls_error(&verifier, "FTPS data TLS handshake failed", err))?;
+        .await;
+        let mut data_tls = match data_tls_res {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                let mapped = map_tls_error(&verifier, "FTPS data TLS handshake failed", err);
+                if matches!(mapped, PrintError::TlsPinMismatch { .. }) {
+                    return Err(mapped);
+                }
+                return Err(surface_control_rejection_or(&mut ctrl, mapped).await);
+            }
+            Err(_) => {
+                return Err(surface_control_rejection_or(
+                    &mut ctrl,
+                    PrintError::ProtocolError("FTPS data TLS handshake timed out".to_owned()),
+                )
+                .await);
+            }
+        };
 
         let transfer_result = stream_file_to_data_socket(
-            local_path,
+            async_file,
             validated_meta.file_size,
             &mut data_tls,
             self.config.io_timeout,
@@ -277,26 +324,18 @@ impl BambuFtpsUploader {
             Ok(outcome) => outcome,
             Err(data_err) => {
                 drop(data_tls);
-                // Surface server-side control rejection (e.g. 522 session reuse required) if present.
-                if let Ok(ctrl_reply) = read_ftp_reply(
-                    &mut ctrl,
-                    Duration::from_secs(FTPS_ERROR_REPLY_TIMEOUT_SECS),
-                )
-                .await
-                {
-                    return Err(PrintError::ProtocolError(format!(
-                        "FTPS STOR failed (server reply {}): {}",
-                        ctrl_reply.code, ctrl_reply.text
-                    )));
-                }
-                return Err(data_err);
+                return Err(surface_control_rejection_or(&mut ctrl, data_err).await);
             }
         };
 
         drop(data_tls);
 
         let done_reply = read_ftp_reply(&mut ctrl, self.config.io_timeout).await?;
-        expect_ftp_code(&done_reply, &[226, 250], "STOR completion")?;
+        expect_ftp_code(
+            &done_reply,
+            &[FTP_CODE_TRANSFER_COMPLETE, FTP_CODE_FILE_ACTION_OK],
+            "STOR completion",
+        )?;
 
         // Best-effort clean QUIT + TLS close_notify on control channel.
         let _ = send_ftp_command(
@@ -318,6 +357,21 @@ impl BambuFtpsUploader {
             sha256_hex,
         })
     }
+}
+
+async fn surface_control_rejection_or(
+    ctrl: &mut BufReader<TlsStream<TcpStream>>,
+    fallback: PrintError,
+) -> PrintError {
+    if let Ok(ctrl_reply) =
+        read_ftp_reply(ctrl, Duration::from_secs(FTPS_ERROR_REPLY_TIMEOUT_SECS)).await
+    {
+        return PrintError::ProtocolError(format!(
+            "FTPS STOR failed (server reply {}): {}",
+            ctrl_reply.code, ctrl_reply.text
+        ));
+    }
+    fallback
 }
 
 /// Builds a shared `rustls::ClientConfig` backed by `ClientSessionMemoryCache` so
@@ -420,7 +474,8 @@ async fn read_ftp_reply<R: AsyncRead + Unpin>(
             )));
         }
 
-        let line = read_bounded_line(reader, io_timeout).await?;
+        let line = read_bounded_utf8_line(reader, FTPS_MAX_RESPONSE_LINE_BYTES, io_timeout, "FTPS")
+            .await?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
 
         if let Some(code_str) = trimmed.get(0..3)
@@ -460,36 +515,6 @@ async fn read_ftp_reply<R: AsyncRead + Unpin>(
     }
 }
 
-async fn read_bounded_line<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-    io_timeout: Duration,
-) -> Result<String, PrintError> {
-    let mut buf = Vec::with_capacity(128);
-    let bytes_read = timeout(
-        io_timeout,
-        reader
-            .take((FTPS_MAX_RESPONSE_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut buf),
-    )
-    .await
-    .map_err(|_| PrintError::ProtocolError("FTPS control read timed out".to_owned()))??;
-
-    if bytes_read == 0 {
-        return Err(PrintError::ProtocolError(
-            "FTPS control connection closed unexpectedly".to_owned(),
-        ));
-    }
-    if buf.len() > FTPS_MAX_RESPONSE_LINE_BYTES {
-        return Err(PrintError::ProtocolError(format!(
-            "FTPS response line exceeded maximum length of {FTPS_MAX_RESPONSE_LINE_BYTES} bytes"
-        )));
-    }
-
-    String::from_utf8(buf).map_err(|_| {
-        PrintError::ProtocolError("FTPS server sent non-UTF-8 control response".to_owned())
-    })
-}
-
 fn expect_ftp_code(reply: &FtpReply, allowed: &[u16], stage: &str) -> Result<(), PrintError> {
     if allowed.contains(&reply.code) {
         return Ok(());
@@ -501,20 +526,12 @@ fn expect_ftp_code(reply: &FtpReply, allowed: &[u16], stage: &str) -> Result<(),
 }
 
 async fn stream_file_to_data_socket(
-    local_path: &Path,
+    mut file: File,
     expected_total_bytes: u64,
     data_tls: &mut TlsStream<TcpStream>,
     io_timeout: Duration,
     on_progress: &ProgressCallback,
 ) -> Result<(u64, String), PrintError> {
-    let mut file = File::open(local_path).await?;
-    let total_bytes = file.metadata().await?.len();
-    if total_bytes != expected_total_bytes {
-        return Err(PrintError::ProtocolError(format!(
-            "local 3MF file size changed between validation ({expected_total_bytes}) and upload ({total_bytes})"
-        )));
-    }
-
     let mut hasher = Sha256::new();
     let mut chunk = vec![0u8; FTPS_UPLOAD_CHUNK_BYTES];
     let mut bytes_sent = 0u64;
@@ -524,6 +541,17 @@ async fn stream_file_to_data_socket(
         if read_len == 0 {
             break;
         }
+        let read_u64 = u64::try_from(read_len)
+            .map_err(|_| PrintError::ProtocolError("FTPS chunk length overflows u64".to_owned()))?;
+        let next_bytes_sent = bytes_sent.checked_add(read_u64).ok_or_else(|| {
+            PrintError::ProtocolError("FTPS uploaded byte counter overflow".to_owned())
+        })?;
+        if next_bytes_sent > expected_total_bytes {
+            return Err(PrintError::ProtocolError(format!(
+                "local 3MF file grew during upload (expected {expected_total_bytes} bytes)"
+            )));
+        }
+
         let slice = &chunk[..read_len];
         hasher.update(slice);
 
@@ -531,15 +559,14 @@ async fn stream_file_to_data_socket(
             .await
             .map_err(|_| PrintError::ProtocolError("FTPS data write timed out".to_owned()))??;
 
-        bytes_sent = bytes_sent
-            .checked_add(u64::try_from(read_len).map_err(|_| {
-                PrintError::ProtocolError("FTPS chunk length overflows u64".to_owned())
-            })?)
-            .ok_or_else(|| {
-                PrintError::ProtocolError("FTPS uploaded byte counter overflow".to_owned())
-            })?;
+        bytes_sent = next_bytes_sent;
+        on_progress(bytes_sent, expected_total_bytes);
+    }
 
-        on_progress(bytes_sent, total_bytes);
+    if bytes_sent != expected_total_bytes {
+        return Err(PrintError::ProtocolError(format!(
+            "local 3MF file truncated during upload (sent {bytes_sent} of {expected_total_bytes} bytes)"
+        )));
     }
 
     timeout(io_timeout, async {
@@ -550,30 +577,5 @@ async fn stream_file_to_data_socket(
     .map_err(|_| PrintError::ProtocolError("FTPS data shutdown timed out".to_owned()))??;
 
     let digest = hasher.finalize();
-    let sha_hex = encode_hex_slice(&digest);
-    Ok((bytes_sent, sha_hex))
-}
-
-fn map_tls_error(
-    verifier: &PinnedLanCertVerifier,
-    context: &str,
-    err: std::io::Error,
-) -> PrintError {
-    if let Some(mismatch) = verifier.last_mismatch() {
-        return PrintError::TlsPinMismatch {
-            expected: mismatch.expected,
-            actual: mismatch.actual,
-        };
-    }
-    PrintError::ProtocolError(format!("{context}: {err}"))
-}
-
-fn encode_hex_slice(bytes: &[u8]) -> String {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0F)]));
-    }
-    out
+    Ok((bytes_sent, encode_hex_lower(&digest)))
 }

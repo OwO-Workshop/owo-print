@@ -6,6 +6,7 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use owo_print_core::{AccessCode, CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError};
 use rustls::pki_types::ServerName;
@@ -16,8 +17,11 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::camera::{BAMBU_CAMERA_USERNAME, BambuCameraConfig, current_timestamp_ms};
+use crate::camera::{
+    BAMBU_CAMERA_USERNAME, BambuCameraConfig, CAMERA_SHUTDOWN_TIMEOUT_SECS, current_timestamp_ms,
+};
 use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config};
+use crate::transport::map_tls_error;
 
 /// Exact byte length of the `:6000` binary authentication packet.
 pub const LEGACY_AUTH_PACKET_LEN: usize = 80;
@@ -40,8 +44,8 @@ pub const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
 /// JPEG End-of-Image marker (`0xFF 0xD9`).
 pub const JPEG_EOI: [u8; 2] = [0xFF, 0xD9];
 
-/// Minimum valid JPEG payload length (SOI + EOI).
-const MIN_JPEG_BYTES: usize = 4;
+/// Minimum valid JPEG payload length (2-byte SOI + 2-byte EOI).
+pub const MIN_JPEG_BYTES: usize = 4;
 
 /// Zeroizing 80-byte Bambu `:6000` camera authentication packet.
 #[derive(Clone)]
@@ -243,16 +247,7 @@ pub(crate) async fn start_legacy_6000_stream(
     let mut tls = timeout(config.io_timeout, connector.connect(server_name, tcp))
         .await
         .map_err(|_| PrintError::ProtocolError("legacy camera TLS handshake timed out".to_owned()))?
-        .map_err(|err| {
-            if let Some(mismatch) = verifier.last_mismatch() {
-                PrintError::TlsPinMismatch {
-                    expected: mismatch.expected,
-                    actual: mismatch.actual,
-                }
-            } else {
-                PrintError::ProtocolError(format!("legacy camera TLS handshake failed: {err}"))
-            }
-        })?;
+        .map_err(|err| map_tls_error(&verifier, "legacy camera TLS handshake failed", err))?;
 
     let auth_packet = build_legacy_auth_packet(BAMBU_CAMERA_USERNAME, &access_code)?;
     drop(access_code);
@@ -294,7 +289,11 @@ pub(crate) async fn start_legacy_6000_stream(
                 }
             }
         }
-        let _ = tls.shutdown().await;
+        let _ = timeout(
+            Duration::from_secs(CAMERA_SHUTDOWN_TIMEOUT_SECS),
+            tls.shutdown(),
+        )
+        .await;
     });
 
     Ok(rx)

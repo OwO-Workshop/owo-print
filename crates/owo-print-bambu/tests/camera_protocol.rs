@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use owo_print_bambu::{
     BAMBU_CAMERA_USERNAME, BAMBU_LEGACY_CAMERA_PORT, BAMBU_RTSPS_PORT, BambuCameraConfig,
-    BambuCameraStreamer, H264RtpDepacketizer, JPEG_EOI, JPEG_SOI, LEGACY_AUTH_COMMAND,
-    LEGACY_AUTH_MAGIC, LEGACY_AUTH_PACKET_LEN, LEGACY_FRAME_HEADER_LEN, MAX_FRAME_BYTES,
-    ResolvedCameraProtocol, RtspsDecoderMode, RtspsVideoCodec, build_ffmpeg_videotoolbox_args,
-    build_legacy_auth_packet, lan_crypto_provider, parse_legacy_frame_header,
-    parse_sdp_video_track, resolve_camera_protocol, sha256_hex, validate_jpeg_frame,
+    BambuCameraStreamer, H264RtpDepacketizer, HevcRtpDepacketizer, JPEG_EOI, JPEG_SOI,
+    JpegStreamExtractor, LEGACY_AUTH_COMMAND, LEGACY_AUTH_MAGIC, LEGACY_AUTH_PACKET_LEN,
+    LEGACY_FRAME_HEADER_LEN, MAX_FRAME_BYTES, ResolvedCameraProtocol, RtspsDecoderMode,
+    RtspsVideoCodec, build_ffmpeg_videotoolbox_args, build_legacy_auth_packet, lan_crypto_provider,
+    parse_legacy_frame_header, parse_sdp_video_track, resolve_camera_protocol, sha256_hex,
+    validate_jpeg_frame,
 };
 use owo_print_core::{
     AccessCode, CameraFrameFormat, CameraProtocol, CredentialStore, InMemoryCredentialStore,
@@ -440,6 +441,8 @@ async fn rtsps_322_mock_tls_server_streams_interleaved_h264_and_redacts_auth_err
     let h264_args = build_ffmpeg_videotoolbox_args(RtspsVideoCodec::H264);
     assert!(h264_args.contains(&"-hwaccel"));
     assert!(h264_args.contains(&"videotoolbox"));
+    assert!(h264_args.contains(&"-pix_fmt"));
+    assert!(h264_args.contains(&"yuvj420p"));
     assert!(h264_args.contains(&"pipe:0"));
     assert!(h264_args.contains(&"pipe:1"));
     assert!(
@@ -745,12 +748,12 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
         0x00, 0x02, 0x68, 0xCE, // NAL 2 (2 bytes)
     ];
     let rtp = build_interleaved_rtp_packet(0, true, 1, 90_000, &stap_a_payload);
-    let au = depkt.push_rtp_packet(&rtp[4..])?;
+    let aus = depkt.push_rtp_packet(&rtp[4..])?;
     assert_eq!(
-        au,
-        Some(vec![
+        aus,
+        vec![vec![
             0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE
-        ])
+        ]]
     );
 
     // Oversized FU-A fragment exceeding max_frame_bytes (16) fails closed.
@@ -761,6 +764,79 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
         depkt.push_rtp_packet(&big_rtp[4..]),
         Err(PrintError::ProtocolError(_))
     ));
+
+    // Timestamp boundary after marker-less frame + single-packet marker=true emits BOTH frames.
+    let mut depkt2 = H264RtpDepacketizer::new(64, Vec::new());
+    let p1 = build_interleaved_rtp_packet(0, false, 1, 1000, &[0x65, 0x11]);
+    assert!(depkt2.push_rtp_packet(&p1[4..])?.is_empty());
+    let p2 = build_interleaved_rtp_packet(0, true, 2, 2000, &[0x41, 0x22]);
+    let both = depkt2.push_rtp_packet(&p2[4..])?;
+    assert_eq!(
+        both,
+        vec![
+            vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x11],
+            vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x22],
+        ]
+    );
+
+    // Stale FU-A start at ts=3000 is discarded on ts=4000, and S=1&&E=1 is rejected.
+    let fua_start = build_interleaved_rtp_packet(0, false, 3, 3000, &[0x5C, 0x81, 0xAA]);
+    assert!(depkt2.push_rtp_packet(&fua_start[4..])?.is_empty());
+    let fua_end_wrong_ts = build_interleaved_rtp_packet(0, true, 4, 4000, &[0x5C, 0x41, 0xBB]);
+    assert!(depkt2.push_rtp_packet(&fua_end_wrong_ts[4..])?.is_empty());
+    let fua_both_bits = build_interleaved_rtp_packet(0, true, 5, 5000, &[0x5C, 0xC1, 0xCC]);
+    assert!(matches!(
+        depkt2.push_rtp_packet(&fua_both_bits[4..]),
+        Err(PrintError::ProtocolError(_))
+    ));
+
+    // HEVC RFC 7798 depacketizer: single NAL and FU reassembly.
+    let mut hevc = HevcRtpDepacketizer::new(64, Vec::new());
+    let hevc_single = build_interleaved_rtp_packet(0, true, 1, 90_000, &[0x26, 0x01, 0xAA]);
+    assert_eq!(
+        hevc.push_rtp_packet(&hevc_single[4..])?,
+        vec![vec![0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAA]]
+    );
+    let hevc_fu_s =
+        build_interleaved_rtp_packet(0, false, 2, 93_000, &[0x62, 0x01, 0x80 | 19, 0x11]);
+    let hevc_fu_e =
+        build_interleaved_rtp_packet(0, true, 3, 93_000, &[0x62, 0x01, 0x40 | 19, 0x22]);
+    assert!(hevc.push_rtp_packet(&hevc_fu_s[4..])?.is_empty());
+    assert_eq!(
+        hevc.push_rtp_packet(&hevc_fu_e[4..])?,
+        vec![vec![0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x11, 0x22]]
+    );
+
+    // SDP a=control hardening: uppercase scheme, http scheme, prefix-bypass, injection rejected;
+    // rtsp:// same-host and root-relative /track resolved safely.
+    for bad_ctrl in [
+        "RTSPS://8.8.8.8:322/streaming/live/1",
+        "http://192.168.1.50:322/streaming/live/1",
+        "rtsps://192.168.1.50:322@8.8.8.8/streaming/live/1",
+        "trackID=0 RTSP/1.0",
+    ] {
+        let sdp = format!(
+            "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:{bad_ctrl}\r\n"
+        );
+        assert!(
+            parse_sdp_video_track(&sdp, base_url).is_err(),
+            "expected SDP rejection for a=control:{bad_ctrl}"
+        );
+    }
+
+    let rtsp_same_host_sdp = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:rtsp://192.168.1.50:322/streaming/live/1/trackID=0\r\n";
+    let parsed_same = parse_sdp_video_track(rtsp_same_host_sdp, base_url)?;
+    assert_eq!(
+        parsed_same.control_uri,
+        "rtsps://192.168.1.50:322/streaming/live/1/trackID=0"
+    );
+
+    let root_rel_sdp = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:/streaming/live/1/trackID=0\r\n";
+    let parsed_root = parse_sdp_video_track(root_rel_sdp, base_url)?;
+    assert_eq!(
+        parsed_root.control_uri,
+        "rtsps://192.168.1.50:322/streaming/live/1/trackID=0"
+    );
 
     // BambuCameraConfig::for_printer selects :322 for H2C and :6000 for P1S under strict LAN guard.
     let lan_ip = LanGuard::strict().parse_ip("192.168.1.50")?;
@@ -773,6 +849,20 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
     )?;
     assert_eq!(h2c_cfg.addr.port(), BAMBU_RTSPS_PORT);
 
+    // CustomBinary path validation rejects empty and `..`.
+    let mut bad_bin_cfg = h2c_cfg.clone();
+    bad_bin_cfg.decoder_mode = RtspsDecoderMode::CustomBinary(std::path::PathBuf::new());
+    assert!(matches!(
+        bad_bin_cfg.validate(),
+        Err(PrintError::ConfigError(_))
+    ));
+    bad_bin_cfg.decoder_mode =
+        RtspsDecoderMode::CustomBinary(std::path::PathBuf::from("../evil-ffmpeg"));
+    assert!(matches!(
+        bad_bin_cfg.validate(),
+        Err(PrintError::ConfigError(_))
+    ));
+
     let p1s_cfg = BambuCameraConfig::for_printer(
         lan_ip,
         TEST_SERIAL,
@@ -782,5 +872,128 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
     )?;
     assert_eq!(p1s_cfg.addr.port(), BAMBU_LEGACY_CAMERA_PORT);
 
+    Ok(())
+}
+
+#[test]
+fn jpeg_stream_extractor_handles_embedded_eoi_in_app1_segment_and_enforces_max_bytes()
+-> Result<(), PrintError> {
+    let mut jpeg = Vec::new();
+    jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+    jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x06, 0xAA, 0xFF, 0xD9, 0xBB]); // APP1 len=6 containing FF D9
+    jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00]); // SOS len=4
+    jpeg.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34]); // entropy data with stuffed FF 00
+    jpeg.extend_from_slice(&[0xFF, 0xD9]); // real EOI
+
+    let mut extractor = JpegStreamExtractor::new(1024);
+    let frames = extractor.push_bytes(&jpeg)?;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0], jpeg);
+
+    let mut tiny = JpegStreamExtractor::new(8);
+    assert!(matches!(
+        tiny.push_bytes(&jpeg),
+        Err(PrintError::ProtocolError(_))
+    ));
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rtsps_piped_decoder_emits_jpeg_frames_and_kills_child_on_drop() -> Result<(), PrintError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script_path = std::env::temp_dir().join(format!(
+        "owo-print-mock-vt-decoder-{}.sh",
+        std::process::id()
+    ));
+    let script = "#!/bin/sh\nprintf '\\377\\330\\377\\341\\000\\006\\252\\377\\331\\273\\377\\332\\000\\004\\001\\000\\022\\377\\331'\nsleep 30\n";
+    std::fs::write(&script_path, script)?;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+
+    let (acceptor, cert_sha) = generate_self_signed_acceptor()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let lan_addr =
+        LanGuard::allow_loopback_for_tests().validate_socket_addr(listener.local_addr()?)?;
+
+    let server_handle = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(tls) = acceptor.accept(tcp).await else {
+            return;
+        };
+        let mut reader = BufReader::new(tls);
+        for _ in 0..4 {
+            let Ok((req_line, headers)) = read_rtsp_request(&mut reader).await else {
+                return;
+            };
+            let cseq = headers
+                .iter()
+                .find_map(|h| h.strip_prefix("CSeq:"))
+                .map_or("1", str::trim)
+                .to_owned();
+            if req_line.starts_with("OPTIONS ") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n").as_bytes())
+                    .await;
+            } else if req_line.starts_with("DESCRIBE ") {
+                let sdp = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n";
+                let resp = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n{sdp}",
+                    sdp.len()
+                );
+                let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+            } else if req_line.starts_with("SETUP ") {
+                let resp = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 77\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+                );
+                let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+            } else if req_line.starts_with("PLAY ") {
+                let resp = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 77\r\n\r\n");
+                let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                let _ = reader.get_mut().flush().await;
+                let pkt = build_interleaved_rtp_packet(0, true, 1, 90_000, &[0x65, 0x88]);
+                let _ = reader.get_mut().write_all(&pkt).await;
+                let _ = reader.get_mut().flush().await;
+                let mut buf = [0u8; 8];
+                let _ = reader.read(&mut buf).await;
+                break;
+            }
+            let _ = reader.get_mut().flush().await;
+        }
+    });
+
+    let creds = test_credentials()?;
+    let mut cfg = BambuCameraConfig::new(
+        lan_addr,
+        TEST_SERIAL,
+        PrinterModel::H2C,
+        CameraProtocol::Rtsps322,
+        Some(cert_sha),
+    )?;
+    cfg.decoder_mode = RtspsDecoderMode::CustomBinary(script_path.clone());
+
+    let streamer = BambuCameraStreamer::new(cfg, creds)?;
+    let mut stream = streamer.start_stream().await?;
+
+    let frame = timeout(TEST_TIMEOUT, stream.recv())
+        .await
+        .map_err(|_| {
+            PrintError::ProtocolError("timed out waiting for piped JPEG frame".to_owned())
+        })?
+        .ok_or_else(|| {
+            PrintError::ProtocolError("piped decoder stream closed early".to_owned())
+        })??;
+    assert_eq!(frame.format, CameraFrameFormat::Jpeg);
+    assert!(frame.bytes.starts_with(&JPEG_SOI));
+    assert!(frame.bytes.ends_with(&JPEG_EOI));
+    assert_eq!(frame.bytes.len(), 19);
+
+    drop(stream);
+    let _ = timeout(Duration::from_secs(2), server_handle).await;
+    let _ = std::fs::remove_file(&script_path);
     Ok(())
 }

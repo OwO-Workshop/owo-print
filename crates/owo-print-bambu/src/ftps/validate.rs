@@ -5,6 +5,8 @@
 
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 use owo_print_core::{PrintError, UploadTarget};
@@ -18,26 +20,31 @@ const ZIP_CENTRAL_DIR_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
 /// ZIP end-of-central-directory record magic (`PK\x05\x06`).
 const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
 
-/// ZIP64 end-of-central-directory locator magic (`PK\x06\x07`).
-const ZIP64_EOCD_LOCATOR_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
-
-/// ZIP64 end-of-central-directory record magic (`PK\x06\x06`).
-const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
-
 /// Fixed size of a ZIP end-of-central-directory record without comment.
 const ZIP_EOCD_MIN_LEN: usize = 22;
-
-/// Fixed size of a ZIP64 end-of-central-directory locator.
-const ZIP64_LOCATOR_LEN: usize = 20;
-
-/// Fixed size of a ZIP64 end-of-central-directory record header.
-const ZIP64_EOCD_MIN_LEN: usize = 56;
 
 /// Fixed size of a ZIP central directory file header before variable fields.
 const ZIP_CD_HEADER_LEN: usize = 46;
 
 /// Fixed size of a ZIP local file header before variable fields.
 const ZIP_LOCAL_HEADER_LEN: usize = 30;
+
+/// EOCD field byte offsets per APPNOTE.TXT §4.3.16.
+const EOCD_OFF_DISK_NUM: usize = 4;
+const EOCD_OFF_CD_DISK: usize = 6;
+const EOCD_OFF_TOTAL_ENTRIES: usize = 10;
+const EOCD_OFF_CD_SIZE: usize = 12;
+const EOCD_OFF_CD_OFFSET: usize = 16;
+const EOCD_OFF_COMMENT_LEN: usize = 20;
+
+/// Central directory header field byte offsets per APPNOTE.TXT §4.3.12.
+const CD_OFF_NAME_LEN: usize = 28;
+const CD_OFF_EXTRA_LEN: usize = 30;
+const CD_OFF_COMMENT_LEN: usize = 32;
+const CD_OFF_LOCAL_HEADER_OFFSET: usize = 42;
+
+/// Local file header field byte offset for filename length per APPNOTE.TXT §4.3.7.
+const LOCAL_OFF_NAME_LEN: usize = 26;
 
 /// Maximum byte span from EOF scanned for a ZIP EOCD record (22 + max 65535-byte comment).
 const MAX_EOCD_SEARCH_BYTES: u64 = (ZIP_EOCD_MIN_LEN as u64) + u16::MAX as u64;
@@ -46,19 +53,16 @@ const MAX_EOCD_SEARCH_BYTES: u64 = (ZIP_EOCD_MIN_LEN as u64) + u16::MAX as u64;
 const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum accepted ZIP entry count inside a `.3mf` archive.
-const MAX_ZIP_ENTRIES: u64 = 65_535;
+const MAX_ZIP_ENTRIES: u64 = 65_534;
 
 /// Maximum length of a single sanitized FTP filename or directory segment.
-const MAX_REMOTE_SEGMENT_LEN: usize = 255;
+pub const MAX_REMOTE_SEGMENT_LEN: usize = 255;
 
-/// ZIP64 sentinel value indicating the true count or offset lives in the ZIP64 record.
+/// ZIP64 sentinel value indicating an unsupported > 65534 entry or multi-disk archive.
 const ZIP64_SENTINEL_U16: u16 = u16::MAX;
 
-/// ZIP64 sentinel value indicating the true size or offset lives in the ZIP64 record.
+/// ZIP64 sentinel value indicating an unsupported > 4 GiB archive offset or size.
 const ZIP64_SENTINEL_U32: u32 = u32::MAX;
-
-/// ZIP64 extended information extra-field header ID.
-const ZIP64_EXTRA_FIELD_ID: u16 = 0x0001;
 
 /// Sanitized FTPS destination paths and matching MQTT `project_file` URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +199,17 @@ pub fn validate_3mf_bytes(data: &[u8], plate_index: u32) -> Result<Validated3mfM
 
 /// Validates a local `.gcode.3mf` file on disk using bounded streaming reads (rejects symlinks and `..`).
 pub fn validate_3mf_file(path: &Path, plate_index: u32) -> Result<Validated3mfMeta, PrintError> {
+    let (_file, meta) = open_and_validate_3mf_file(path, plate_index)?;
+    Ok(meta)
+}
+
+/// Opens a local non-symlink `.gcode.3mf` file once, validates its ZIP structure and required
+/// plate entry, and rewinds the validated file descriptor to byte 0 so callers can stream the
+/// exact checked descriptor without a path-swap TOCTOU window.
+pub(crate) fn open_and_validate_3mf_file(
+    path: &Path,
+    plate_index: u32,
+) -> Result<(File, Validated3mfMeta), PrintError> {
     if path.as_os_str().is_empty() {
         return Err(PrintError::ProtocolError(
             "local 3MF path must not be empty".to_owned(),
@@ -218,14 +233,29 @@ pub fn validate_3mf_file(path: &Path, plate_index: u32) -> Result<Validated3mfMe
     }
 
     let mut file = File::open(path)?;
-    let file_size = file.metadata()?.len();
-    validate_3mf_reader(&mut file, file_size, plate_index)
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(PrintError::ProtocolError(
+            "local 3MF path must be a regular non-symlink file".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    if symlink_meta.dev() != opened_meta.dev() || symlink_meta.ino() != opened_meta.ino() {
+        return Err(PrintError::ProtocolError(
+            "local 3MF file changed while opening (TOCTOU symlink guard)".to_owned(),
+        ));
+    }
+
+    let file_size = opened_meta.len();
+    let meta = validate_3mf_reader(&mut file, file_size, plate_index)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok((file, meta))
 }
 
 struct CentralDirectoryLocator {
     entry_count: u64,
-    cd_size: u64,
-    cd_offset: u64,
+    central_dir_size: u64,
+    central_dir_offset: u64,
 }
 
 fn validate_3mf_reader<R: Read + Seek>(
@@ -257,38 +287,45 @@ fn validate_3mf_reader<R: Read + Seek>(
         ));
     }
 
-    let cd = locate_central_directory(reader, file_size)?;
-    if cd.entry_count == 0 || cd.entry_count > MAX_ZIP_ENTRIES {
+    let central_dir = locate_central_directory(reader, file_size)?;
+    if central_dir.entry_count == 0 || central_dir.entry_count > MAX_ZIP_ENTRIES {
         return Err(PrintError::ProtocolError(format!(
             "3MF ZIP entry count ({}) out of supported range 1..={MAX_ZIP_ENTRIES}",
-            cd.entry_count
+            central_dir.entry_count
         )));
     }
-    if cd.cd_size > MAX_ZIP_CENTRAL_DIR_BYTES {
+    if central_dir.central_dir_size > MAX_ZIP_CENTRAL_DIR_BYTES {
         return Err(PrintError::ProtocolError(format!(
             "3MF ZIP central directory ({} bytes) exceeds maximum of {MAX_ZIP_CENTRAL_DIR_BYTES} bytes",
-            cd.cd_size
+            central_dir.central_dir_size
         )));
     }
-    let cd_end = cd.cd_offset.checked_add(cd.cd_size).ok_or_else(|| {
-        PrintError::ProtocolError("3MF ZIP central directory offset overflows u64".to_owned())
-    })?;
-    if cd_end > file_size {
+    let central_dir_end = central_dir
+        .central_dir_offset
+        .checked_add(central_dir.central_dir_size)
+        .ok_or_else(|| {
+            PrintError::ProtocolError("3MF ZIP central directory offset overflows u64".to_owned())
+        })?;
+    if central_dir_end > file_size {
         return Err(PrintError::ProtocolError(
             "3MF ZIP central directory extends past end of file".to_owned(),
         ));
     }
 
-    let cd_len = usize::try_from(cd.cd_size).map_err(|_| {
+    let central_dir_len = usize::try_from(central_dir.central_dir_size).map_err(|_| {
         PrintError::ProtocolError("3MF ZIP central directory length overflows usize".to_owned())
     })?;
-    let mut cd_buf = vec![0u8; cd_len];
-    reader.seek(SeekFrom::Start(cd.cd_offset))?;
-    reader.read_exact(&mut cd_buf)?;
+    let mut central_dir_bytes = vec![0u8; central_dir_len];
+    reader.seek(SeekFrom::Start(central_dir.central_dir_offset))?;
+    reader.read_exact(&mut central_dir_bytes)?;
 
     let target_entry = format!("Metadata/plate_{plate_index}.gcode");
-    let matched_local_offset =
-        find_central_directory_entry(&cd_buf, cd.entry_count, &target_entry, file_size)?;
+    let matched_local_offset = find_central_directory_entry(
+        &central_dir_bytes,
+        central_dir.entry_count,
+        &target_entry,
+        file_size,
+    )?;
 
     let Some(local_offset) = matched_local_offset else {
         return Err(PrintError::ProtocolError(format!(
@@ -326,8 +363,14 @@ fn locate_central_directory<R: Read + Seek>(
 
     let mut eocd_pos = None;
     for pos in (0..=max_eocd_pos).rev() {
-        if tail.get(pos..pos + 4) == Some(ZIP_EOCD_SIG.as_slice()) {
-            let comment_len = usize::from(read_u16_le(&tail, pos + 20)?);
+        let sig_end = pos
+            .checked_add(4)
+            .ok_or_else(|| PrintError::ProtocolError("ZIP EOCD scan overflow".to_owned()))?;
+        if tail.get(pos..sig_end) == Some(ZIP_EOCD_SIG.as_slice()) {
+            let comment_off = pos
+                .checked_add(EOCD_OFF_COMMENT_LEN)
+                .ok_or_else(|| PrintError::ProtocolError("ZIP EOCD comment overflow".to_owned()))?;
+            let comment_len = usize::from(read_u16_le(&tail, comment_off)?);
             let expected_end = pos
                 .checked_add(ZIP_EOCD_MIN_LEN)
                 .and_then(|v| v.checked_add(comment_len));
@@ -344,75 +387,38 @@ fn locate_central_directory<R: Read + Seek>(
         ));
     };
 
-    let disk_num = read_u16_le(&tail, pos + 4)?;
-    let cd_disk = read_u16_le(&tail, pos + 6)?;
-    let total_entries = read_u16_le(&tail, pos + 10)?;
-    let cd_size = read_u32_le(&tail, pos + 12)?;
-    let cd_offset = read_u32_le(&tail, pos + 16)?;
+    let disk_num = read_u16_le(&tail, checked_add(pos, EOCD_OFF_DISK_NUM)?)?;
+    let cd_disk = read_u16_le(&tail, checked_add(pos, EOCD_OFF_CD_DISK)?)?;
+    let total_entries = read_u16_le(&tail, checked_add(pos, EOCD_OFF_TOTAL_ENTRIES)?)?;
+    let central_dir_size = read_u32_le(&tail, checked_add(pos, EOCD_OFF_CD_SIZE)?)?;
+    let central_dir_offset = read_u32_le(&tail, checked_add(pos, EOCD_OFF_CD_OFFSET)?)?;
 
-    let is_zip64 = disk_num == ZIP64_SENTINEL_U16
+    if disk_num == ZIP64_SENTINEL_U16
         || cd_disk == ZIP64_SENTINEL_U16
         || total_entries == ZIP64_SENTINEL_U16
-        || cd_size == ZIP64_SENTINEL_U32
-        || cd_offset == ZIP64_SENTINEL_U32;
-
-    if !is_zip64 {
-        return Ok(CentralDirectoryLocator {
-            entry_count: u64::from(total_entries),
-            cd_size: u64::from(cd_size),
-            cd_offset: u64::from(cd_offset),
-        });
-    }
-
-    let eocd_file_offset =
-        search_start
-            .checked_add(u64::try_from(pos).map_err(|_| {
-                PrintError::ProtocolError("ZIP EOCD offset overflows u64".to_owned())
-            })?)
-            .ok_or_else(|| PrintError::ProtocolError("ZIP EOCD offset overflows u64".to_owned()))?;
-    let locator_offset = eocd_file_offset
-        .checked_sub(ZIP64_LOCATOR_LEN as u64)
-        .ok_or_else(|| {
-            PrintError::ProtocolError("ZIP64 EOCD locator missing before EOCD".to_owned())
-        })?;
-
-    let mut locator = [0u8; ZIP64_LOCATOR_LEN];
-    reader.seek(SeekFrom::Start(locator_offset))?;
-    reader.read_exact(&mut locator)?;
-    if locator[0..4] != ZIP64_EOCD_LOCATOR_SIG {
+        || central_dir_size == ZIP64_SENTINEL_U32
+        || central_dir_offset == ZIP64_SENTINEL_U32
+    {
         return Err(PrintError::ProtocolError(
-            "ZIP64 EOCD locator signature mismatch".to_owned(),
+            "ZIP64 3MF archives (> 4 GiB or > 65534 entries) are not supported".to_owned(),
         ));
     }
 
-    let zip64_eocd_offset = read_u64_le(&locator, 8)?;
-    let zip64_end = zip64_eocd_offset
-        .checked_add(ZIP64_EOCD_MIN_LEN as u64)
-        .ok_or_else(|| PrintError::ProtocolError("ZIP64 EOCD offset overflow".to_owned()))?;
-    if zip64_end > file_size {
+    if disk_num != 0 || cd_disk != 0 {
         return Err(PrintError::ProtocolError(
-            "ZIP64 EOCD record extends past end of file".to_owned(),
-        ));
-    }
-
-    let mut zip64_eocd = [0u8; ZIP64_EOCD_MIN_LEN];
-    reader.seek(SeekFrom::Start(zip64_eocd_offset))?;
-    reader.read_exact(&mut zip64_eocd)?;
-    if zip64_eocd[0..4] != ZIP64_EOCD_SIG {
-        return Err(PrintError::ProtocolError(
-            "ZIP64 EOCD record signature mismatch".to_owned(),
+            "multi-disk ZIP 3MF archives are not supported".to_owned(),
         ));
     }
 
     Ok(CentralDirectoryLocator {
-        entry_count: read_u64_le(&zip64_eocd, 32)?,
-        cd_size: read_u64_le(&zip64_eocd, 40)?,
-        cd_offset: read_u64_le(&zip64_eocd, 48)?,
+        entry_count: u64::from(total_entries),
+        central_dir_size: u64::from(central_dir_size),
+        central_dir_offset: u64::from(central_dir_offset),
     })
 }
 
 fn find_central_directory_entry(
-    cd_buf: &[u8],
+    central_dir_bytes: &[u8],
     entry_count: u64,
     target_entry: &str,
     file_size: u64,
@@ -421,10 +427,8 @@ fn find_central_directory_entry(
     let mut matched_offset = None;
 
     for _ in 0..entry_count {
-        let header_end = offset.checked_add(ZIP_CD_HEADER_LEN).ok_or_else(|| {
-            PrintError::ProtocolError("ZIP central directory header offset overflow".to_owned())
-        })?;
-        let header = cd_buf.get(offset..header_end).ok_or_else(|| {
+        let header_end = checked_add(offset, ZIP_CD_HEADER_LEN)?;
+        let header = central_dir_bytes.get(offset..header_end).ok_or_else(|| {
             PrintError::ProtocolError("ZIP central directory truncated inside header".to_owned())
         })?;
         if header[0..4] != ZIP_CENTRAL_DIR_SIG {
@@ -433,44 +437,31 @@ fn find_central_directory_entry(
             ));
         }
 
-        let comp_size = read_u32_le(header, 20)?;
-        let uncomp_size = read_u32_le(header, 24)?;
-        let name_len = usize::from(read_u16_le(header, 28)?);
-        let extra_len = usize::from(read_u16_le(header, 30)?);
-        let comment_len = usize::from(read_u16_le(header, 32)?);
-        let local_offset_32 = read_u32_le(header, 42)?;
-
-        let name_start = header_end;
-        let name_end = name_start.checked_add(name_len).ok_or_else(|| {
-            PrintError::ProtocolError("ZIP entry filename offset overflow".to_owned())
-        })?;
-        let extra_end = name_end.checked_add(extra_len).ok_or_else(|| {
-            PrintError::ProtocolError("ZIP entry extra field offset overflow".to_owned())
-        })?;
-        let next_offset = extra_end.checked_add(comment_len).ok_or_else(|| {
-            PrintError::ProtocolError("ZIP entry comment offset overflow".to_owned())
-        })?;
-
-        let name_bytes = cd_buf.get(name_start..name_end).ok_or_else(|| {
-            PrintError::ProtocolError("ZIP central directory truncated inside filename".to_owned())
-        })?;
-        let extra_bytes = cd_buf.get(name_end..extra_end).ok_or_else(|| {
-            PrintError::ProtocolError(
-                "ZIP central directory truncated inside extra field".to_owned(),
-            )
-        })?;
-        if next_offset > cd_buf.len() {
+        let name_len = usize::from(read_u16_le(header, CD_OFF_NAME_LEN)?);
+        let extra_len = usize::from(read_u16_le(header, CD_OFF_EXTRA_LEN)?);
+        let comment_len = usize::from(read_u16_le(header, CD_OFF_COMMENT_LEN)?);
+        let local_offset_32 = read_u32_le(header, CD_OFF_LOCAL_HEADER_OFFSET)?;
+        if local_offset_32 == ZIP64_SENTINEL_U32 {
             return Err(PrintError::ProtocolError(
-                "ZIP central directory truncated inside entry comment".to_owned(),
+                "ZIP64 3MF entry offset (> 4 GiB) is not supported".to_owned(),
             ));
         }
 
-        let local_offset = if local_offset_32 == ZIP64_SENTINEL_U32 {
-            extract_zip64_local_offset(extra_bytes, uncomp_size, comp_size)?
-        } else {
-            u64::from(local_offset_32)
-        };
+        let name_start = header_end;
+        let name_end = checked_add(name_start, name_len)?;
+        let extra_end = checked_add(name_end, extra_len)?;
+        let next_offset = checked_add(extra_end, comment_len)?;
 
+        let name_bytes = central_dir_bytes.get(name_start..name_end).ok_or_else(|| {
+            PrintError::ProtocolError("ZIP central directory truncated inside filename".to_owned())
+        })?;
+        if next_offset > central_dir_bytes.len() {
+            return Err(PrintError::ProtocolError(
+                "ZIP central directory truncated inside entry metadata".to_owned(),
+            ));
+        }
+
+        let local_offset = u64::from(local_offset_32);
         let local_end = local_offset
             .checked_add(ZIP_LOCAL_HEADER_LEN as u64)
             .ok_or_else(|| {
@@ -492,46 +483,6 @@ fn find_central_directory_entry(
     Ok(matched_offset)
 }
 
-fn extract_zip64_local_offset(
-    extra: &[u8],
-    uncomp_size: u32,
-    comp_size: u32,
-) -> Result<u64, PrintError> {
-    let mut pos = 0usize;
-    while pos + 4 <= extra.len() {
-        let header_id = read_u16_le(extra, pos)?;
-        let data_len = usize::from(read_u16_le(extra, pos + 2)?);
-        let data_start = pos + 4;
-        let data_end = data_start.checked_add(data_len).ok_or_else(|| {
-            PrintError::ProtocolError("ZIP64 extra field length overflow".to_owned())
-        })?;
-        let payload = extra
-            .get(data_start..data_end)
-            .ok_or_else(|| PrintError::ProtocolError("ZIP64 extra field truncated".to_owned()))?;
-
-        if header_id == ZIP64_EXTRA_FIELD_ID {
-            let mut field_pos = 0usize;
-            if uncomp_size == ZIP64_SENTINEL_U32 {
-                field_pos = field_pos.checked_add(8).ok_or_else(|| {
-                    PrintError::ProtocolError("ZIP64 extra offset overflow".to_owned())
-                })?;
-            }
-            if comp_size == ZIP64_SENTINEL_U32 {
-                field_pos = field_pos.checked_add(8).ok_or_else(|| {
-                    PrintError::ProtocolError("ZIP64 extra offset overflow".to_owned())
-                })?;
-            }
-            return read_u64_le(payload, field_pos);
-        }
-
-        pos = data_end;
-    }
-
-    Err(PrintError::ProtocolError(
-        "ZIP64 entry missing 0x0001 local header offset extra field".to_owned(),
-    ))
-}
-
 fn verify_local_entry_header<R: Read + Seek>(
     reader: &mut R,
     local_offset: u64,
@@ -547,7 +498,7 @@ fn verify_local_entry_header<R: Read + Seek>(
         ));
     }
 
-    let name_len = usize::from(read_u16_le(&local_hdr, 26)?);
+    let name_len = usize::from(read_u16_le(&local_hdr, LOCAL_OFF_NAME_LEN)?);
     let name_end = local_offset
         .checked_add(ZIP_LOCAL_HEADER_LEN as u64)
         .and_then(|v| v.checked_add(name_len as u64))
@@ -575,10 +526,13 @@ fn verify_local_entry_header<R: Read + Seek>(
     Ok(())
 }
 
+fn checked_add(lhs: usize, rhs: usize) -> Result<usize, PrintError> {
+    lhs.checked_add(rhs)
+        .ok_or_else(|| PrintError::ProtocolError("ZIP offset arithmetic overflow".to_owned()))
+}
+
 fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, PrintError> {
-    let end = offset
-        .checked_add(2)
-        .ok_or_else(|| PrintError::ProtocolError("ZIP u16 offset overflow".to_owned()))?;
+    let end = checked_add(offset, 2)?;
     let slice = buf
         .get(offset..end)
         .ok_or_else(|| PrintError::ProtocolError("ZIP record truncated reading u16".to_owned()))?;
@@ -586,23 +540,9 @@ fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, PrintError> {
 }
 
 fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, PrintError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| PrintError::ProtocolError("ZIP u32 offset overflow".to_owned()))?;
+    let end = checked_add(offset, 4)?;
     let slice = buf
         .get(offset..end)
         .ok_or_else(|| PrintError::ProtocolError("ZIP record truncated reading u32".to_owned()))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64, PrintError> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| PrintError::ProtocolError("ZIP u64 offset overflow".to_owned()))?;
-    let slice = buf
-        .get(offset..end)
-        .ok_or_else(|| PrintError::ProtocolError("ZIP record truncated reading u64".to_owned()))?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
 }

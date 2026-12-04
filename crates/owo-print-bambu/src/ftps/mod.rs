@@ -7,8 +7,8 @@ pub mod validate;
 
 pub use client::{BambuFtpsConfig, BambuFtpsUploader, parse_pasv_response};
 pub use validate::{
-    ResolvedUploadTarget, Validated3mfMeta, resolve_upload_paths, sanitize_remote_dir,
-    sanitize_remote_filename, validate_3mf_bytes, validate_3mf_file,
+    MAX_REMOTE_SEGMENT_LEN, ResolvedUploadTarget, Validated3mfMeta, resolve_upload_paths,
+    sanitize_remote_dir, sanitize_remote_filename, validate_3mf_bytes, validate_3mf_file,
 };
 
 /// Standard Bambu Lab LAN Implicit FTPS port (`vsftpd` over immediate TLS).

@@ -8,8 +8,8 @@ pub mod legacy_6000;
 pub mod rtsps;
 
 use std::fmt;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Component, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_print_core::{
@@ -19,15 +19,16 @@ use owo_print_core::{
 
 pub use legacy_6000::{
     JPEG_EOI, JPEG_SOI, LEGACY_AUTH_COMMAND, LEGACY_AUTH_MAGIC, LEGACY_AUTH_PACKET_LEN,
-    LEGACY_FRAME_HEADER_LEN, LegacyAuthPacket, LegacyFrameHeader, build_legacy_auth_packet,
-    parse_legacy_frame_header, read_legacy_frame, validate_jpeg_frame,
+    LEGACY_FRAME_HEADER_LEN, LegacyAuthPacket, LegacyFrameHeader, MIN_JPEG_BYTES,
+    build_legacy_auth_packet, parse_legacy_frame_header, read_legacy_frame, validate_jpeg_frame,
 };
 pub use rtsps::{
-    H264RtpDepacketizer, RTSPS_STREAM_PATH, RtspsSdpInfo, RtspsVideoCodec,
-    build_ffmpeg_videotoolbox_args, parse_sdp_video_track,
+    H264RtpDepacketizer, HevcRtpDepacketizer, JpegStreamExtractor, RTSPS_STREAM_PATH, RtspsSdpInfo,
+    RtspsVideoCodec, build_ffmpeg_videotoolbox_args, parse_sdp_video_track,
 };
 
 use crate::tls::{PinnedLanCertVerifier, parse_sha256_hex};
+use crate::transport::load_access_code;
 
 /// Standard Bambu Lab LAN RTSPS camera port (H2C / H2D / X1).
 pub const BAMBU_RTSPS_PORT: u16 = 322;
@@ -49,6 +50,9 @@ const MAX_CAMERA_CHANNEL_CAPACITY: usize = 32;
 
 /// Default network connect/handshake timeout in seconds for local camera streams.
 const CAMERA_IO_TIMEOUT_SECS: u64 = 10;
+
+/// Maximum time in seconds to wait for TLS `close_notify` when shutting down a camera socket.
+pub(crate) const CAMERA_SHUTDOWN_TIMEOUT_SECS: u64 = 2;
 
 /// Concrete camera transport selected for a printer after applying model-based auto-selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,9 +102,9 @@ pub enum RtspsDecoderMode {
     /// falling back to `CameraFrameFormat::H264AnnexB` if `ffmpeg` is not installed.
     #[default]
     AutoVideoToolbox,
-    /// Emit demuxed Annex-B NALUs directly without spawning a decoder process.
+    /// Emit demuxed H.264 Annex-B NALUs directly without spawning a decoder process.
     RawAnnexB,
-    /// Pipe demuxed Annex-B NALUs into an explicit local `ffmpeg` binary path.
+    /// Pipe demuxed Annex-B NALUs into an explicit local decoder binary path.
     CustomBinary(PathBuf),
 }
 
@@ -162,15 +166,16 @@ impl BambuCameraConfig {
         resolve_camera_protocol(&self.model, self.camera_mode)
     }
 
-    /// Validates serial, optional SHA-256 TLS pin, frame/channel bounds, and timeout (`PROG-075`).
+    /// Validates serial, optional SHA-256 TLS pin, frame/channel bounds, decoder binary path,
+    /// and timeout (`PROG-075`).
     pub fn validate(&self) -> Result<(), PrintError> {
         validate_printer_serial(&self.serial)?;
         if let Some(ref pin) = self.tls_cert_sha256 {
             let _ = parse_sha256_hex(pin)?;
         }
-        if self.max_frame_bytes < 4 || self.max_frame_bytes > MAX_FRAME_BYTES {
+        if self.max_frame_bytes < MIN_JPEG_BYTES || self.max_frame_bytes > MAX_FRAME_BYTES {
             return Err(PrintError::ConfigError(format!(
-                "camera max_frame_bytes must be 4..={MAX_FRAME_BYTES} (got {})",
+                "camera max_frame_bytes must be {MIN_JPEG_BYTES}..={MAX_FRAME_BYTES} (got {})",
                 self.max_frame_bytes
             )));
         }
@@ -184,6 +189,22 @@ impl BambuCameraConfig {
             return Err(PrintError::ConfigError(
                 "camera io_timeout must be non-zero".to_owned(),
             ));
+        }
+        if let RtspsDecoderMode::CustomBinary(ref path) = self.decoder_mode {
+            if path.as_os_str().is_empty() {
+                return Err(PrintError::ConfigError(
+                    "camera decoder CustomBinary path must not be empty".to_owned(),
+                ));
+            }
+            if path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(PrintError::ConfigError(
+                    "camera decoder CustomBinary path must not contain parent traversal ('..')"
+                        .to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -233,26 +254,24 @@ impl BambuCameraStreamer {
     pub fn captured_tls_fingerprint(&self) -> Option<String> {
         self.last_captured_fingerprint
             .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Opens the local LAN camera TLS stream and returns a bounded `CameraFrameStream`.
     ///
     /// Dropping the returned receiver terminates the background reader task and closes the socket.
     pub async fn start_stream(&self) -> Result<CameraFrameStream, PrintError> {
-        let access_code = self
-            .credentials
-            .get_access_code(&self.config.serial)?
-            .ok_or_else(|| {
-                PrintError::KeychainError(format!(
-                    "missing LAN access code in credential store for printer '{}'",
-                    self.config.serial
-                ))
-            })?;
+        let access_code = load_access_code(self.credentials.as_ref(), &self.config.serial)?;
 
+        // Lock subsequent streams on this streamer to the TOFU-captured fingerprint if no static pin.
+        let effective_pin = self
+            .config
+            .tls_cert_sha256
+            .clone()
+            .or_else(|| self.captured_tls_fingerprint());
         let verifier = Arc::new(PinnedLanCertVerifier::from_optional_pin(
-            self.config.tls_cert_sha256.as_deref(),
+            effective_pin.as_deref(),
         )?);
 
         let stream = match self.resolved_protocol() {
@@ -269,9 +288,11 @@ impl BambuCameraStreamer {
             }
         };
 
-        if let Some(fp) = verifier.captured_fingerprint_hex()
-            && let Ok(mut guard) = self.last_captured_fingerprint.lock()
-        {
+        if let Some(fp) = verifier.captured_fingerprint_hex() {
+            let mut guard = self
+                .last_captured_fingerprint
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             *guard = Some(fp);
         }
 
@@ -279,7 +300,7 @@ impl BambuCameraStreamer {
     }
 }
 
-/// Returns the current UNIX timestamp in milliseconds (saturating at `u64::MAX`).
+/// Returns the current UNIX timestamp in milliseconds (clamped to `u64::MAX`).
 pub(crate) fn current_timestamp_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use owo_print_bambu::{
-    BAMBU_FTPS_USERNAME, BambuFtpsConfig, BambuFtpsUploader, PinnedLanCertVerifier,
-    build_lan_tls_config, lan_crypto_provider, parse_pasv_response, resolve_upload_paths,
-    sanitize_remote_filename, sha256_hex, validate_3mf_bytes,
+    BAMBU_FTPS_USERNAME, BambuFtpsConfig, BambuFtpsUploader, MAX_REMOTE_SEGMENT_LEN,
+    PinnedLanCertVerifier, build_lan_tls_config, lan_crypto_provider, parse_pasv_response,
+    resolve_upload_paths, sanitize_remote_filename, sha256_hex, validate_3mf_bytes,
+    validate_3mf_file,
 };
 use owo_print_core::{
     AccessCode, CredentialStore, InMemoryCredentialStore, LanGuard, LanSocketAddr, PrintError,
@@ -26,7 +27,6 @@ use rustls::server::ServerSessionMemoryCache;
 use rustls::{HandshakeKind, ServerConfig, SupportedProtocolVersion};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -243,10 +243,13 @@ impl MockFtpsServer {
                                 break;
                             }
                         } else if let Some(pass) = trimmed.strip_prefix("PASS ") {
+                            let reply_owned;
                             let reply = if !reject_pass && pass == TEST_ACCESS_CODE {
                                 b"230 Login successful.\r\n".as_slice()
                             } else {
-                                b"530 Login incorrect.\r\n".as_slice()
+                                // Intentionally echo the received password to verify client redacts PASS errors.
+                                reply_owned = format!("530 Login incorrect for {pass}.\r\n");
+                                reply_owned.as_bytes()
                             };
                             if reader.get_mut().write_all(reply).await.is_err() {
                                 break;
@@ -860,15 +863,13 @@ async fn ftps_tls_pin_mismatch_and_credential_redaction() -> Result<(), PrintErr
     assert_eq!(expected, wrong_pin);
     assert_eq!(actual, server.cert_sha256_hex);
 
-    // Auth failure (530) must never leak AccessCode in Display or Debug.
+    // Auth failure (530) must never leak AccessCode even if server echoes it in the reply.
     let good_pin_cfg = BambuFtpsConfig::new(
         server.addr,
         TEST_SERIAL,
         Some(server.cert_sha256_hex.clone()),
     )?;
     let auth_uploader = BambuFtpsUploader::new(good_pin_cfg, creds)?;
-    let (tx, _rx) = oneshot::channel::<()>();
-    drop(tx);
     let auth_err = auth_uploader
         .upload_3mf(
             &temp_file.path,
@@ -887,6 +888,51 @@ async fn ftps_tls_pin_mismatch_and_credential_redaction() -> Result<(), PrintErr
     assert!(matches!(err, PrintError::ProtocolError(_)));
     assert!(!format!("{err}").contains(TEST_ACCESS_CODE));
     assert!(!format!("{err:?}").contains(TEST_ACCESS_CODE));
+
+    Ok(())
+}
+
+#[test]
+fn ftps_validate_boundaries_symlink_traversal_and_zip64_fail_closed() -> Result<(), PrintError> {
+    // Filename length boundaries: 255 ok, 256 rejected.
+    let max_ok = "a".repeat(MAX_REMOTE_SEGMENT_LEN);
+    assert_eq!(sanitize_remote_filename(&max_ok)?, max_ok.as_str());
+    let too_long = "a".repeat(MAX_REMOTE_SEGMENT_LEN + 1);
+    assert!(matches!(
+        sanitize_remote_filename(&too_long),
+        Err(PrintError::ProtocolError(_))
+    ));
+
+    // Parent traversal in local path rejected before opening.
+    assert!(matches!(
+        validate_3mf_file(std::path::Path::new("../escape.3mf"), 1),
+        Err(PrintError::ProtocolError(_))
+    ));
+
+    // Symlink local .3mf path rejected fail-closed.
+    #[cfg(unix)]
+    {
+        let valid_zip = build_synthetic_zip(&[("Metadata/plate_1.gcode", b"G28\n")]);
+        let target_file = TempTestFile::write("real.gcode.3mf", &valid_zip)?;
+        let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let link_path = std::env::temp_dir().join(format!(
+            "owo-print-ftps-symlink-{}-{nonce}.3mf",
+            std::process::id()
+        ));
+        std::os::unix::fs::symlink(&target_file.path, &link_path)?;
+        let res = validate_3mf_file(&link_path, 1);
+        let _ = std::fs::remove_file(&link_path);
+        assert!(matches!(res, Err(PrintError::ProtocolError(_))));
+    }
+
+    // ZIP64 sentinel in EOCD fails closed cleanly.
+    let mut zip64_eocd = build_synthetic_zip(&[("Metadata/plate_1.gcode", b"G28\n")]);
+    let eocd_start = zip64_eocd.len() - 22;
+    zip64_eocd[eocd_start + 10..eocd_start + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert!(matches!(
+        validate_3mf_bytes(&zip64_eocd, 1),
+        Err(PrintError::ProtocolError(_))
+    ));
 
     Ok(())
 }
