@@ -16,7 +16,7 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter, policies, product
 
 ## Workspace Components
 
-- `crates/owo-print-core`: Pure-Rust domain model (`LanIpValidator`, `LanPrinterIp`, `PrinterId`, future `PrinterBackend` & `SlicerBackend` traits and safety-gate types).
+- `crates/owo-print-core`: Pure-Rust domain model (`LanIpValidator`, `LanPrinterIp`, `LanGuard`, `LanSocketAddr`, `PrinterId`, `CredentialStore` / `MacOsKeychainStore`, `FleetConfig`, H2C Vortek/AMS domain, `PrinterBackend`; future `SlicerBackend` trait and safety-gate types).
 - `crates/owo-print-cli`: Native `arm64` CLI binary (`owo-print`, future `owo-printd` daemon & `owo-print mcp` stdio bridge).
 - `.owo-spec/`: Read-only synced mirror of `OwO-Workshop/owo-spec` verified in CI (`check-owo-spec.yml`).
 
@@ -32,6 +32,6 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter, policies, product
 - **Deploy:** local macOS `arm64` binaries (`cargo install --path crates/owo-print-cli --locked --force`)
 - **Merge deploys:** no
 - **Deploy window / freeze:** none
-- **Shared code & critical path:** `crates/owo-print-core/src/lan_ip.rs`, `crates/owo-print-core/src/printer_id.rs`, `deny.toml`, `scripts/ci.sh`, `.github/workflows/`
+- **Shared code & critical path:** `crates/owo-print-core/src/lan_ip.rs`, `crates/owo-print-core/src/lan_guard.rs`, `crates/owo-print-core/src/printer_id.rs`, `crates/owo-print-core/src/credentials.rs`, `deny.toml`, `scripts/ci.sh`, `.github/workflows/`
 - **Merge level:** Free rein (`OwO-Workshop/*`, per `RULE-013`)
 - **Confirmed expected outages:** none
