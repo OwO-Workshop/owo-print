@@ -19,8 +19,15 @@ pub const EXTERNAL_SPOOL_TRAY_ID: u8 = 254;
 /// Number of filament slots per standard AMS unit.
 pub const AMS_SLOTS_PER_UNIT: u8 = 4;
 
+/// Legacy `ams_mapping` sentinel integer representing an unused filament slot.
+pub const LEGACY_UNUSED_AMS_INDEX: i32 = -1;
+
 /// Maximum AMS unit index representable in legacy flat `ams_mapping` without colliding with `254`.
 const MAX_LEGACY_AMS_ID: u8 = 62;
+
+/// Maximum valid legacy flat `ams_mapping` index before the reserved range (`62 * 4 + 3 = 251`).
+const MAX_LEGACY_FLAT_INDEX: i32 =
+    (MAX_LEGACY_AMS_ID as i32) * (AMS_SLOTS_PER_UNIT as i32) + (AMS_SLOTS_PER_UNIT as i32 - 1);
 
 /// Sentinel `AmsSlotRef` representing an unused slot in `ams_mapping2`.
 pub const UNUSED_AMS_SLOT_REF: AmsSlotRef = AmsSlotRef {
@@ -59,10 +66,11 @@ impl PrinterModel {
         }
     }
 
-    /// Parses a model identifier case-insensitively, preserving unrecognized values in `Unknown`.
+    /// Parses a model identifier case-insensitively, storing trimmed unrecognized values in `Unknown`.
     #[must_use]
     pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
             "h2c" | "bambu-h2c" => Self::H2C,
             "h2d" | "bambu-h2d" => Self::H2D,
             "x1c" | "bambu-x1c" => Self::X1C,
@@ -71,7 +79,7 @@ impl PrinterModel {
             "p1p" | "bambu-p1p" => Self::P1P,
             "a1" | "bambu-a1" => Self::A1,
             "a1_mini" | "a1-mini" | "a1mini" | "bambu-a1-mini" => Self::A1Mini,
-            _ => Self::Unknown(raw.to_owned()),
+            _ => Self::Unknown(trimmed.to_owned()),
         }
     }
 }
@@ -99,8 +107,7 @@ impl<'de> Deserialize<'de> for PrinterModel {
 }
 
 /// Printer G-code execution state reported in telemetry.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum GcodeState {
     #[default]
     Idle,
@@ -113,18 +120,55 @@ pub enum GcodeState {
 }
 
 impl GcodeState {
+    /// Returns the canonical lowercase string identifier for this state.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Idle => "idle",
+            Self::Prepare => "prepare",
+            Self::Running => "running",
+            Self::Pause => "pause",
+            Self::Finish => "finish",
+            Self::Failed => "failed",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+
     /// Parses a Bambu MQTT `gcode_state` string case-insensitively.
     #[must_use]
     pub fn from_bambu_str(raw: &str) -> Self {
-        match raw.trim().to_ascii_uppercase().as_str() {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_uppercase().as_str() {
             "IDLE" => Self::Idle,
             "PREPARE" => Self::Prepare,
             "RUNNING" => Self::Running,
             "PAUSE" => Self::Pause,
             "FINISH" => Self::Finish,
             "FAILED" => Self::Failed,
-            _ => Self::Unknown(raw.to_owned()),
+            _ => Self::Unknown(trimmed.to_owned()),
         }
+    }
+}
+
+impl Serialize for GcodeState {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for GcodeState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        if raw.trim().is_empty() {
+            return Err(serde::de::Error::custom("gcode_state must not be empty"));
+        }
+        Ok(Self::from_bambu_str(&raw))
     }
 }
 
@@ -140,8 +184,7 @@ pub struct NozzleState {
 }
 
 /// Mechanical state of the H2C Vortek hotend holder.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum VortekHolderState {
     #[default]
     Idle,
@@ -153,15 +196,118 @@ pub enum VortekHolderState {
     Unknown(String),
 }
 
+impl VortekHolderState {
+    /// Returns the canonical snake_case string identifier for this holder state.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Idle => "idle",
+            Self::CenteringHotend => "centering_hotend",
+            Self::UnlockingHotend => "unlocking_hotend",
+            Self::LiftingRack => "lifting_rack",
+            Self::PickingHotend => "picking_hotend",
+            Self::LockingHotend => "locking_hotend",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+
+    /// Parses a Vortek holder state string case-insensitively.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "idle" => Self::Idle,
+            "centering_hotend" => Self::CenteringHotend,
+            "unlocking_hotend" => Self::UnlockingHotend,
+            "lifting_rack" => Self::LiftingRack,
+            "picking_hotend" => Self::PickingHotend,
+            "locking_hotend" => Self::LockingHotend,
+            _ => Self::Unknown(trimmed.to_owned()),
+        }
+    }
+}
+
+impl Serialize for VortekHolderState {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for VortekHolderState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        if raw.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "vortek holder state must not be empty",
+            ));
+        }
+        Ok(Self::parse(&raw))
+    }
+}
+
 /// Physical position of the H2C Vortek hotend holder.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum VortekHolderPosition {
     PositionA,
     PositionB,
     #[default]
     Centre,
     Unknown(String),
+}
+
+impl VortekHolderPosition {
+    /// Returns the canonical snake_case string identifier for this holder position.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::PositionA => "position_a",
+            Self::PositionB => "position_b",
+            Self::Centre => "centre",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+
+    /// Parses a Vortek holder position string case-insensitively.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "position_a" => Self::PositionA,
+            "position_b" => Self::PositionB,
+            "centre" | "center" => Self::Centre,
+            _ => Self::Unknown(trimmed.to_owned()),
+        }
+    }
+}
+
+impl Serialize for VortekHolderPosition {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for VortekHolderPosition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        if raw.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "vortek holder position must not be empty",
+            ));
+        }
+        Ok(Self::parse(&raw))
+    }
 }
 
 /// State of a single 1-based slot (`1..=6`) in the Vortek multi-hotend rack.
@@ -215,8 +361,7 @@ pub struct AmsUnit {
 }
 
 /// Illumination mode for a printer light channel.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum LightMode {
     #[default]
     Off,
@@ -225,11 +370,51 @@ pub enum LightMode {
     Unknown(String),
 }
 
-/// Named printer light node and its active mode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LightNode {
-    pub node: String,
-    pub mode: LightMode,
+impl LightMode {
+    /// Returns the canonical lowercase string identifier for this light mode.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Flashing => "flashing",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+
+    /// Parses a light mode string case-insensitively.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "off" => Self::Off,
+            "on" => Self::On,
+            "flashing" => Self::Flashing,
+            _ => Self::Unknown(trimmed.to_owned()),
+        }
+    }
+}
+
+impl Serialize for LightMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LightMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        if raw.trim().is_empty() {
+            return Err(serde::de::Error::custom("light mode must not be empty"));
+        }
+        Ok(Self::parse(&raw))
+    }
 }
 
 /// Consolidated light states reported by the printer.
@@ -358,7 +543,7 @@ impl AmsSlotRef {
     #[must_use]
     pub const fn to_legacy_index(self) -> Option<i32> {
         if self.is_unused() {
-            return Some(-1);
+            return Some(LEGACY_UNUSED_AMS_INDEX);
         }
         if self.is_external_spool() {
             return Some(EXTERNAL_SPOOL_TRAY_ID as i32);
@@ -381,20 +566,34 @@ pub struct AmsMapping {
 impl AmsMapping {
     /// Builds a consistent dual-format `AmsMapping` from `ams_mapping2` slot references.
     pub fn from_slot_refs(slots: Vec<AmsSlotRef>) -> Result<Self, PrintError> {
-        let mut legacy = Vec::with_capacity(slots.len());
-        for (idx, slot) in slots.iter().copied().enumerate() {
-            let Some(flat) = slot.to_legacy_index() else {
-                return Err(PrintError::InvalidAmsMapping(format!(
-                    "slot entry {idx} (ams_id={}, slot_id={}) cannot be represented in legacy ams_mapping",
-                    slot.ams_id, slot.slot_id
-                )));
-            };
-            legacy.push(flat);
-        }
+        let legacy = slots
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(idx, slot)| {
+                slot.to_legacy_index().ok_or_else(|| {
+                    PrintError::InvalidAmsMapping(format!(
+                        "slot entry {idx} (ams_id={}, slot_id={}) cannot be represented in legacy ams_mapping",
+                        slot.ams_id, slot.slot_id
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
         Ok(Self {
             ams_mapping: legacy,
             ams_mapping2: slots,
         })
+    }
+
+    /// Builds a v2-only `AmsMapping` (for high-ID units such as AMS HT `ams_id = 128..=135`
+    /// that cannot be encoded in legacy flat `ams_mapping`).
+    #[must_use]
+    pub fn from_v2_only(slots: Vec<AmsSlotRef>) -> Self {
+        Self {
+            ams_mapping: Vec::new(),
+            ams_mapping2: slots,
+        }
     }
 
     /// Pure topology validation against the printer's reported AMS units and external spool state.
@@ -407,7 +606,7 @@ impl AmsMapping {
         };
 
         for (idx, &entry) in self.ams_mapping.iter().enumerate() {
-            if entry == -1 {
+            if entry == LEGACY_UNUSED_AMS_INDEX {
                 continue;
             }
             if entry == i32::from(EXTERNAL_SPOOL_TRAY_ID) {
@@ -418,9 +617,14 @@ impl AmsMapping {
                 }
                 continue;
             }
-            if entry < -1 {
+            if entry < LEGACY_UNUSED_AMS_INDEX {
                 return Err(PrintError::InvalidAmsMapping(format!(
                     "ams_mapping[{idx}] has invalid negative index {entry}"
+                )));
+            }
+            if entry > MAX_LEGACY_FLAT_INDEX {
+                return Err(PrintError::InvalidAmsMapping(format!(
+                    "ams_mapping[{idx}] index {entry} exceeds maximum legacy flat index {MAX_LEGACY_FLAT_INDEX}"
                 )));
             }
             let slots_per_unit = i32::from(AMS_SLOTS_PER_UNIT);
@@ -512,11 +716,24 @@ pub enum PrinterCommand {
     Resume,
     Stop,
     SetSpeedProfile(SpeedProfile),
-    SetLight { node: String, mode: LightMode },
-    SetBedTemp { target_c: u16 },
-    SetNozzleTemp { extruder_index: u8, target_c: u16 },
-    SetChamberTemp { target_c: u16 },
-    SendGcodeLine(String),
+    SetLight {
+        node: String,
+        mode: LightMode,
+    },
+    SetBedTemp {
+        target_c: u16,
+    },
+    SetNozzleTemp {
+        extruder_index: u8,
+        target_c: u16,
+    },
+    SetChamberTemp {
+        target_c: u16,
+    },
+    SendGcodeLine {
+        gcode: String,
+        allow_while_running: bool,
+    },
 }
 
 /// Destination metadata for uploading a `.gcode.3mf` artifact to the printer.
@@ -530,6 +747,7 @@ pub struct UploadTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadedProjectFile {
     pub remote_path: String,
+    pub project_url: String,
     pub bytes_written: u64,
     pub sha256_hex: String,
 }
@@ -540,6 +758,7 @@ pub struct UploadedProjectFile {
 pub enum CameraFrameFormat {
     Jpeg,
     H264AnnexB,
+    Rgba,
 }
 
 /// Single bounded frame emitted by a local printer camera stream.

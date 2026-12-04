@@ -236,9 +236,23 @@ mod tests {
         let reparsed: BoxedIp = toml::from_str(&serialized)?;
         assert_eq!(reparsed, valid);
 
-        for bad in ["8.8.8.8", "127.0.0.1", "::1", "api.bambulab.com"] {
+        for (bad, expected_fragment) in [
+            ("8.8.8.8", "non-LAN"),
+            ("127.0.0.1", "loopback"),
+            ("::1", "raw IPv4 literal"),
+            ("api.bambulab.com", "raw IPv4 literal"),
+        ] {
             let input = format!(r#"ip = "{bad}""#);
-            assert!(toml::from_str::<BoxedIp>(&input).is_err());
+            let err = match toml::from_str::<BoxedIp>(&input) {
+                Ok(parsed) => {
+                    return Err(format!("expected error for {bad}, got {parsed:?}").into());
+                }
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains(expected_fragment),
+                "expected error containing {expected_fragment:?} for {bad}, got: {err}"
+            );
         }
         Ok(())
     }

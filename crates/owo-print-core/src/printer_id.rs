@@ -146,9 +146,23 @@ mod tests {
         let reparsed: BoxedId = toml::from_str(&serialized)?;
         assert_eq!(reparsed, valid);
 
-        for bad in ["", "H2C", "../escape", "bad id"] {
+        for (bad, expected_fragment) in [
+            ("", "must not be empty"),
+            ("H2C", "must match"),
+            ("../escape", "must match"),
+            ("bad id", "must match"),
+        ] {
             let input = format!(r#"id = "{bad}""#);
-            assert!(toml::from_str::<BoxedId>(&input).is_err());
+            let err = match toml::from_str::<BoxedId>(&input) {
+                Ok(parsed) => {
+                    return Err(format!("expected error for {bad:?}, got {parsed:?}").into());
+                }
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains(expected_fragment),
+                "expected error containing {expected_fragment:?} for {bad:?}, got: {err}"
+            );
         }
         Ok(())
     }

@@ -29,4 +29,4 @@ security-framework.workspace = true
 security-framework-sys.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1.44", default-features = false, features = ["rt", "macros", "sync"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync"] }

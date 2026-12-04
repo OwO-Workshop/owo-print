@@ -33,12 +33,12 @@ pub trait PrinterBackend: Send + Sync {
     /// Dispatches a typed command to the printer.
     async fn send_command(&self, cmd: PrinterCommand) -> Result<(), PrintError>;
 
-    /// Uploads a local `.gcode.3mf` file to the printer with optional byte progress reporting.
+    /// Uploads a local `.gcode.3mf` file to the printer with byte progress reporting.
     async fn upload_3mf(
         &self,
         local_path: &Path,
         target: UploadTarget,
-        progress: Option<ProgressCallback>,
+        on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError>;
 
     /// Starts streaming local camera frames over a bounded channel.
@@ -80,7 +80,7 @@ mod tests {
                 bed_temp_c: Some(24.5),
                 ..PrinterTelemetry::default()
             };
-            let _ = self.telemetry_tx.send(Some(snapshot));
+            self.telemetry_tx.send_replace(Some(snapshot));
             Ok(())
         }
 
@@ -110,18 +110,18 @@ mod tests {
             &self,
             _local_path: &Path,
             target: UploadTarget,
-            progress: Option<ProgressCallback>,
+            on_progress: ProgressCallback,
         ) -> Result<UploadedProjectFile, PrintError> {
-            if let Some(cb) = progress {
-                cb(512, 1024);
-                cb(1024, 1024);
-            }
+            on_progress(512, 1024);
+            on_progress(1024, 1024);
             let remote_path = match target.remote_dir {
                 Some(dir) => format!("{dir}/{}", target.remote_filename),
                 None => target.remote_filename,
             };
+            let project_url = format!("ftp://{remote_path}");
             Ok(UploadedProjectFile {
                 remote_path,
+                project_url,
                 bytes_written: 1024,
                 sha256_hex: "0".repeat(64),
             })
@@ -171,6 +171,12 @@ mod tests {
                 mode: LightMode::On,
             })
             .await?;
+        backend
+            .send_command(PrinterCommand::SendGcodeLine {
+                gcode: "M105".to_owned(),
+                allow_while_running: false,
+            })
+            .await?;
 
         let last_sent = Arc::new(AtomicU64::new(0));
         let last_sent_cb = Arc::clone(&last_sent);
@@ -181,12 +187,13 @@ mod tests {
                     remote_filename: "benchy.gcode.3mf".to_owned(),
                     remote_dir: Some("cache".to_owned()),
                 },
-                Some(Box::new(move |sent, _total| {
+                Box::new(move |sent, _total| {
                     last_sent_cb.store(sent, Ordering::SeqCst);
-                })),
+                }),
             )
             .await?;
         assert_eq!(uploaded.remote_path, "cache/benchy.gcode.3mf");
+        assert_eq!(uploaded.project_url, "ftp://cache/benchy.gcode.3mf");
         assert_eq!(uploaded.bytes_written, 1024);
         assert_eq!(last_sent.load(Ordering::SeqCst), 1024);
 

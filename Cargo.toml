@@ -25,15 +25,15 @@ unimplemented = "deny"
 dbg_macro = "deny"
 
 [workspace.dependencies]
-async-trait = "0.1"
-core-foundation = "0.10"
-security-framework = "3.2"
-security-framework-sys = "2.14"
-serde = { version = "1.0", features = ["derive"] }
+async-trait = "=0.1.92"
+core-foundation = "=0.10.1"
+security-framework = "=3.7.0"
+security-framework-sys = "=2.17.0"
+serde = { version = "=1.0.229", features = ["derive"] }
 thiserror = "2.0"
-tokio = { version = "1.44", default-features = false, features = ["sync"] }
-toml = "0.8"
-zeroize = { version = "1.8", features = ["derive"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["sync"] }
+toml = "=0.8.23"
+zeroize = "=1.9.2"
 owo-print-core = { version = "0.1.0", path = "crates/owo-print-core" }
 
 [profile.release]

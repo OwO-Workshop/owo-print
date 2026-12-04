@@ -4,15 +4,19 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use owo_print_core::config::{CameraProtocol, FleetConfig, PrinterProfile};
-use owo_print_core::credentials::{AccessCode, CredentialStore, InMemoryCredentialStore};
-use owo_print_core::domain::{
-    AmsMapping, AmsSlotRef, AmsUnit, EXTERNAL_SPOOL_TRAY_ID, FilamentTray, GcodeState,
-    PrinterModel, SpeedProfile, UNUSED_AMS_SLOT_REF, VORTEK_MAX_SLOT, VORTEK_MIN_SLOT, VortekSlot,
+#[cfg(feature = "test-loopback")]
+use owo_print_core::LanIpError;
+use owo_print_core::credentials::AccessCode;
+use owo_print_core::{
+    AmsMapping, AmsSlotRef, AmsUnit, CameraFrameFormat, CameraProtocol, CredentialStore,
+    DEFAULT_KEYCHAIN_SERVICE, EXTERNAL_SPOOL_TRAY_ID, FilamentTray, FleetConfig, GcodeState,
+    HmsAlert, HmsSeverity, InMemoryCredentialStore, LEGACY_UNUSED_AMS_INDEX, LanGuard, LanIp,
+    LanIpValidator, LanPrinterIp, LightMode, LightStates, MAX_CONFIG_TOML_BYTES,
+    MAX_PRINTER_SERIAL_LEN, MIN_PRINTER_SERIAL_LEN, NozzleState, PrintError, PrinterCommand,
+    PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest, SpeedProfile,
+    UNUSED_AMS_SLOT_REF, VORTEK_MAX_SLOT, VORTEK_MIN_SLOT, VortekHolderPosition, VortekHolderState,
+    VortekRackState, VortekSlot, validate_printer_serial,
 };
-use owo_print_core::error::PrintError;
-use owo_print_core::lan_guard::{LanGuard, LanIp};
-use owo_print_core::{LanIpValidator, LanPrinterIp, PrinterId};
 
 fn make_ams_units() -> Vec<AmsUnit> {
     let make_tray = |id: u8| FilamentTray {
@@ -39,32 +43,58 @@ fn make_ams_units() -> Vec<AmsUnit> {
             temp_c: Some(27.0),
             trays: vec![make_tray(0), make_tray(1), make_tray(2), make_tray(3)],
         },
+        // AMS HT unit in high-ID space (128..=135) with single tray 0.
+        AmsUnit {
+            id: 128,
+            humidity_level: Some(1),
+            temp_c: Some(45.0),
+            trays: vec![make_tray(0)],
+        },
     ]
 }
 
 #[test]
-fn lan_guard_strict_accepts_rfc1918_and_link_local() -> Result<(), PrintError> {
+fn lan_guard_strict_accepts_all_rfc1918_and_link_local_cidr_boundaries() -> Result<(), PrintError> {
+    #[cfg(not(feature = "test-loopback"))]
+    assert_eq!(std::mem::size_of::<LanGuard>(), 0);
+
     let guard = LanGuard::strict();
     let allowed = [
+        "10.0.0.0",
         "10.0.0.1",
         "10.255.255.254",
+        "10.255.255.255",
+        "172.16.0.0",
         "172.16.0.1",
         "172.31.255.254",
+        "172.31.255.255",
+        "192.168.0.0",
         "192.168.0.1",
         "192.168.1.50",
         "192.168.255.254",
+        "192.168.255.255",
+        "169.254.0.0",
         "169.254.0.1",
+        "169.254.1.1",
         "169.254.254.254",
+        "169.254.255.255",
     ];
 
     for raw in allowed {
         let ip = guard.parse_ip(raw)?;
         assert_eq!(ip.to_string(), raw);
 
-        let sock = guard.socket_addr(ip, 8883)?;
-        assert_eq!(sock.ip(), ip);
-        assert_eq!(sock.port(), 8883);
-        assert_eq!(sock.to_string(), format!("{raw}:8883"));
+        // Both-sides port boundary: 1 and 65535 pass; 0 rejected.
+        let min_port_sock = guard.socket_addr(ip, 1)?;
+        assert_eq!(min_port_sock.port(), 1);
+        let max_port_sock = min_port_sock.with_port(65535)?;
+        assert_eq!(max_port_sock.ip(), ip);
+        assert_eq!(max_port_sock.port(), 65535);
+        assert_eq!(max_port_sock.to_string(), format!("{raw}:65535"));
+        assert!(matches!(
+            max_port_sock.with_port(0),
+            Err(PrintError::InvalidLanAddress(_))
+        ));
 
         let parsed_sock = guard.parse_socket_addr(&format!("{raw}:990"))?;
         assert_eq!(parsed_sock.ip(), ip);
@@ -141,12 +171,10 @@ fn lan_guard_strict_rejects_public_cgnat_loopback_ipv6_special_and_hostnames() {
         );
     }
 
-    // Port 0 rejected even on valid LAN IP.
     let zero_port =
         guard.validate_socket_addr(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 50), 0)));
     assert!(matches!(zero_port, Err(PrintError::InvalidLanAddress(_))));
 
-    // IPv6-mapped IPv4 rejected via validate_ip too.
     let v6_mapped = IpAddr::V6(Ipv4Addr::new(192, 168, 1, 50).to_ipv6_mapped());
     assert!(matches!(
         guard.validate_ip(v6_mapped),
@@ -168,17 +196,24 @@ fn lan_guard_test_loopback_allows_ipv4_loopback_only_and_still_rejects_everythin
     assert_eq!(loopback.addr(), Ipv4Addr::LOCALHOST);
     let sock = guard.parse_socket_addr("127.0.0.1:18883")?;
     assert_eq!(sock.port(), 18883);
+    let pasv = sock.with_port(50000)?;
+    assert_eq!(pasv.ip(), loopback);
+    assert_eq!(pasv.port(), 50000);
+    assert!(matches!(
+        sock.with_port(0),
+        Err(PrintError::InvalidLanAddress(_))
+    ));
 
-    // Converting loopback LanIp back to strict LanPrinterIp must still fail closed.
-    assert!(LanPrinterIp::try_from(loopback).is_err());
+    assert_eq!(
+        LanPrinterIp::try_from(loopback),
+        Err(LanIpError::LoopbackRejected(Ipv4Addr::LOCALHOST))
+    );
 
-    // Strict guard must reject a loopback LanIp passed into socket_addr.
     assert!(matches!(
         LanGuard::strict().socket_addr(loopback, 8883),
         Err(PrintError::NonLanAddressRejected(_))
     ));
 
-    // Public, CGNAT, IPv6/IPv6-mapped, special, and hostnames still fail closed.
     let cgnat = format!("{}.{}.{}.{}", 100, 64, 0, 1);
     for bad in [
         "1.1.1.1",
@@ -215,7 +250,25 @@ fn lan_guard_test_loopback_allows_ipv4_loopback_only_and_still_rejects_everythin
 }
 
 #[test]
-fn access_code_validates_redacts_and_detects_bambu_format() -> Result<(), PrintError> {
+fn access_code_boundaries_redaction_and_bambu_format() -> Result<(), PrintError> {
+    assert_eq!(DEFAULT_KEYCHAIN_SERVICE, "dev.constdecimalserrno.owo-print");
+
+    // Length boundaries: 1 and 32 accepted; 0 and 33 rejected.
+    let one_char = AccessCode::parse("!")?;
+    assert_eq!(one_char.expose_secret(), "!");
+    assert!(!one_char.is_bambu_lan_format());
+
+    let max_len_str = format!("!{}~", "a".repeat(30));
+    assert_eq!(max_len_str.len(), 32);
+    let max_code = AccessCode::parse(&max_len_str)?;
+    assert_eq!(max_code.expose_secret(), max_len_str);
+
+    // Byte boundaries: 0x21 ('!') and 0x7E ('~') pass; 0x20 (' ') and 0x7F (DEL) fail.
+    let min_ascii = AccessCode::parse("\x21")?;
+    assert_eq!(min_ascii.expose_secret(), "!");
+    let max_ascii = AccessCode::parse("\x7E")?;
+    assert_eq!(max_ascii.expose_secret(), "~");
+
     let bambu = AccessCode::parse("1234abcd")?;
     assert_eq!(bambu.expose_secret(), "1234abcd");
     assert!(bambu.is_bambu_lan_format());
@@ -228,6 +281,8 @@ fn access_code_validates_redacts_and_detects_bambu_format() -> Result<(), PrintE
 
     for bad in [
         "",
+        "\x20",
+        "\x7F",
         "has space",
         "newline\n",
         "tab\there",
@@ -242,9 +297,8 @@ fn access_code_validates_redacts_and_detects_bambu_format() -> Result<(), PrintE
             bad.len()
         );
         if let Err(err) = res
-            && !bad.is_empty()
+            && !bad.trim().is_empty()
         {
-            // Never leak the rejected secret into error text.
             assert!(!err.to_string().contains(bad));
         }
     }
@@ -253,12 +307,11 @@ fn access_code_validates_redacts_and_detects_bambu_format() -> Result<(), PrintE
 }
 
 #[test]
-fn in_memory_credential_store_crud_and_serial_validation() -> Result<(), PrintError> {
+fn in_memory_credential_store_crud_and_serial_boundaries() -> Result<(), PrintError> {
     let store = InMemoryCredentialStore::new();
     let serial = "01P00A450100001";
 
     assert!(store.get_access_code(serial)?.is_none());
-    // Deleting missing item succeeds idempotently.
     store.delete_access_code(serial)?;
 
     let first = AccessCode::parse("11223344")?;
@@ -280,8 +333,28 @@ fn in_memory_credential_store_crud_and_serial_validation() -> Result<(), PrintEr
     store.delete_access_code(serial)?;
     assert!(store.get_access_code(serial)?.is_none());
 
-    // Invalid serials fail closed.
-    for bad_serial in ["", "../escape", "has space", "bad:colon", &"A".repeat(65)] {
+    // Serial boundaries: 4 and 64 pass; 3 and 65 fail.
+    let min_serial = "A".repeat(MIN_PRINTER_SERIAL_LEN);
+    let max_serial = "B".repeat(MAX_PRINTER_SERIAL_LEN);
+    validate_printer_serial(&min_serial)?;
+    validate_printer_serial(&max_serial)?;
+    store.set_access_code(&min_serial, &first)?;
+    store.set_access_code(&max_serial, &first)?;
+
+    let too_short = "A".repeat(MIN_PRINTER_SERIAL_LEN - 1);
+    let too_long = "A".repeat(MAX_PRINTER_SERIAL_LEN + 1);
+    for bad_serial in [
+        "",
+        too_short.as_str(),
+        too_long.as_str(),
+        "../escape",
+        "has space",
+        "bad:colon",
+    ] {
+        assert!(matches!(
+            validate_printer_serial(bad_serial),
+            Err(PrintError::ConfigError(_))
+        ));
         assert!(matches!(
             store.set_access_code(bad_serial, &first),
             Err(PrintError::KeychainError(_))
@@ -300,7 +373,7 @@ fn in_memory_credential_store_crud_and_serial_validation() -> Result<(), PrintEr
 }
 
 #[test]
-fn fleet_config_roundtrip_and_fail_closed_validation() -> Result<(), PrintError> {
+fn fleet_config_roundtrip_secret_ban_and_fail_closed_validation() -> Result<(), PrintError> {
     let pin = "a".repeat(64);
     let toml_src = format!(
         r#"
@@ -324,23 +397,47 @@ camera_mode = "rtsps322"
     assert_eq!(parsed.printers[0].camera_mode, CameraProtocol::Rtsps322);
 
     let serialized = parsed.to_toml()?;
+    assert!(!serialized.contains("access_code"));
+    assert!(!serialized.contains("password"));
     let reparsed = FleetConfig::from_toml(&serialized)?;
     assert_eq!(parsed, reparsed);
 
+    // Oversized TOML input fails closed before parsing.
+    let oversized = " ".repeat(MAX_CONFIG_TOML_BYTES + 1);
+    match FleetConfig::from_toml(&oversized) {
+        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("exceeds maximum size")),
+        other => {
+            return Err(PrintError::ProtocolError(format!(
+                "expected ConfigError for oversized TOML, got {other:?}"
+            )));
+        }
+    }
+
     // Secrets in TOML are rejected by deny_unknown_fields.
-    let secret_in_toml = r#"
+    for forbidden_field in ["access_code = \"12345678\"", "password = \"hunter2\""] {
+        let secret_in_toml = format!(
+            r#"
 [[printers]]
 id = "h2c"
 name = "H2C"
 serial = "01P00A450100001"
 model = "h2c"
 lan_ip = "192.168.1.50"
-access_code = "12345678"
-"#;
-    assert!(matches!(
-        FleetConfig::from_toml(secret_in_toml),
-        Err(PrintError::ConfigError(_))
-    ));
+{forbidden_field}
+"#
+        );
+        match FleetConfig::from_toml(&secret_in_toml) {
+            Err(PrintError::ConfigError(msg)) => assert!(
+                msg.contains("unknown field"),
+                "expected 'unknown field' for {forbidden_field}, got: {msg}"
+            ),
+            other => {
+                return Err(PrintError::ProtocolError(format!(
+                    "expected ConfigError for {forbidden_field}, got {other:?}"
+                )));
+            }
+        }
+    }
 
     // Public IP in TOML fails closed.
     let public_ip_toml = r#"
@@ -351,10 +448,14 @@ serial = "01P00A450100001"
 model = "h2c"
 lan_ip = "8.8.8.8"
 "#;
-    assert!(matches!(
-        FleetConfig::from_toml(public_ip_toml),
-        Err(PrintError::ConfigError(_))
-    ));
+    match FleetConfig::from_toml(public_ip_toml) {
+        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("non-LAN")),
+        other => {
+            return Err(PrintError::ProtocolError(format!(
+                "expected ConfigError for public IP, got {other:?}"
+            )));
+        }
+    }
 
     // Duplicate printer IDs fail closed.
     let dup_id_toml = r#"
@@ -372,10 +473,39 @@ serial = "01P00A450100002"
 model = "h2c"
 lan_ip = "192.168.1.51"
 "#;
-    assert!(matches!(
-        FleetConfig::from_toml(dup_id_toml),
-        Err(PrintError::ConfigError(_))
-    ));
+    match FleetConfig::from_toml(dup_id_toml) {
+        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("duplicate printer id")),
+        other => {
+            return Err(PrintError::ProtocolError(format!(
+                "expected duplicate printer id error, got {other:?}"
+            )));
+        }
+    }
+
+    // Duplicate printer serials fail closed.
+    let dup_serial_toml = r#"
+[[printers]]
+id = "h2c-1"
+name = "H2C One"
+serial = "01P00A450100001"
+model = "h2c"
+lan_ip = "192.168.1.50"
+
+[[printers]]
+id = "h2c-2"
+name = "H2C Two"
+serial = "01P00A450100001"
+model = "h2c"
+lan_ip = "192.168.1.51"
+"#;
+    match FleetConfig::from_toml(dup_serial_toml) {
+        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("duplicate printer serial")),
+        other => {
+            return Err(PrintError::ProtocolError(format!(
+                "expected duplicate printer serial error, got {other:?}"
+            )));
+        }
+    }
 
     // Missing default_printer target fails closed.
     let bad_default = r#"
@@ -388,10 +518,14 @@ serial = "01P00A450100001"
 model = "h2c"
 lan_ip = "192.168.1.50"
 "#;
-    assert!(matches!(
-        FleetConfig::from_toml(bad_default),
-        Err(PrintError::ConfigError(_))
-    ));
+    match FleetConfig::from_toml(bad_default) {
+        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("default_printer")),
+        other => {
+            return Err(PrintError::ProtocolError(format!(
+                "expected default_printer error, got {other:?}"
+            )));
+        }
+    }
 
     // Invalid TLS pin length fails closed.
     let bad_pin = r#"
@@ -403,10 +537,14 @@ model = "h2c"
 lan_ip = "192.168.1.50"
 tls_cert_sha256 = "deadbeef"
 "#;
-    assert!(matches!(
-        FleetConfig::from_toml(bad_pin),
-        Err(PrintError::ConfigError(_))
-    ));
+    match FleetConfig::from_toml(bad_pin) {
+        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("tls_cert_sha256")),
+        other => {
+            return Err(PrintError::ProtocolError(format!(
+                "expected tls_cert_sha256 error, got {other:?}"
+            )));
+        }
+    }
 
     // Short serial (< 4 chars) fails closed.
     let bad_serial = r#"
@@ -417,12 +555,16 @@ serial = "abc"
 model = "h2c"
 lan_ip = "192.168.1.50"
 "#;
-    assert!(matches!(
-        FleetConfig::from_toml(bad_serial),
-        Err(PrintError::ConfigError(_))
-    ));
+    match FleetConfig::from_toml(bad_serial) {
+        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("printer serial")),
+        other => {
+            return Err(PrintError::ProtocolError(format!(
+                "expected printer serial error, got {other:?}"
+            )));
+        }
+    }
 
-    // Programmatic validation rejects empty name too.
+    // Programmatic validation rejects empty name and empty Unknown model.
     let empty_name = FleetConfig {
         default_printer: None,
         printers: vec![PrinterProfile {
@@ -435,10 +577,35 @@ lan_ip = "192.168.1.50"
             camera_mode: CameraProtocol::Auto,
         }],
     };
-    assert!(matches!(
-        empty_name.validate(),
-        Err(PrintError::ConfigError(_))
-    ));
+    match empty_name.validate() {
+        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("name must not be empty")),
+        other => {
+            return Err(PrintError::ProtocolError(format!(
+                "expected empty name error, got {other:?}"
+            )));
+        }
+    }
+
+    let empty_unknown_model = FleetConfig {
+        default_printer: None,
+        printers: vec![PrinterProfile {
+            id: PrinterId::parse("h2c")?,
+            name: "Studio H2C".to_owned(),
+            serial: "01P00A450100001".to_owned(),
+            model: PrinterModel::Unknown("   ".to_owned()),
+            lan_ip: LanIp::from(LanIpValidator::parse("192.168.1.50")?),
+            tls_cert_sha256: None,
+            camera_mode: CameraProtocol::Auto,
+        }],
+    };
+    match empty_unknown_model.validate() {
+        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("model must not be empty")),
+        other => {
+            return Err(PrintError::ProtocolError(format!(
+                "expected empty model error, got {other:?}"
+            )));
+        }
+    }
 
     Ok(())
 }
@@ -449,14 +616,14 @@ fn domain_helpers_and_ams_mapping_validation() -> Result<(), PrintError> {
     assert_eq!(PrinterModel::parse("a1_mini"), PrinterModel::A1Mini);
     assert_eq!(PrinterModel::parse("a1-mini"), PrinterModel::A1Mini);
     assert_eq!(
-        PrinterModel::parse("future_model"),
+        PrinterModel::parse("  future_model  "),
         PrinterModel::Unknown("future_model".to_owned())
     );
 
     assert_eq!(GcodeState::from_bambu_str("RUNNING"), GcodeState::Running);
     assert_eq!(GcodeState::from_bambu_str("pause"), GcodeState::Pause);
     assert_eq!(
-        GcodeState::from_bambu_str("MYSTERY"),
+        GcodeState::from_bambu_str("  MYSTERY  "),
         GcodeState::Unknown("MYSTERY".to_owned())
     );
 
@@ -481,6 +648,40 @@ fn domain_helpers_and_ams_mapping_validation() -> Result<(), PrintError> {
     assert_eq!(SpeedProfile::from_bambu_level(0), None);
     assert_eq!(SpeedProfile::from_bambu_level(5), None);
 
+    // AmsSlotRef legacy index boundaries.
+    assert_eq!(
+        AmsSlotRef {
+            ams_id: 62,
+            slot_id: 3
+        }
+        .to_legacy_index(),
+        Some(251)
+    );
+    assert_eq!(
+        AmsSlotRef {
+            ams_id: 63,
+            slot_id: 0
+        }
+        .to_legacy_index(),
+        None
+    );
+    assert_eq!(
+        AmsSlotRef {
+            ams_id: 0,
+            slot_id: 4
+        }
+        .to_legacy_index(),
+        None
+    );
+    assert_eq!(
+        UNUSED_AMS_SLOT_REF.to_legacy_index(),
+        Some(LEGACY_UNUSED_AMS_INDEX)
+    );
+    assert_eq!(
+        AmsSlotRef::external_spool().to_legacy_index(),
+        Some(i32::from(EXTERNAL_SPOOL_TRAY_ID))
+    );
+
     let units = make_ams_units();
     let mapping = AmsMapping::from_slot_refs(vec![
         AmsSlotRef {
@@ -496,17 +697,41 @@ fn domain_helpers_and_ams_mapping_validation() -> Result<(), PrintError> {
     ])?;
     assert_eq!(
         mapping.ams_mapping,
-        vec![2, 5, -1, i32::from(EXTERNAL_SPOOL_TRAY_ID)]
+        vec![
+            2,
+            5,
+            LEGACY_UNUSED_AMS_INDEX,
+            i32::from(EXTERNAL_SPOOL_TRAY_ID)
+        ]
     );
     mapping.validate(&units, true)?;
 
-    // External spool requested when printer has no vt_tray fails closed.
+    // AMS HT (ams_id = 128) is supported via v2-only mapping while legacy flat index rejects 252..=1023.
+    let ams_ht_mapping = AmsMapping::from_v2_only(vec![AmsSlotRef {
+        ams_id: 128,
+        slot_id: 0,
+    }]);
+    ams_ht_mapping.validate(&units, true)?;
+
+    for out_of_range_legacy in [252, 253, 255, 512, 1023] {
+        let invalid_legacy = AmsMapping {
+            ams_mapping: vec![out_of_range_legacy],
+            ams_mapping2: vec![],
+        };
+        assert!(
+            matches!(
+                invalid_legacy.validate(&units, true),
+                Err(PrintError::InvalidAmsMapping(_))
+            ),
+            "expected InvalidAmsMapping for legacy index {out_of_range_legacy}"
+        );
+    }
+
     assert!(matches!(
         mapping.validate(&units, false),
         Err(PrintError::InvalidAmsMapping(_))
     ));
 
-    // Missing AMS unit fails closed.
     let missing_unit = AmsMapping::from_slot_refs(vec![AmsSlotRef {
         ams_id: 3,
         slot_id: 0,
@@ -516,7 +741,6 @@ fn domain_helpers_and_ams_mapping_validation() -> Result<(), PrintError> {
         Err(PrintError::InvalidAmsMapping(_))
     ));
 
-    // Legacy / v2 mismatch fails closed.
     let mismatched = AmsMapping {
         ams_mapping: vec![0],
         ams_mapping2: vec![AmsSlotRef {
@@ -529,7 +753,6 @@ fn domain_helpers_and_ams_mapping_validation() -> Result<(), PrintError> {
         Err(PrintError::InvalidAmsMapping(_))
     ));
 
-    // Negative index < -1 fails closed.
     let negative = AmsMapping {
         ams_mapping: vec![-2],
         ams_mapping2: vec![],
@@ -539,6 +762,176 @@ fn domain_helpers_and_ams_mapping_validation() -> Result<(), PrintError> {
         Err(PrintError::InvalidAmsMapping(_))
     ));
 
+    // CameraFrameFormat includes Rgba.
+    assert_ne!(CameraFrameFormat::Jpeg, CameraFrameFormat::Rgba);
+
+    Ok(())
+}
+
+#[test]
+fn full_h2c_telemetry_and_domain_serde_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    let telemetry = PrinterTelemetry {
+        gcode_state: GcodeState::Unknown("CUSTOM_STAGE".to_owned()),
+        print_percent: Some(67),
+        remaining_minutes: Some(42),
+        layer_num: Some(120),
+        total_layer_num: Some(200),
+        subtask_name: Some("benchy_plate_1".to_owned()),
+        gcode_file: Some("/data/Metadata/plate_1.gcode".to_owned()),
+        bed_temp_c: Some(60.0),
+        bed_target_temp_c: Some(60.0),
+        chamber_temp_c: Some(48.5),
+        chamber_target_temp_c: Some(50.0),
+        active_extruder: Some(1),
+        nozzles: vec![
+            NozzleState {
+                index: 0,
+                temp_c: 140.0,
+                target_temp_c: 140.0,
+                nozzle_type: "hardened_steel".to_owned(),
+                nozzle_diameter_mm: 0.4,
+                is_active: false,
+            },
+            NozzleState {
+                index: 1,
+                temp_c: 220.0,
+                target_temp_c: 220.0,
+                nozzle_type: "hardened_steel".to_owned(),
+                nozzle_diameter_mm: 0.6,
+                is_active: true,
+            },
+        ],
+        vortek: Some(VortekRackState {
+            slots: vec![VortekSlot {
+                slot: 3,
+                nozzle_type: "hardened_steel".to_owned(),
+                nozzle_diameter_mm: 0.4,
+                filament_id: Some("GFA00".to_owned()),
+                filament_name: Some("Bambu PLA Basic".to_owned()),
+                wear: Some(0.12),
+                status: "ready".to_owned(),
+            }],
+            holder_state: VortekHolderState::Unknown("calibrating_rack".to_owned()),
+            holder_position: VortekHolderPosition::Unknown("park_left".to_owned()),
+        }),
+        ams_units: make_ams_units(),
+        vt_tray: Some(FilamentTray {
+            id: EXTERNAL_SPOOL_TRAY_ID,
+            material: Some("TPU".to_owned()),
+            color_rgba: Some("000000FF".to_owned()),
+            remain_percent: Some(55),
+            nozzle_temp_min_c: Some(210),
+            nozzle_temp_max_c: Some(235),
+            bed_temp_c: Some(35),
+            tag_uid: Some("TAG123".to_owned()),
+        }),
+        lights: LightStates {
+            chamber_light: LightMode::On,
+            chamber_light2: Some(LightMode::Unknown("dimmed_50".to_owned())),
+            work_light: Some(LightMode::Flashing),
+        },
+        speed_profile: Some(SpeedProfile::Sport),
+        cooling_fan_percent: Some(80),
+        aux_fan_percent: Some(50),
+        chamber_fan_percent: Some(30),
+        hms_alerts: vec![HmsAlert {
+            attr: 0x0300_0100,
+            code: 0x0001_0001,
+            severity: HmsSeverity::Common,
+            message: Some("AMS slot low filament".to_owned()),
+        }],
+        wifi_signal_dbm: Some(-52),
+        sequence_id: Some("1001".to_owned()),
+    };
+
+    let toml_text = toml::to_string(&telemetry)?;
+    // Verify flat-string serialization for Unknown variants (no nested tables).
+    assert!(toml_text.contains("gcode_state = \"CUSTOM_STAGE\""));
+    assert!(toml_text.contains("holder_state = \"calibrating_rack\""));
+    assert!(toml_text.contains("holder_position = \"park_left\""));
+    assert!(toml_text.contains("chamber_light2 = \"dimmed_50\""));
+
+    let reparsed: PrinterTelemetry = toml::from_str(&toml_text)?;
+    assert_eq!(reparsed, telemetry);
+
+    let req = ProjectFileRequest {
+        file: "benchy.gcode.3mf".to_owned(),
+        plate_index: 1,
+        use_ams: true,
+        ams_mapping: Some(AmsMapping::from_slot_refs(vec![AmsSlotRef {
+            ams_id: 0,
+            slot_id: 0,
+        }])?),
+        bed_leveling: true,
+        flow_calibration: false,
+        vibration_calibration: true,
+        layer_inspect: true,
+        timelapse: false,
+    };
+    let req_toml = toml::to_string(&req)?;
+    let req_back: ProjectFileRequest = toml::from_str(&req_toml)?;
+    assert_eq!(req_back, req);
+
+    let cmd = PrinterCommand::SendGcodeLine {
+        gcode: "M104 S200".to_owned(),
+        allow_while_running: false,
+    };
+    let cmd_toml = toml::to_string(&cmd)?;
+    let cmd_back: PrinterCommand = toml::from_str(&cmd_toml)?;
+    assert_eq!(cmd_back, cmd);
+
+    // PrinterModel empty/whitespace deserialization fails closed.
+    #[derive(serde::Deserialize)]
+    struct ModelWrap {
+        #[allow(dead_code)]
+        model: PrinterModel,
+    }
+    for empty in ["model = \"\"", "model = \"   \""] {
+        match toml::from_str::<ModelWrap>(empty) {
+            Err(err) => assert!(err.to_string().contains("printer model must not be empty")),
+            Ok(_) => {
+                return Err(Box::new(PrintError::ProtocolError(format!(
+                    "expected empty PrinterModel deserialization failure for {empty}"
+                ))));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn critical_path_validators_stay_pure_without_network_fs_env_clock_or_logging_imports()
+-> Result<(), std::io::Error> {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let critical_files = ["src/lan_ip.rs", "src/lan_guard.rs", "src/printer_id.rs"];
+    let forbidden_tokens = [
+        "tokio::net",
+        "ToSocketAddrs",
+        "TcpStream",
+        "UdpSocket",
+        "std::fs",
+        "std::process",
+        "std::env",
+        "Instant",
+        "SystemTime",
+        "tracing",
+        "log::",
+    ];
+
+    for rel_path in critical_files {
+        let full_path = format!("{manifest_dir}/{rel_path}");
+        let source = std::fs::read_to_string(&full_path)?;
+        let prod_source = source.split("#[cfg(test)]").next().unwrap_or(&source);
+
+        for token in forbidden_tokens {
+            assert!(
+                !prod_source.contains(token),
+                "critical-path file {rel_path} must not reference forbidden token `{token}`"
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -546,10 +939,26 @@ fn domain_helpers_and_ams_mapping_validation() -> Result<(), PrintError> {
 #[test]
 #[ignore = "touches live macOS login Keychain; run manually with -- --ignored"]
 fn macos_keychain_store_smoke_roundtrip() -> Result<(), PrintError> {
-    use owo_print_core::credentials::MacOsKeychainStore;
+    use owo_print_core::MacOsKeychainStore;
 
-    let store = MacOsKeychainStore::with_service("dev.owo-workshop.owo-print.test-smoke");
+    struct CleanupGuard<'a> {
+        store: &'a MacOsKeychainStore,
+        serial: &'a str,
+    }
+
+    impl Drop for CleanupGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.store.delete_access_code(self.serial);
+        }
+    }
+
+    let store = MacOsKeychainStore::with_service("dev.constdecimalserrno.owo-print.test-smoke");
     let serial = "TEST00H2C0001";
+    let _cleanup = CleanupGuard {
+        store: &store,
+        serial,
+    };
+
     let first = AccessCode::parse("12345678")?;
     let updated = AccessCode::parse("87654321")?;
 

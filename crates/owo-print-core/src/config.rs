@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Non-secret fleet configuration parsed from TOML (`~/.config/owo/print.toml`).
+//! Non-secret core printer fleet profile configuration (`PRINT-01`).
+//!
+//! Full `~/.config/owo/print.toml` (`schemas/v1/print.schema.json`) overlay fields
+//! (`schema_version`, `[safety]`, `[daemon]`, `[slicer]`) land in `PRINT-06`/`PRINT-09`.
 
 use std::collections::HashSet;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::credentials::validate_printer_serial;
 use crate::domain::{PrinterId, PrinterModel};
 use crate::error::PrintError;
 use crate::lan_guard::{LanGuard, LanIp};
 
-const MIN_SERIAL_LEN: usize = 4;
-const MAX_SERIAL_LEN: usize = 64;
+/// Maximum accepted byte size of a fleet configuration TOML document (256 KiB).
+pub const MAX_CONFIG_TOML_BYTES: usize = 256 * 1024;
+
+/// Required hexadecimal string length of a pinned SHA-256 TLS certificate fingerprint.
 const SHA256_HEX_LEN: usize = 64;
 
 /// Local camera stream transport protocol selection.
@@ -51,8 +57,14 @@ pub struct FleetConfig {
 }
 
 impl FleetConfig {
-    /// Parses and validates a fleet configuration from TOML.
+    /// Parses and validates a fleet configuration from TOML (capped at `MAX_CONFIG_TOML_BYTES`).
     pub fn from_toml(raw: &str) -> Result<Self, PrintError> {
+        if raw.len() > MAX_CONFIG_TOML_BYTES {
+            return Err(PrintError::ConfigError(format!(
+                "fleet configuration exceeds maximum size of {MAX_CONFIG_TOML_BYTES} bytes (got {})",
+                raw.len()
+            )));
+        }
         let config: Self =
             toml::from_str(raw).map_err(|err| PrintError::ConfigError(err.to_string()))?;
         config.validate()?;
@@ -65,11 +77,12 @@ impl FleetConfig {
         toml::to_string_pretty(self).map_err(|err| PrintError::ConfigError(err.to_string()))
     }
 
-    /// Pure invariant check covering ID uniqueness, profile fields, TLS pin format, strict LAN
-    /// addressing, and `default_printer` resolution.
+    /// Pure invariant check covering ID/serial uniqueness, profile fields, model validity,
+    /// TLS pin format, strict LAN addressing, and `default_printer` resolution.
     pub fn validate(&self) -> Result<(), PrintError> {
         let strict_guard = LanGuard::strict();
         let mut seen_ids = HashSet::with_capacity(self.printers.len());
+        let mut seen_serials = HashSet::with_capacity(self.printers.len());
 
         for profile in &self.printers {
             if !seen_ids.insert(&profile.id) {
@@ -86,9 +99,22 @@ impl FleetConfig {
                 )));
             }
 
-            if !is_valid_profile_serial(&profile.serial) {
+            validate_printer_serial(&profile.serial).map_err(|err| {
+                PrintError::ConfigError(format!("printer '{}': {err}", profile.id))
+            })?;
+
+            if !seen_serials.insert(profile.serial.as_str()) {
                 return Err(PrintError::ConfigError(format!(
-                    "printer '{}' serial must match ^[A-Za-z0-9_-]{{4,64}}$",
+                    "duplicate printer serial in fleet configuration: {}",
+                    profile.serial
+                )));
+            }
+
+            if let PrinterModel::Unknown(ref raw_model) = profile.model
+                && raw_model.trim().is_empty()
+            {
+                return Err(PrintError::ConfigError(format!(
+                    "printer '{}' model must not be empty",
                     profile.id
                 )));
             }
@@ -122,11 +148,4 @@ impl FleetConfig {
 
         Ok(())
     }
-}
-
-fn is_valid_profile_serial(serial: &str) -> bool {
-    (MIN_SERIAL_LEN..=MAX_SERIAL_LEN).contains(&serial.len())
-        && serial
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }

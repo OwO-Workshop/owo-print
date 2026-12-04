@@ -10,16 +10,49 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::PrintError;
 
-/// Default macOS Keychain service name for OwO Print printer access codes.
-pub const DEFAULT_KEYCHAIN_SERVICE: &str = "dev.owo-workshop.owo-print";
+/// Default macOS Keychain service name for OwO Print printer access codes
+/// (matches `.owo-spec/schemas/v1/print.schema.json`).
+pub const DEFAULT_KEYCHAIN_SERVICE: &str = "dev.constdecimalserrno.owo-print";
 
+/// Minimum character length of a validated printer serial number (`schemas/v1/print.schema.json`).
+pub const MIN_PRINTER_SERIAL_LEN: usize = 4;
+
+/// Maximum character length of a validated printer serial number (`schemas/v1/print.schema.json`).
+pub const MAX_PRINTER_SERIAL_LEN: usize = 64;
+
+/// Maximum byte length of a validated printer LAN access code.
 const MAX_ACCESS_CODE_LEN: usize = 32;
-const MAX_SERIAL_LEN: usize = 64;
+
+/// Exact character length of a Bambu Lab LAN-mode access code.
 const BAMBU_LAN_CODE_LEN: usize = 8;
 
+/// Maximum byte length of a macOS Keychain service identifier.
+#[cfg(target_os = "macos")]
+const MAX_KEYCHAIN_SERVICE_LEN: usize = 128;
+
+/// Lowest printable non-whitespace ASCII byte (`'!'`).
+const MIN_PRINTABLE_ASCII: u8 = 0x21;
+
+/// Highest printable non-whitespace ASCII byte (`'~'`).
+const MAX_PRINTABLE_ASCII: u8 = 0x7E;
+
 /// Secret printer LAN Access Code. Zeroized on drop, never displayed or serialized.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone)]
 pub struct AccessCode(String);
+
+impl Zeroize for AccessCode {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for AccessCode {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for AccessCode {}
 
 impl fmt::Debug for AccessCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -43,7 +76,10 @@ impl AccessCode {
                 "access code exceeds maximum length of {MAX_ACCESS_CODE_LEN} bytes (got {len})"
             )));
         }
-        if !raw.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        if !raw
+            .bytes()
+            .all(|b| (MIN_PRINTABLE_ASCII..=MAX_PRINTABLE_ASCII).contains(&b))
+        {
             raw.zeroize();
             return Err(PrintError::InvalidAccessCode(
                 "access code must contain only printable ASCII without whitespace or control characters"
@@ -71,22 +107,27 @@ impl AccessCode {
     }
 }
 
-/// Validates a printer device serial used as a credential lookup key (`^[A-Za-z0-9_-]{1,64}$`).
-fn validate_credential_serial(serial: &str) -> Result<(), PrintError> {
-    if serial.is_empty() || serial.len() > MAX_SERIAL_LEN {
-        return Err(PrintError::KeychainError(format!(
-            "printer serial must be 1..={MAX_SERIAL_LEN} characters"
+/// Validates a printer device serial against `^[A-Za-z0-9_-]{4,64}$`
+/// (matching `.owo-spec/schemas/v1/print.schema.json`).
+pub fn validate_printer_serial(serial: &str) -> Result<(), PrintError> {
+    if !(MIN_PRINTER_SERIAL_LEN..=MAX_PRINTER_SERIAL_LEN).contains(&serial.len()) {
+        return Err(PrintError::ConfigError(format!(
+            "printer serial must be {MIN_PRINTER_SERIAL_LEN}..={MAX_PRINTER_SERIAL_LEN} characters"
         )));
     }
     if !serial
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(PrintError::KeychainError(
-            "printer serial must match ^[A-Za-z0-9_-]{1,64}$".to_owned(),
-        ));
+        return Err(PrintError::ConfigError(format!(
+            "printer serial must match ^[A-Za-z0-9_-]{{{MIN_PRINTER_SERIAL_LEN},{MAX_PRINTER_SERIAL_LEN}}}$"
+        )));
     }
     Ok(())
+}
+
+fn validate_keychain_serial(serial: &str) -> Result<(), PrintError> {
+    validate_printer_serial(serial).map_err(|err| PrintError::KeychainError(err.to_string()))
 }
 
 /// Thread-safe credential storage boundary for printer LAN Access Codes.
@@ -124,7 +165,7 @@ impl InMemoryCredentialStore {
 
 impl CredentialStore for InMemoryCredentialStore {
     fn set_access_code(&self, serial: &str, code: &AccessCode) -> Result<(), PrintError> {
-        validate_credential_serial(serial)?;
+        validate_keychain_serial(serial)?;
         let mut guard = self.entries.write().map_err(|_| {
             PrintError::KeychainError("in-memory credential store lock poisoned".to_owned())
         })?;
@@ -133,7 +174,7 @@ impl CredentialStore for InMemoryCredentialStore {
     }
 
     fn get_access_code(&self, serial: &str) -> Result<Option<AccessCode>, PrintError> {
-        validate_credential_serial(serial)?;
+        validate_keychain_serial(serial)?;
         let guard = self.entries.read().map_err(|_| {
             PrintError::KeychainError("in-memory credential store lock poisoned".to_owned())
         })?;
@@ -141,7 +182,7 @@ impl CredentialStore for InMemoryCredentialStore {
     }
 
     fn delete_access_code(&self, serial: &str) -> Result<(), PrintError> {
-        validate_credential_serial(serial)?;
+        validate_keychain_serial(serial)?;
         let mut guard = self.entries.write().map_err(|_| {
             PrintError::KeychainError("in-memory credential store lock poisoned".to_owned())
         })?;
@@ -190,14 +231,23 @@ impl MacOsKeychainStore {
     }
 
     fn account_for_serial(serial: &str) -> Result<String, PrintError> {
-        validate_credential_serial(serial)?;
+        validate_keychain_serial(serial)?;
         Ok(format!("printer:{serial}"))
     }
 
     fn validate_service(&self) -> Result<(), PrintError> {
-        if self.service.trim().is_empty() {
+        if self.service.is_empty() || self.service.len() > MAX_KEYCHAIN_SERVICE_LEN {
+            return Err(PrintError::KeychainError(format!(
+                "keychain service name must be 1..={MAX_KEYCHAIN_SERVICE_LEN} bytes"
+            )));
+        }
+        if !self
+            .service
+            .bytes()
+            .all(|b| (MIN_PRINTABLE_ASCII..=MAX_PRINTABLE_ASCII).contains(&b))
+        {
             return Err(PrintError::KeychainError(
-                "keychain service name must not be empty".to_owned(),
+                "keychain service name must contain only printable non-whitespace ASCII".to_owned(),
             ));
         }
         Ok(())
@@ -218,27 +268,23 @@ mod macos_keychain {
     use security_framework_sys::base::{errSecDuplicateItem, errSecItemNotFound, errSecSuccess};
     use security_framework_sys::item::{
         kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass,
-        kSecClassGenericPassword, kSecReturnData, kSecValueData,
+        kSecClassGenericPassword, kSecMatchLimit, kSecReturnData, kSecValueData,
     };
     use security_framework_sys::keychain_item::{
         SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate,
     };
     use zeroize::Zeroize;
 
-    use super::{AccessCode, CredentialStore, MacOsKeychainStore};
+    use super::{AccessCode, CredentialStore, MAX_ACCESS_CODE_LEN, MacOsKeychainStore};
     use crate::error::PrintError;
 
+    // SAFETY: `kSecAttrAccessible` and `kSecMatchLimitOne` are immutable global `CFStringRef`
+    // constants exported by Apple's `Security.framework` (`SecItem.h`), omitted from
+    // `security-framework-sys`, and remain valid for the entire lifetime of the process.
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
-        // Exported by Apple Security.framework (`SecItem.h`), omitted from `security-framework-sys`.
         static kSecAttrAccessible: CFStringRef;
-    }
-
-    /// Wraps a static Apple `Security.framework` `CFStringRef` constant under the Get Rule.
-    fn wrap_static_key(key_ref: CFStringRef) -> CFString {
-        // SAFETY: `key_ref` is an immutable global CFStringRef constant exported by
-        // Security.framework for the lifetime of the process; `wrap_under_get_rule` retains it.
-        unsafe { CFString::wrap_under_get_rule(key_ref) }
+        static kSecMatchLimitOne: CFStringRef;
     }
 
     fn map_sec_status(op: &str, status: OSStatus) -> PrintError {
@@ -247,15 +293,15 @@ mod macos_keychain {
     }
 
     fn base_query_pairs(service: &str, account: &str) -> Vec<(CFString, CFType)> {
-        // SAFETY: Reading static CFStringRef symbols exported by Security.framework is valid
-        // for the lifetime of the process.
+        // SAFETY: All `kSec*` symbols are immutable global `CFStringRef` constants exported by
+        // `Security.framework` for the lifetime of the process; `wrap_under_get_rule` retains each.
         let (class_key, class_val, svc_key, acct_key, sync_key) = unsafe {
             (
-                wrap_static_key(kSecClass),
-                wrap_static_key(kSecClassGenericPassword).into_CFType(),
-                wrap_static_key(kSecAttrService),
-                wrap_static_key(kSecAttrAccount),
-                wrap_static_key(kSecAttrSynchronizable),
+                CFString::wrap_under_get_rule(kSecClass),
+                CFString::wrap_under_get_rule(kSecClassGenericPassword).into_CFType(),
+                CFString::wrap_under_get_rule(kSecAttrService),
+                CFString::wrap_under_get_rule(kSecAttrAccount),
+                CFString::wrap_under_get_rule(kSecAttrSynchronizable),
             )
         };
 
@@ -272,27 +318,29 @@ mod macos_keychain {
             self.validate_service()?;
             let account = Self::account_for_serial(serial)?;
 
-            // SAFETY: Reading static Security.framework CFStringRef constants is valid for the
-            // lifetime of the process.
+            // SAFETY: Static `CFStringRef` constants exported by `Security.framework` live for the
+            // process lifetime and are safely retained under the Core Foundation Get Rule.
             let (accessible_key, accessible_val, value_data_key) = unsafe {
                 (
-                    wrap_static_key(kSecAttrAccessible),
-                    wrap_static_key(kSecAttrAccessibleWhenUnlockedThisDeviceOnly).into_CFType(),
-                    wrap_static_key(kSecValueData),
+                    CFString::wrap_under_get_rule(kSecAttrAccessible),
+                    CFString::wrap_under_get_rule(kSecAttrAccessibleWhenUnlockedThisDeviceOnly)
+                        .into_CFType(),
+                    CFString::wrap_under_get_rule(kSecValueData),
                 )
             };
 
             let value_data = CFData::from_buffer(code.expose_secret().as_bytes()).into_CFType();
 
-            let mut add_pairs = base_query_pairs(&self.service, &account);
-            add_pairs.push((accessible_key.clone(), accessible_val.clone()));
-            add_pairs.push((value_data_key.clone(), value_data.clone()));
+            let status = {
+                let mut add_pairs = base_query_pairs(&self.service, &account);
+                add_pairs.push((accessible_key.clone(), accessible_val.clone()));
+                add_pairs.push((value_data_key.clone(), value_data.clone()));
+                let add_dict = CFDictionary::from_CFType_pairs(&add_pairs);
 
-            let add_dict = CFDictionary::from_CFType_pairs(&add_pairs);
-
-            // SAFETY: `add_dict` is a valid immutable CFDictionaryRef for the duration of the call;
-            // passing `null_mut()` requests no result reference.
-            let status = unsafe { SecItemAdd(add_dict.as_concrete_TypeRef(), ptr::null_mut()) };
+                // SAFETY: `add_dict` is a valid immutable `CFDictionaryRef` for the duration of
+                // `SecItemAdd`; passing `null_mut()` requests no result reference.
+                unsafe { SecItemAdd(add_dict.as_concrete_TypeRef(), ptr::null_mut()) }
+            };
 
             if status == errSecSuccess {
                 return Ok(());
@@ -306,8 +354,8 @@ mod macos_keychain {
                     (value_data_key, value_data),
                 ]);
 
-                // SAFETY: Both `query_dict` and `update_dict` are valid immutable CFDictionaryRefs
-                // for the duration of `SecItemUpdate`.
+                // SAFETY: Both `query_dict` and `update_dict` are valid immutable
+                // `CFDictionaryRef`s for the duration of `SecItemUpdate`.
                 let update_status = unsafe {
                     SecItemUpdate(
                         query_dict.as_concrete_TypeRef(),
@@ -327,18 +375,25 @@ mod macos_keychain {
             self.validate_service()?;
             let account = Self::account_for_serial(serial)?;
 
-            // SAFETY: Reading static Security.framework CFStringRef constant is valid for the
-            // lifetime of the process.
-            let return_data_key = unsafe { wrap_static_key(kSecReturnData) };
+            // SAFETY: Static `CFStringRef` constants exported by `Security.framework` live for the
+            // process lifetime and are safely retained under the Core Foundation Get Rule.
+            let (return_data_key, match_limit_key, match_limit_one_val) = unsafe {
+                (
+                    CFString::wrap_under_get_rule(kSecReturnData),
+                    CFString::wrap_under_get_rule(kSecMatchLimit),
+                    CFString::wrap_under_get_rule(kSecMatchLimitOne).into_CFType(),
+                )
+            };
 
             let mut query_pairs = base_query_pairs(&self.service, &account);
             query_pairs.push((return_data_key, CFBoolean::true_value().into_CFType()));
+            query_pairs.push((match_limit_key, match_limit_one_val));
             let query_dict = CFDictionary::from_CFType_pairs(&query_pairs);
 
             let mut result: CFTypeRef = ptr::null();
-            // SAFETY: `query_dict` is a valid CFDictionaryRef and `&mut result` is a valid out-ptr.
-            // On `errSecSuccess`, Security.framework transfers a +1 retained CFTypeRef under the
-            // Create Rule.
+            // SAFETY: `query_dict` is a valid `CFDictionaryRef` and `&mut result` is a valid
+            // out-pointer. On `errSecSuccess`, `Security.framework` transfers a +1 retained
+            // `CFTypeRef` under the Create Rule.
             let status =
                 unsafe { SecItemCopyMatching(query_dict.as_concrete_TypeRef(), &mut result) };
 
@@ -355,7 +410,7 @@ mod macos_keychain {
             }
 
             // SAFETY: `result` is non-null and owned under the Core Foundation Create Rule from
-            // `SecItemCopyMatching`. Wrapping it transfers release responsibility to `CFType`.
+            // `SecItemCopyMatching`. Wrapping transfers release responsibility to `CFType`.
             let cf_value = unsafe { CFType::wrap_under_create_rule(result) };
             let Some(cf_data) = cf_value.downcast_into::<CFData>() else {
                 return Err(PrintError::KeychainError(
@@ -363,7 +418,17 @@ mod macos_keychain {
                 ));
             };
 
+            let data_len = cf_data.len();
+            if !(1..=(MAX_ACCESS_CODE_LEN as isize)).contains(&data_len) {
+                drop(cf_data);
+                return Err(PrintError::InvalidAccessCode(format!(
+                    "keychain access code payload length out of bounds (got {data_len} bytes)"
+                )));
+            }
+
             let bytes = cf_data.bytes().to_vec();
+            drop(cf_data);
+
             let raw = match String::from_utf8(bytes) {
                 Ok(s) => s,
                 Err(err) => {
@@ -385,13 +450,43 @@ mod macos_keychain {
             let query_pairs = base_query_pairs(&self.service, &account);
             let query_dict = CFDictionary::from_CFType_pairs(&query_pairs);
 
-            // SAFETY: `query_dict` is a valid immutable CFDictionaryRef for the call duration.
+            // SAFETY: `query_dict` is a valid immutable `CFDictionaryRef` for the call duration.
             let status = unsafe { SecItemDelete(query_dict.as_concrete_TypeRef()) };
             if status == errSecSuccess || status == errSecItemNotFound {
                 Ok(())
             } else {
                 Err(map_sec_status("SecItemDelete", status))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keychain_service_name_validation_rejects_whitespace_and_control_chars() {
+        let valid = MacOsKeychainStore::new();
+        assert_eq!(valid.service(), "dev.constdecimalserrno.owo-print");
+        assert!(valid.validate_service().is_ok());
+
+        for bad_service in [
+            "",
+            " leading-space",
+            "trailing-space ",
+            "has space",
+            "has\0nul",
+            "has\nnewline",
+            &"s".repeat(MAX_KEYCHAIN_SERVICE_LEN + 1),
+        ] {
+            let store = MacOsKeychainStore::with_service(bad_service);
+            assert!(
+                matches!(store.validate_service(), Err(PrintError::KeychainError(_))),
+                "expected KeychainError for service of len {}",
+                bad_service.len()
+            );
         }
     }
 }

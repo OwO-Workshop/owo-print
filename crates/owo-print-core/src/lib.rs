@@ -15,11 +15,20 @@ pub mod lan_ip;
 pub mod printer_id;
 
 pub use backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
-pub use config::{CameraProtocol, FleetConfig, PrinterProfile};
+pub use config::{CameraProtocol, FleetConfig, MAX_CONFIG_TOML_BYTES, PrinterProfile};
 #[cfg(target_os = "macos")]
 pub use credentials::MacOsKeychainStore;
 pub use credentials::{
     AccessCode, CredentialStore, DEFAULT_KEYCHAIN_SERVICE, InMemoryCredentialStore,
+    MAX_PRINTER_SERIAL_LEN, MIN_PRINTER_SERIAL_LEN, validate_printer_serial,
+};
+pub use domain::{
+    AMS_SLOTS_PER_UNIT, AmsMapping, AmsSlotRef, AmsUnit, CameraFrame, CameraFrameFormat,
+    EXTERNAL_SPOOL_TRAY_ID, FilamentTray, GcodeState, HmsAlert, HmsSeverity,
+    LEGACY_UNUSED_AMS_INDEX, LightMode, LightStates, NozzleState, PrinterCommand, PrinterModel,
+    PrinterTelemetry, ProjectFileRequest, SpeedProfile, UNUSED_AMS_SLOT_REF, UploadTarget,
+    UploadedProjectFile, VORTEK_MAX_SLOT, VORTEK_MIN_SLOT, VortekHolderPosition, VortekHolderState,
+    VortekRackState, VortekSlot,
 };
 pub use error::PrintError;
 pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};

@@ -92,6 +92,16 @@ impl LanSocketAddr {
         self.port
     }
 
+    /// Derives a new validated `LanSocketAddr` on the same `LanIp` with a non-zero port.
+    pub fn with_port(self, port: u16) -> Result<Self, PrintError> {
+        if port == 0 {
+            return Err(PrintError::InvalidLanAddress(
+                "printer port must be non-zero (1..=65535)".to_owned(),
+            ));
+        }
+        Ok(Self { ip: self.ip, port })
+    }
+
     /// Converts into a standard `SocketAddr`.
     #[must_use]
     pub const fn to_socket_addr(self) -> SocketAddr {
@@ -113,6 +123,7 @@ impl fmt::Display for LanSocketAddr {
 /// fail closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanGuard {
+    #[cfg(any(test, feature = "test-loopback"))]
     allow_loopback: bool,
 }
 
@@ -127,6 +138,7 @@ impl LanGuard {
     #[must_use]
     pub const fn strict() -> Self {
         Self {
+            #[cfg(any(test, feature = "test-loopback"))]
             allow_loopback: false,
         }
     }
@@ -150,6 +162,7 @@ impl LanGuard {
             ))),
             IpAddr::V4(v4) => match LanIpValidator::validate_ipv4(v4) {
                 Ok(lan_ip) => Ok(LanIp::from(lan_ip)),
+                #[cfg(any(test, feature = "test-loopback"))]
                 Err(LanIpError::LoopbackRejected(loopback)) if self.allow_loopback => {
                     Ok(LanIp(loopback))
                 }
@@ -202,15 +215,11 @@ impl LanGuard {
     /// non-zero port.
     pub fn socket_addr(&self, ip: LanIp, port: u16) -> Result<LanSocketAddr, PrintError> {
         let validated_ip = self.validate_ip(IpAddr::V4(ip.addr()))?;
-        if port == 0 {
-            return Err(PrintError::InvalidLanAddress(
-                "printer port must be non-zero (1..=65535)".to_owned(),
-            ));
-        }
-        Ok(LanSocketAddr {
+        LanSocketAddr {
             ip: validated_ip,
-            port,
-        })
+            port: 1,
+        }
+        .with_port(port)
     }
 }
 
@@ -224,7 +233,19 @@ mod tests {
         let guard = LanGuard::allow_loopback_for_tests();
         let loopback = guard.parse_ip("127.0.0.1")?;
         assert_eq!(loopback.addr(), Ipv4Addr::LOCALHOST);
-        assert!(LanPrinterIp::try_from(loopback).is_err());
+        assert_eq!(
+            LanPrinterIp::try_from(loopback),
+            Err(LanIpError::LoopbackRejected(Ipv4Addr::LOCALHOST))
+        );
+
+        let ftps_ctrl = guard.socket_addr(loopback, 990)?;
+        let pasv_data = ftps_ctrl.with_port(50001)?;
+        assert_eq!(pasv_data.ip(), loopback);
+        assert_eq!(pasv_data.port(), 50001);
+        assert!(matches!(
+            ftps_ctrl.with_port(0),
+            Err(PrintError::InvalidLanAddress(_))
+        ));
 
         // Even under test builds, serde deserialization of LanIp stays strictly fail-closed.
         let toml_loopback = r#"ip = "127.0.0.1""#;
@@ -233,7 +254,15 @@ mod tests {
             #[allow(dead_code)]
             ip: LanIp,
         }
-        assert!(toml::from_str::<Wrapper>(toml_loopback).is_err());
+        let err = match toml::from_str::<Wrapper>(toml_loopback) {
+            Ok(_) => {
+                return Err(PrintError::ProtocolError(
+                    "expected loopback TOML deserialization to fail".to_owned(),
+                ));
+            }
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("loopback"));
 
         // Strict guard rejects loopback LanIp passed to socket_addr.
         assert!(matches!(
