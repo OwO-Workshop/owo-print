@@ -33,16 +33,21 @@ const UNIX_WORLD_WRITE_MASK: u32 = 0o002;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SlicerKind {
+    /// Prefer `OrcaSlicer`, falling back to `BambuStudio` or filename/probe inference.
     #[default]
     Auto,
+    /// OrcaSlicer macOS bundle or compatible CLI executable.
     OrcaSlicer,
+    /// BambuStudio macOS bundle or compatible CLI executable.
     BambuStudio,
 }
 
 /// Validated, canonicalized slicer binary descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlicerBinary {
+    /// Resolved slicer flavor.
     pub kind: SlicerKind,
+    /// Canonical path to the validated non-symlink executable file.
     pub path: PathBuf,
 }
 

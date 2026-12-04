@@ -120,13 +120,11 @@ fn discover_slicer_respects_priority_and_rejects_malformed_paths() -> TestResult
     write_executable_script(&bambu, "#!/bin/sh\necho BambuStudio 1.10.0\n")?;
     write_executable_script(&override_bin, "#!/bin/sh\necho OrcaSlicer 2.4.0\n")?;
 
-    // 1. Auto prefers OrcaSlicer over BambuStudio
     let resolved_auto =
         discover_slicer_with(SlicerKind::Auto, None, None, &sys_apps, Some(&user_apps))?;
     assert_eq!(resolved_auto.kind, SlicerKind::OrcaSlicer);
     assert_eq!(resolved_auto.path, fs::canonicalize(&orca)?);
 
-    // 2. Explicit BambuStudio selects BambuStudio
     let resolved_bambu = discover_slicer_with(
         SlicerKind::BambuStudio,
         None,
@@ -137,7 +135,6 @@ fn discover_slicer_respects_priority_and_rejects_malformed_paths() -> TestResult
     assert_eq!(resolved_bambu.kind, SlicerKind::BambuStudio);
     assert_eq!(resolved_bambu.path, fs::canonicalize(&bambu)?);
 
-    // 3. Env override beats system apps
     let resolved_env = discover_slicer_with(
         SlicerKind::Auto,
         None,
@@ -147,7 +144,6 @@ fn discover_slicer_respects_priority_and_rejects_malformed_paths() -> TestResult
     )?;
     assert_eq!(resolved_env.path, fs::canonicalize(&override_bin)?);
 
-    // 4. Non-executable file fails closed
     let non_exec = root.path().join("custom/not-exec");
     fs::write(&non_exec, "not executable")?;
     fs::set_permissions(&non_exec, Permissions::from_mode(0o600))?;
@@ -156,7 +152,6 @@ fn discover_slicer_respects_priority_and_rejects_malformed_paths() -> TestResult
         .ok_or("expected non-exec failure")?;
     assert!(matches!(err, SlicerError::InvalidPath { .. }));
 
-    // 5. World-writable parent directory fails closed
     let ww_dir = root.path().join("world_writable");
     fs::create_dir(&ww_dir)?;
     let ww_bin = ww_dir.join("slicer");
@@ -166,11 +161,9 @@ fn discover_slicer_respects_priority_and_rejects_malformed_paths() -> TestResult
     let ww_err = validate_slicer_executable(&ww_bin)
         .err()
         .ok_or("expected world-writable parent rejection")?;
-    // Restore perms for clean teardown
     fs::set_permissions(&ww_dir, Permissions::from_mode(0o700))?;
     assert!(matches!(ww_err, SlicerError::InvalidPath { .. }));
 
-    // 6. Control characters in env override fail closed without silent fallback
     let bad_env = discover_slicer_with(
         SlicerKind::Auto,
         None,
@@ -242,7 +235,6 @@ fn argv_builder_constructs_exact_args_and_rejects_semicolons_and_flag_injection(
         ]
     );
 
-    // Reject semicolon inside --load-settings path
     let semi_err = ArgvBuilder::new(BatchAction::SliceAndExport {
         plate_target: SlicePlateTarget::All,
         export_filename: "out.gcode.3mf".to_owned(),
@@ -255,7 +247,6 @@ fn argv_builder_constructs_exact_args_and_rejects_semicolons_and_flag_injection(
     .ok_or("expected semicolon rejection")?;
     assert!(matches!(semi_err, SlicerError::InvalidArgument { .. }));
 
-    // Reject path traversal in export filename
     let export_err = ArgvBuilder::new(BatchAction::SliceAndExport {
         plate_target: SlicePlateTarget::All,
         export_filename: "../escape.3mf".to_owned(),
@@ -340,7 +331,6 @@ exit 0
     assert_eq!(info.triangle_count, Some(120));
     assert_eq!(info.manifold, Some(true));
 
-    // Truncate logs before slice run to inspect exact slice invocation
     fs::write(&argv_log, "")?;
     fs::write(&env_log, "")?;
 
@@ -356,18 +346,15 @@ exit 0
     assert_eq!(out.manifest.plates[0].layer_count, Some(42));
     assert!(out.manifest.plates[0].gcode_md5_verified);
 
-    // Output file exists with 0600 permissions
     let meta = fs::metadata(&output_path)?;
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 
-    // Staging directory was cleaned up by RAII drop guard
     let remaining_staging: Vec<_> = fs::read_dir(&staging_root)?.collect::<Result<_, _>>()?;
     assert!(
         remaining_staging.is_empty(),
         "staging dir should be cleaned up, found {remaining_staging:?}"
     );
 
-    // Verify `--` immediately precedes `-flag.step`
     let logged_args: Vec<String> = fs::read_to_string(&argv_log)?
         .lines()
         .map(str::to_owned)
@@ -381,7 +368,6 @@ exit 0
         Some(model.to_string_lossy().as_ref())
     );
 
-    // Verify clean environment allowlist (only allowlisted keys present)
     let allowed = [
         "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "PWD", "SHLVL", "_",
     ];
@@ -517,7 +503,6 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
     })
     .with_staging_root(root.path().to_path_buf());
 
-    // Symlink input model must fail closed before spawning subprocess
     let sym_err = backend
         .slice(&SliceRequest::new(
             vec![symlink_model],
@@ -527,7 +512,6 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
         .ok_or("expected symlink model rejection")?;
     assert!(matches!(sym_err, SlicerError::InvalidPath { .. }));
 
-    // Existing directory at output_path must fail closed
     let existing_dir = root.path().join("out_is_dir");
     fs::create_dir(&existing_dir)?;
     let dir_err = backend
@@ -536,7 +520,6 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
         .ok_or("expected existing directory output rejection")?;
     assert!(matches!(dir_err, SlicerError::InvalidPath { .. }));
 
-    // Duration::MAX timeout must return typed InvalidArgument without panicking
     let mut overflow_req =
         SliceRequest::new(vec![real_model.clone()], root.path().join("out.gcode.3mf"));
     overflow_req.timeout = Some(Duration::MAX);
@@ -546,7 +529,6 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
         .ok_or("expected timeout overflow InvalidArgument")?;
     assert!(matches!(overflow_err, SlicerError::InvalidArgument { .. }));
 
-    // Oversized stderr must not deadlock, must cap at 64 KiB, and must retain the trailing marker
     let noisy_err = backend
         .slice(&SliceRequest::new(
             vec![real_model],
@@ -570,7 +552,6 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
         other => return Err(format!("expected ProcessFailed, got {other:?}").into()),
     }
 
-    // Leaf symlink to slicer executable must fail closed
     let link_bin = root.path().join("bin/OrcaSlicer-link");
     symlink(&noisy_bin, &link_bin)?;
     let link_err = validate_slicer_executable(&link_bin)
@@ -578,7 +559,6 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
         .ok_or("expected leaf symlink binary rejection")?;
     assert!(matches!(link_err, SlicerError::InvalidPath { .. }));
 
-    // Leading '-' in BedType::Custom and option paths must fail closed
     let custom_bed_err = BedType::Custom("--evil-flag".to_owned())
         .as_cli_value()
         .err()

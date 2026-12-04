@@ -62,16 +62,23 @@ const MACOS_SIGABRT: i32 = 6;
 /// Shell/POSIX convention exit code for `SIGABRT` (`128 + 6`).
 const EXIT_CODE_SIGABRT: i32 = 134;
 
+/// Monotonic counter disambiguating concurrent staging directories and atomic sibling temp files.
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Build plate surface selection passed via `--curr-bed-type`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BedType {
+    /// Cool Plate (`"Cool Plate"`).
     CoolPlate,
+    /// Engineering Plate (`"Engineering Plate"`).
     EngineeringPlate,
+    /// High Temp / Smooth PEI Plate (`"High Temp Plate"`).
     HighTempPlate,
+    /// Textured PEI Plate (`"Textured PEI Plate"`).
     TexturedPeiPlate,
+    /// SuperTack Plate (`"Supertack Plate"`).
     SupertackPlate,
+    /// Caller-supplied bed surface label validated against leading `-` and control characters.
     Custom(String),
 }
 
@@ -105,12 +112,15 @@ impl BedType {
 /// Plate selection target for `--slice`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SlicePlateTarget {
+    /// Slice every plate in the project (`--slice 0`).
     #[default]
     All,
+    /// Slice a single 1-based plate index (`--slice <N>`).
     Plate(NonZeroU32),
 }
 
 impl SlicePlateTarget {
+    /// Formats the plate target as the numeric argument expected by `--slice`.
     fn as_cli_value(self) -> String {
         match self {
             Self::All => "0".to_owned(),
@@ -122,11 +132,17 @@ impl SlicePlateTarget {
 /// Mandatory batch action flag preventing accidental macOS Cocoa/Aqua GUI startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchAction {
+    /// Query CLI help text (`--help`).
     Help,
+    /// Query slicer version string (`--version`).
     Version,
+    /// Inspect input mesh geometry (`--info`).
     Info,
+    /// Slice selected plates and export a `.gcode.3mf` archive (`--slice` + `--export-3mf`).
     SliceAndExport {
+        /// Plate selection passed to `--slice`.
         plate_target: SlicePlateTarget,
+        /// Plain output filename written inside `--outputdir`.
         export_filename: String,
     },
 }
@@ -134,39 +150,63 @@ pub enum BatchAction {
 /// Result of probing a local slicer binary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlicerProbe {
+    /// Detected or configured slicer flavor.
     pub kind: SlicerKind,
+    /// Canonical filesystem path to the probed executable.
     pub binary_path: PathBuf,
+    /// First non-empty version or banner line emitted by the binary (`"unknown"` if blank).
     pub version: String,
 }
 
 /// Unrepaired mesh/model metadata returned by `--info`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
+    /// Input model path supplied to `--info`.
     pub input_path: PathBuf,
+    /// Raw stdout (or stderr fallback) emitted by the slicer `--info` command.
     pub raw_output: String,
+    /// Axis-aligned bounding box dimensions `[x, y, z]` in millimeters when all three parsed.
     pub bounding_box_mm: Option<[f64; 3]>,
+    /// Reported mesh volume in cubic centimeters.
     pub volume_cm3: Option<f64>,
+    /// Reported facet / triangle count.
     pub triangle_count: Option<u64>,
+    /// Whether the slicer reported the input mesh as manifold.
     pub manifold: Option<bool>,
 }
 
 /// Declarative headless slice invocation request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceRequest {
+    /// Non-empty list of regular non-symlink model files passed after `--`.
     pub input_models: Vec<PathBuf>,
+    /// Destination path for the atomically moved `0600` `.gcode.3mf` artifact.
     pub output_path: PathBuf,
+    /// Optional isolated slicer configuration directory passed via `--datadir`.
     pub data_dir: Option<PathBuf>,
+    /// Machine and process JSON profile files passed via `--load-settings`.
     pub settings_files: Vec<PathBuf>,
+    /// Filament JSON profile files passed via `--load-filaments`.
     pub filament_files: Vec<PathBuf>,
+    /// Filament preset IDs passed via `--load-filament-ids`.
     pub filament_ids: Vec<String>,
+    /// Optional build plate surface override passed via `--curr-bed-type`.
     pub bed_type: Option<BedType>,
+    /// Optional auto-orient flag (`--orient 1|0`).
     pub orient: Option<bool>,
+    /// Optional auto-arrange flag (`--arrange 1|0`).
     pub arrange: Option<bool>,
+    /// Whether to pass `--ensure-on-bed`.
     pub ensure_on_bed: bool,
+    /// Whether to pass `--allow-newer-file`.
     pub allow_newer_file: bool,
+    /// Plate selection passed to `--slice`.
     pub plate_target: SlicePlateTarget,
+    /// Optional per-request timeout overriding `CliSlicerBackend::default_timeout`.
     pub timeout: Option<Duration>,
+    /// Whether post-slice inspection verifies `Metadata/plate_<N>.gcode.md5` digests.
     pub verify_md5: bool,
+    /// Optional private (`0700`) staging parent directory overriding backend/platform temp dir.
     pub staging_root: Option<PathBuf>,
 }
 
@@ -196,26 +236,42 @@ impl SliceRequest {
 /// Output of a completed, inspected headless slice operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SliceOutput {
+    /// Final destination path of the verified `.gcode.3mf` file.
     pub output_path: PathBuf,
+    /// Hardened `.3mf` manifest parsed from the sliced output before atomic placement.
     pub manifest: SlicedArchiveManifest,
+    /// End-to-end wall-clock duration of the slice and inspection in milliseconds.
     pub duration_ms: u64,
+    /// Slicer flavor that produced the output.
     pub slicer_kind: SlicerKind,
 }
 
 /// Type-safe argv builder enforcing at least one batch action flag and `--` before models.
 #[derive(Debug, Clone)]
 pub struct ArgvBuilder {
+    /// Required batch CLI mode preventing GUI startup.
     action: BatchAction,
+    /// Optional `--datadir` path.
     data_dir: Option<PathBuf>,
+    /// Profile paths joined with `;` for `--load-settings`.
     settings_files: Vec<PathBuf>,
+    /// Profile paths joined with `;` for `--load-filaments`.
     filament_files: Vec<PathBuf>,
+    /// Preset IDs joined with `,` for `--load-filament-ids`.
     filament_ids: Vec<String>,
+    /// Optional `--curr-bed-type` surface value.
     bed_type: Option<BedType>,
+    /// Optional `--orient` toggle.
     orient: Option<bool>,
+    /// Optional `--arrange` toggle.
     arrange: Option<bool>,
+    /// Whether `--ensure-on-bed` is emitted.
     ensure_on_bed: bool,
+    /// Whether `--allow-newer-file` is emitted.
     allow_newer_file: bool,
+    /// Staging directory emitted for `--outputdir`.
     output_dir: Option<PathBuf>,
+    /// Positional input model paths emitted after `--`.
     input_models: Vec<PathBuf>,
 }
 
@@ -442,13 +498,18 @@ pub trait SlicerBackend: Send + Sync {
 /// Real local subprocess backend invoking `OrcaSlicer` or `BambuStudio` directly.
 #[derive(Debug, Clone)]
 pub struct CliSlicerBackend {
+    /// Validated canonical slicer executable descriptor.
     binary: SlicerBinary,
+    /// Wall-clock timeout for `--version`, `--help`, and `--info` commands.
     probe_timeout: Duration,
+    /// Default wall-clock timeout for `slice` invocations when `SliceRequest::timeout` is `None`.
     default_timeout: Duration,
+    /// Optional private staging parent directory overriding platform temp dir.
     staging_root: Option<PathBuf>,
 }
 
 impl CliSlicerBackend {
+    /// Creates a CLI backend using default probe (`15s`) and slice (`300s`) timeouts.
     pub fn new(binary: SlicerBinary) -> Self {
         Self {
             binary,
@@ -458,30 +519,36 @@ impl CliSlicerBackend {
         }
     }
 
+    /// Discovers a validated local slicer binary and constructs a [`CliSlicerBackend`].
     pub fn discover(kind: SlicerKind, explicit_path: Option<&Path>) -> Result<Self, SlicerError> {
         let binary = crate::discovery::discover_slicer(kind, explicit_path)?;
         Ok(Self::new(binary))
     }
 
+    /// Overrides the timeout applied to `probe` and `inspect_model` subprocesses.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.probe_timeout = timeout;
         self
     }
 
+    /// Overrides the fallback timeout applied to `slice` subprocesses.
     pub fn with_default_timeout(mut self, timeout: Duration) -> Self {
         self.default_timeout = timeout;
         self
     }
 
+    /// Configures a private parent directory under which `0700` per-slice staging directories are created.
     pub fn with_staging_root(mut self, staging_root: PathBuf) -> Self {
         self.staging_root = Some(staging_root);
         self
     }
 
+    /// Returns the validated slicer binary descriptor.
     pub fn binary(&self) -> &SlicerBinary {
         &self.binary
     }
 
+    /// Spawns the slicer binary with an allowlisted environment, bounded stdio capture, and wall-clock timeout.
     fn run_command(
         &self,
         argv: &[OsString],
@@ -727,8 +794,11 @@ impl SlicerBackend for CliSlicerBackend {
     }
 }
 
+/// RAII subprocess guard ensuring spawned slicer children are killed and reaped on early exit or drop.
 struct ChildGuard {
+    /// Active subprocess handle.
     child: Child,
+    /// Tracks whether the child has already been reaped via `try_wait` or `kill_and_reap`.
     reaped: bool,
 }
 
@@ -748,6 +818,7 @@ impl ChildGuard {
         self.reaped = true;
     }
 
+    /// Sends `SIGKILL` and reaps the child if it has not already exited.
     fn kill_and_reap(&mut self) {
         if !self.reaped {
             let _ = self.child.kill();
@@ -763,8 +834,11 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Bounded trailing stdout and stderr captured from a completed subprocess.
 struct CommandCapture {
+    /// Trailing UTF-8-lossy stdout up to `MAX_STDIO_CAPTURE_BYTES`.
     stdout: String,
+    /// Trailing UTF-8-lossy stderr up to `MAX_STDIO_CAPTURE_BYTES`.
     stderr: String,
 }
 
@@ -801,11 +875,13 @@ fn read_tail_and_drain<R: Read>(mut reader: R, dest: Arc<Mutex<VecDeque<u8>>>, m
     }
 }
 
+/// Copies the current bounded stdio ring buffer without failing on poisoned locks.
 fn snapshot_tail(buf: &Arc<Mutex<VecDeque<u8>>>) -> Vec<u8> {
     let guard = buf.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.iter().copied().collect()
 }
 
+/// Detects macOS Aqua/WindowServer abort signatures from child exit status and stderr tail.
 fn is_aqua_session_abort(exit_code: Option<i32>, signal: Option<i32>, stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     let aqua_signatures = [
@@ -832,6 +908,7 @@ fn is_aqua_session_abort(exit_code: Option<i32>, signal: Option<i32>, stderr: &s
             || lower.contains("display"))
 }
 
+/// Rejects empty paths, NUL/control characters, and `..` parent-directory components.
 fn validate_safe_arg_path(path: &Path, field: &'static str) -> Result<(), SlicerError> {
     if path.as_os_str().is_empty() {
         return Err(SlicerError::InvalidArgument {
@@ -866,6 +943,7 @@ fn validate_option_path(path: &Path, field: &'static str) -> Result<(), SlicerEr
     Ok(())
 }
 
+/// Joins validated option paths with `;`, rejecting embedded semicolons that would split arguments.
 fn join_semicolon_paths(paths: &[PathBuf], field: &'static str) -> Result<OsString, SlicerError> {
     let mut joined = OsString::new();
     for (idx, path) in paths.iter().enumerate() {
@@ -884,6 +962,7 @@ fn join_semicolon_paths(paths: &[PathBuf], field: &'static str) -> Result<OsStri
     Ok(joined)
 }
 
+/// Joins validated filament preset IDs with `,`, rejecting blanks, leading `-`, delimiters, and control bytes.
 fn join_filament_ids(ids: &[String]) -> Result<String, SlicerError> {
     let mut out = String::new();
     for (idx, id) in ids.iter().enumerate() {
@@ -906,6 +985,7 @@ fn join_filament_ids(ids: &[String]) -> Result<String, SlicerError> {
     Ok(out)
 }
 
+/// Ensures `--export-3mf` receives a single plain filename with no separators, leading `-`, or control bytes.
 fn validate_export_filename(name: &str) -> Result<(), SlicerError> {
     if name.is_empty()
         || name.starts_with('-')
@@ -928,6 +1008,7 @@ fn validate_export_filename(name: &str) -> Result<(), SlicerError> {
     }
 }
 
+/// Validates that `path` is an existing regular non-symlink file safe to pass to the slicer.
 fn validate_existing_regular_file(path: &Path, field: &'static str) -> Result<(), SlicerError> {
     validate_safe_arg_path(path, field)?;
     let meta = fs::symlink_metadata(path).map_err(|err| SlicerError::InvalidPath {
@@ -949,6 +1030,7 @@ fn validate_existing_regular_file(path: &Path, field: &'static str) -> Result<()
     Ok(())
 }
 
+/// Validates that `dir` is an existing non-symlink directory, optionally rejecting group/world write bits.
 fn validate_existing_non_symlink_dir(
     dir: &Path,
     field: &'static str,
@@ -974,6 +1056,7 @@ fn validate_existing_non_symlink_dir(
     Ok(())
 }
 
+/// Returns `path`'s parent directory, substituting `.` when the parent is empty.
 fn normalized_parent(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -981,6 +1064,7 @@ fn normalized_parent(path: &Path) -> &Path {
     }
 }
 
+/// Validates that an output path names a non-symlink file inside an existing non-symlink parent directory.
 fn validate_output_destination(path: &Path) -> Result<(), SlicerError> {
     validate_safe_arg_path(path, "output_path")?;
     if path.file_name().is_none() {
@@ -1027,11 +1111,14 @@ fn validate_output_destination(path: &Path) -> Result<(), SlicerError> {
     Ok(())
 }
 
+/// Owned `0700` per-invocation staging directory removed automatically on drop.
 struct StagingDir {
+    /// Full path to the created staging directory.
     path: PathBuf,
 }
 
 impl StagingDir {
+    /// Allocates a unique `0700` staging directory under `explicit_root` or the platform user temp dir.
     fn create(explicit_root: Option<&Path>) -> Result<Self, SlicerError> {
         let base = if let Some(root) = explicit_root {
             validate_existing_non_symlink_dir(root, "staging_root", true)?;
@@ -1084,7 +1171,9 @@ impl Drop for StagingDir {
     }
 }
 
+/// RAII cleanup guard removing an uncommitted atomic sibling temp file on error or early return.
 struct TempFileGuard {
+    /// Path to unlink on drop unless disarmed after `rename(2)` succeeds.
     path: Option<PathBuf>,
 }
 
@@ -1106,6 +1195,7 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Sets `0600` permissions, fsyncs `staged`, and atomically renames it to `destination` (with same-FS copy fallback on `EXDEV`).
 fn move_staged_output_atomically(staged: &Path, destination: &Path) -> Result<(), SlicerError> {
     fs::set_permissions(staged, Permissions::from_mode(MODE_FILE_OWNER_ONLY))?;
     // Flush staged file data to disk before atomic rename(2) (policies/security.md §6).
@@ -1151,6 +1241,7 @@ fn move_staged_output_atomically(staged: &Path, destination: &Path) -> Result<()
     }
 }
 
+/// Parses `key = value` or `key: value` lines from slicer `--info` output into a [`ModelInfo`].
 fn parse_model_info(input_path: PathBuf, raw_output: String) -> ModelInfo {
     let mut size_x: Option<f64> = None;
     let mut size_y: Option<f64> = None;
@@ -1205,14 +1296,19 @@ fn parse_model_info(input_path: PathBuf, raw_output: String) -> ModelInfo {
 #[cfg(any(test, feature = "sim"))]
 #[derive(Debug)]
 pub struct MockSlicerBackend {
+    /// Canned probe result returned by `probe`.
     probe: SlicerProbe,
+    /// Canned model metadata returned by `inspect_model` (with `input_path` replaced per call).
     model_info: ModelInfo,
+    /// Canned manifest returned by `slice`.
     manifest: SlicedArchiveManifest,
+    /// Thread-safe log of every [`SliceRequest`] passed to `slice`.
     recorded_requests: Mutex<Vec<SliceRequest>>,
 }
 
 #[cfg(any(test, feature = "sim"))]
 impl MockSlicerBackend {
+    /// Creates a mock slicer backend returning the supplied probe, model info, and manifest fixtures.
     pub fn new(probe: SlicerProbe, model_info: ModelInfo, manifest: SlicedArchiveManifest) -> Self {
         Self {
             probe,
@@ -1222,6 +1318,7 @@ impl MockSlicerBackend {
         }
     }
 
+    /// Returns a cloned snapshot of all [`SliceRequest`]s recorded by `slice`, or an error if the mutex is poisoned.
     pub fn recorded_requests(&self) -> Result<Vec<SliceRequest>, SlicerError> {
         let guard = self
             .recorded_requests

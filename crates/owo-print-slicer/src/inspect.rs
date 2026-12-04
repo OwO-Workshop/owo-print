@@ -57,8 +57,9 @@ pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x
 /// Sentinel filament slot ID emitted by BambuStudio/OrcaSlicer for unused slots.
 pub const SENTINEL_UNUSED_FILAMENT_ID: u32 = 255;
 
-/// Unix file type mask and symlink bits in ZIP external attributes.
+/// POSIX file-type bitmask extracted from ZIP Unix external attributes (`S_IFMT`).
 const UNIX_FILE_TYPE_MASK: u32 = 0o170_000;
+/// POSIX symlink file-type bits in ZIP Unix external attributes (`S_IFLNK`).
 const UNIX_SYMLINK_MODE: u32 = 0o120_000;
 
 /// Streaming chunk size for MD5 verification without buffering full G-code in RAM (32 KiB).
@@ -73,9 +74,11 @@ const PNG_IHDR_PAYLOAD_LEN: u32 = 13;
 /// Expected hexadecimal character length of an MD5 digest.
 const MD5_HEX_LEN: usize = 32;
 
-/// Duration parsing multipliers in seconds (`PROG-051`).
+/// Seconds per day used when parsing G-code duration comments (`PROG-051`).
 const SECS_PER_DAY: u64 = 86_400;
+/// Seconds per hour used when parsing G-code duration comments (`PROG-051`).
 const SECS_PER_HOUR: u64 = 3_600;
+/// Seconds per minute used when parsing G-code duration comments (`PROG-051`).
 const SECS_PER_MINUTE: u64 = 60;
 
 /// Lowercase ASCII hexadecimal lookup table for zero-allocation digest encoding.
@@ -84,12 +87,19 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// Configurable resource limits for `.3mf` inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InspectLimits {
+    /// Maximum accepted `.3mf` archive size in bytes (also bounds cumulative streamed G-code).
     pub max_archive_file_bytes: u64,
+    /// Maximum allowed entries in the ZIP central directory.
     pub max_zip_entry_count: usize,
+    /// Maximum decompressed byte size for any single XML or JSON config entry.
     pub max_config_entry_bytes: u64,
+    /// Maximum decompressed byte size for any single plate thumbnail PNG entry.
     pub max_png_entry_bytes: u64,
+    /// Maximum prefix bytes buffered from each plate G-code entry for header comment parsing.
     pub max_gcode_header_bytes: u64,
+    /// Cumulative decompressed byte budget across all buffered inspector reads.
     pub max_cumulative_bytes: u64,
+    /// Maximum allowed decompressed-to-compressed ratio before rejecting as a zip bomb.
     pub max_compression_ratio: u64,
 }
 
@@ -110,8 +120,11 @@ impl Default for InspectLimits {
 /// Options governing `.3mf` inspection behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InspectOptions {
+    /// Security and memory resource limits enforced during archive parsing.
     pub limits: InspectLimits,
+    /// Whether to stream plate G-code entries and verify them against companion `.gcode.md5` files.
     pub verify_md5: bool,
+    /// Whether to read and validate `Metadata/plate_<N>.png` (or `_small.png`) thumbnails.
     pub extract_thumbnails: bool,
 }
 
@@ -128,91 +141,147 @@ impl Default for InspectOptions {
 /// Parsed top-level manifest extracted from a sliced `.gcode.3mf` archive.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SlicedArchiveManifest {
+    /// Slicer client identifier from `X-BBL-Client-Type` (e.g., `"OrcaSlicer"`).
     pub client_type: Option<String>,
+    /// Slicer version string from `X-BBL-Client-Version`.
     pub client_version: Option<String>,
+    /// Ordered list of parsed per-plate manifests.
     pub plates: Vec<SlicedPlateManifest>,
+    /// Normalized global project settings when `Metadata/project_settings.config` is present.
     pub project_settings: Option<ProjectSettingsSummary>,
+    /// Per-object and per-part extruder assignments from `Metadata/model_settings.config`.
     pub model_extruder_bindings: Vec<ModelExtruderBinding>,
+    /// Saturating sum of `prediction_secs` across all plates.
     pub total_prediction_secs: u64,
+    /// Sum of reported `weight_grams` across all plates.
     pub total_weight_grams: f64,
 }
 
 /// Per-plate sliced metadata, filament usage, objects, G-code header info, and thumbnail.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SlicedPlateManifest {
+    /// 1-based plate index declared in `Metadata/slice_info.config`.
     pub index: u32,
+    /// Printer hardware model code (e.g., `"C11"`).
     pub printer_model_id: Option<String>,
+    /// Positive finite nozzle diameters configured for this plate in millimeters.
     pub nozzle_diameters: Vec<f64>,
+    /// Estimated print duration in seconds from `slice_info.config` or G-code header fallback.
     pub prediction_secs: Option<u64>,
+    /// Total estimated filament mass for this plate in grams.
     pub weight_grams: Option<f64>,
+    /// Whether generated supports are present on this plate.
     pub support_used: Option<bool>,
+    /// Whether any printable geometry extends outside the build volume.
     pub outside: Option<bool>,
+    /// Total layer count parsed from the plate G-code header comments.
     pub layer_count: Option<u32>,
+    /// Lowercase 32-hex MD5 digest read from `Metadata/plate_<N>.gcode.md5`.
     pub gcode_md5: Option<String>,
+    /// `true` when `verify_md5` streamed the G-code entry and confirmed it matched `gcode_md5`.
     pub gcode_md5_verified: bool,
+    /// Nozzle temperature parsed from plate G-code header comments in degrees Celsius.
     pub gcode_nozzle_temp_c: Option<f64>,
+    /// Bed temperature parsed from plate G-code header comments in degrees Celsius.
     pub gcode_bed_temp_c: Option<f64>,
+    /// Inventory of objects placed on this plate.
     pub objects: Vec<PlateObject>,
+    /// Non-sentinel filament slot usage records for this plate.
     pub filaments: Vec<FilamentUsage>,
+    /// Validated PNG preview thumbnail when extracted.
     pub thumbnail: Option<PlateThumbnail>,
 }
 
 /// Filament slot consumption reported in `Metadata/slice_info.config`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FilamentUsage {
+    /// 1-based filament slot ID (sentinel `255` entries are filtered out).
     pub id: u32,
+    /// Bambu/Orca filament preset identifier (`tray_info_idx`).
     pub tray_info_idx: Option<String>,
+    /// Material family string (e.g., `"PLA"`, `"PETG"`).
     pub filament_type: Option<String>,
+    /// Hex RGB color string (e.g., `"#E4BD68"`).
     pub color: Option<String>,
+    /// Estimated filament length consumed in meters.
     pub used_m: Option<f64>,
+    /// Estimated filament mass consumed in grams.
     pub used_g: Option<f64>,
+    /// Optional multi-extruder or Vortek group identifier.
     pub group_id: Option<String>,
+    /// Positive nozzle diameter bound to this filament in millimeters.
     pub nozzle_diameter: Option<f64>,
+    /// Slicer volume classification (e.g., `"model"`, `"support"`).
     pub volume_type: Option<String>,
+    /// Whether this filament is used for model geometry.
     pub used_for_object: Option<bool>,
+    /// Whether this filament is used for support structures.
     pub used_for_support: Option<bool>,
 }
 
 /// Printable object inventory entry on a sliced plate.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlateObject {
+    /// Slicer-assigned unique object identifier used for skip-object commands.
     pub identify_id: String,
+    /// Human-readable object or mesh filename.
     pub name: String,
+    /// Whether the object is marked skipped on the plate.
     pub skipped: bool,
 }
 
 /// Per-object or per-part extruder binding extracted from `Metadata/model_settings.config`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelExtruderBinding {
+    /// Parent object ID attribute from `<object id="...">`.
     pub object_id: String,
+    /// Optional child part ID when the extruder binding overrides a specific `<part id="...">`.
     pub part_id: Option<String>,
+    /// 1-based plate index resolved from `<plate>` / `<model_instance>` mapping when available.
     pub plate_index: Option<u32>,
+    /// 1-based extruder/filament slot index bound to the object or part.
     pub extruder: u32,
 }
 
 /// Normalized summary of global settings from `Metadata/project_settings.config`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettingsSummary {
+    /// Configured printer model display name.
     pub printer_model: Option<String>,
+    /// Selected build plate surface label.
     pub curr_bed_type: Option<String>,
+    /// Maximum printable Z height in millimeters.
     pub printable_height_mm: Option<f64>,
+    /// Configured nozzle diameters across extruders in millimeters.
     pub nozzle_diameters: Vec<f64>,
+    /// Per-filament steady-state nozzle target temperatures in degrees Celsius.
     pub nozzle_temperatures_c: Vec<f64>,
+    /// Per-filament first-layer nozzle target temperatures in degrees Celsius.
     pub nozzle_temperatures_initial_layer_c: Vec<f64>,
+    /// Per-filament high-temp / smooth plate temperatures in degrees Celsius.
     pub hot_plate_temps_c: Vec<f64>,
+    /// Per-filament textured PEI plate temperatures in degrees Celsius.
     pub textured_plate_temps_c: Vec<f64>,
+    /// Per-filament cool plate temperatures in degrees Celsius.
     pub cool_plate_temps_c: Vec<f64>,
+    /// Per-filament engineering plate temperatures in degrees Celsius.
     pub eng_plate_temps_c: Vec<f64>,
+    /// Per-slot filament material family names.
     pub filament_types: Vec<String>,
+    /// Per-slot filament hex color strings.
     pub filament_colours: Vec<String>,
 }
 
 /// Validated PNG plate preview image extracted from `Metadata/plate_<N>.png`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlateThumbnail {
+    /// ZIP entry name from which the thumbnail was read.
     pub entry_name: String,
+    /// Validated PNG image width in pixels (`1..=MAX_PNG_DIMENSION`).
     pub width: u32,
+    /// Validated PNG image height in pixels (`1..=MAX_PNG_DIMENSION`).
     pub height: u32,
+    /// Raw bounded PNG bytes verified to carry a valid PNG signature and IHDR chunk.
     pub png_bytes: Vec<u8>,
 }
 
@@ -464,6 +533,7 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
     Ok(manifest)
 }
 
+/// Rejects empty, absolute, backslash, drive-letter, `.`/`..`, empty-segment, and control-byte ZIP entry names.
 fn validate_zip_entry_name(name: &str) -> Result<(), InspectError> {
     if name.is_empty()
         || name.starts_with('/')
@@ -495,6 +565,7 @@ fn validate_zip_entry_name(name: &str) -> Result<(), InspectError> {
     Ok(())
 }
 
+/// Rejects entries above `MIN_RATIO_CHECK_BYTES` whose decompressed-to-compressed ratio exceeds `max_ratio`.
 fn check_compression_ratio(
     entry_name: &str,
     uncompressed_bytes: u64,
@@ -517,6 +588,7 @@ fn check_compression_ratio(
     Ok(())
 }
 
+/// Reads a ZIP entry bounded by both `entry_limit` and remaining `max_cumulative_bytes`, verifying actual ratio.
 fn read_bounded_entry<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
@@ -583,14 +655,20 @@ fn read_bounded_entry<R: Read + Seek>(
     Ok(buf)
 }
 
+/// Header metadata extracted from the leading 64 KiB of a plate G-code entry.
 #[derive(Debug, Default)]
 struct GcodeHeaderInfo {
+    /// Total layer count parsed from header comments.
     layer_count: Option<u32>,
+    /// First nozzle temperature parsed from header comments in degrees Celsius.
     nozzle_temp_c: Option<f64>,
+    /// First bed/plate temperature parsed from header comments in degrees Celsius.
     bed_temp_c: Option<f64>,
+    /// Fallback print duration parsed from G-code comments in seconds.
     estimated_secs: Option<u64>,
 }
 
+/// Scans a plate G-code entry's header prefix and, when `expected_md5` is `Some`, streams the full entry to verify MD5.
 fn inspect_gcode_entry<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
@@ -731,6 +809,7 @@ fn inspect_gcode_entry<R: Read + Seek>(
     Ok(parse_gcode_header(&String::from_utf8_lossy(header_slice)))
 }
 
+/// Encodes a raw MD5 digest slice as a lowercase 32-character hexadecimal string.
 fn format_md5_hex(digest: &[u8]) -> String {
     let mut hex = String::with_capacity(MD5_HEX_LEN);
     for &byte in digest {
@@ -740,6 +819,7 @@ fn format_md5_hex(digest: &[u8]) -> String {
     hex
 }
 
+/// Parses and lowercases a 32-hex MD5 token from a `.gcode.md5` entry, failing on non-UTF-8 or malformed text.
 fn parse_md5_file(entry_name: &str, bytes: &[u8]) -> Result<String, InspectError> {
     let text = std::str::from_utf8(bytes).map_err(|err| InspectError::MalformedMetadata {
         entry: entry_name.to_owned(),
@@ -761,6 +841,7 @@ fn parse_md5_file(entry_name: &str, bytes: &[u8]) -> Result<String, InspectError
     Ok(token.to_ascii_lowercase())
 }
 
+/// Extracts layer count, temperatures, and fallback duration from `;`-prefixed G-code header comments.
 fn parse_gcode_header(header: &str) -> GcodeHeaderInfo {
     let mut info = GcodeHeaderInfo::default();
     let mut fallback_layers: Option<u32> = None;
@@ -810,6 +891,7 @@ fn parse_gcode_header(header: &str) -> GcodeHeaderInfo {
     info
 }
 
+/// Parses the first comma- or semicolon-delimited finite `f64` from a slicer header value.
 fn parse_first_f64(raw: &str) -> Option<f64> {
     raw.split([',', ';'])
         .next()
@@ -817,6 +899,7 @@ fn parse_first_f64(raw: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+/// Parses human-readable duration tokens (e.g., `1d 2h 3m 4s`) into total seconds with checked arithmetic.
 fn parse_duration_comment_secs(raw: &str) -> Option<u64> {
     let mut total: u64 = 0;
     let mut matched = false;
@@ -839,6 +922,7 @@ fn parse_duration_comment_secs(raw: &str) -> Option<u64> {
     matched.then_some(total)
 }
 
+/// Validates PNG magic bytes, 13-byte IHDR framing, and `1..=MAX_PNG_DIMENSION` width/height bounds.
 fn validate_png_header(entry_name: &str, bytes: &[u8]) -> Result<(u32, u32), InspectError> {
     if bytes.len() < MIN_PNG_IHDR_TOTAL_BYTES {
         return Err(InspectError::InvalidPng {
@@ -879,6 +963,7 @@ fn validate_png_header(entry_name: &str, bytes: &[u8]) -> Result<(u32, u32), Ins
     Ok((width, height))
 }
 
+/// Decodes XML 1.0 attributes on an element into a key-value map, rejecting malformed attribute encodings.
 fn collect_xml_attrs(
     entry_name: &str,
     elem: &BytesStart<'_>,
@@ -902,6 +987,7 @@ fn collect_xml_attrs(
     Ok(attrs)
 }
 
+/// Parses case-insensitive XML boolean literals (`true`/`1`/`yes` or `false`/`0`/`no`).
 fn parse_bool_attr(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" => Some(true),
@@ -910,6 +996,7 @@ fn parse_bool_attr(raw: &str) -> Option<bool> {
     }
 }
 
+/// Parses `Metadata/slice_info.config` XML, rejecting DOCTYPE/XXE, excess nesting, duplicate/zero plates, and truncation.
 fn parse_slice_info_xml(
     entry_name: &str,
     bytes: &[u8],
@@ -1030,6 +1117,7 @@ fn parse_slice_info_xml(
     Ok(())
 }
 
+/// Routes leaf elements inside `slice_info.config` to header, plate metadata, object, or filament handlers.
 fn dispatch_slice_info_leaf(
     entry_name: &str,
     tag: &str,
@@ -1062,6 +1150,7 @@ fn dispatch_slice_info_leaf(
     }
 }
 
+/// Applies `X-BBL-Client-Type` and `X-BBL-Client-Version` attributes from `<header_item>`.
 fn apply_header_item(
     entry_name: &str,
     elem: &BytesStart<'_>,
@@ -1078,6 +1167,7 @@ fn apply_header_item(
     Ok(())
 }
 
+/// Applies plate-level `<metadata key="..." value="..."/>` entries, validating positive plate indices.
 fn apply_plate_metadata(
     entry_name: &str,
     elem: &BytesStart<'_>,
@@ -1129,6 +1219,7 @@ fn apply_plate_metadata(
     Ok(())
 }
 
+/// Appends a `<object>` record to `plate.objects`.
 fn apply_plate_object(
     entry_name: &str,
     elem: &BytesStart<'_>,
@@ -1149,6 +1240,7 @@ fn apply_plate_object(
     Ok(())
 }
 
+/// Appends a `<filament>` consumption record to `plate.filaments`, filtering out sentinel `id="255"` slots.
 fn apply_plate_filament(
     entry_name: &str,
     elem: &BytesStart<'_>,
@@ -1190,6 +1282,7 @@ fn apply_plate_filament(
     Ok(())
 }
 
+/// Parses `Metadata/project_settings.config` JSON object into a normalized [`ProjectSettingsSummary`].
 fn parse_project_settings_json(
     entry_name: &str,
     bytes: &[u8],
@@ -1223,6 +1316,7 @@ fn parse_project_settings_json(
     })
 }
 
+/// Extracts a string or first array string element for `key` from a JSON settings object.
 fn json_string(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Option<String> {
     match obj.get(key)? {
         JsonValue::String(s) => Some(s.clone()),
@@ -1231,6 +1325,7 @@ fn json_string(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Option<St
     }
 }
 
+/// Parses a finite `f64` from either a JSON number or numeric string.
 fn parse_json_value_f64(val: &JsonValue) -> Option<f64> {
     match val {
         JsonValue::Number(n) => n.as_f64().filter(|v| v.is_finite()),
@@ -1239,6 +1334,7 @@ fn parse_json_value_f64(val: &JsonValue) -> Option<f64> {
     }
 }
 
+/// Extracts a single finite `f64` (or first array element) for `key` from a JSON settings object.
 fn json_f64(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Option<f64> {
     match obj.get(key)? {
         JsonValue::Array(arr) => arr.first().and_then(parse_json_value_f64),
@@ -1246,6 +1342,7 @@ fn json_f64(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Option<f64> 
     }
 }
 
+/// Extracts a vector of finite `f64` values from a scalar or array JSON setting.
 fn json_f64_vec(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Vec<f64> {
     match obj.get(key) {
         Some(JsonValue::Array(arr)) => arr.iter().filter_map(parse_json_value_f64).collect(),
@@ -1254,6 +1351,7 @@ fn json_f64_vec(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Vec<f64>
     }
 }
 
+/// Extracts a vector of strings from a scalar or array JSON setting.
 fn json_string_vec(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Vec<String> {
     match obj.get(key) {
         Some(JsonValue::Array(arr)) => arr
@@ -1265,18 +1363,27 @@ fn json_string_vec(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Vec<S
     }
 }
 
+/// Streaming parser state tracking object/part/plate nesting in `Metadata/model_settings.config`.
 #[derive(Default)]
 struct ModelSettingsState {
+    /// Active `<object id="...">` identifier while inside an `<object>` element.
     current_object_id: Option<String>,
+    /// Active `<part id="...">` identifier while inside a `<part>` element.
     current_part_id: Option<String>,
+    /// Whether the parser is currently inside a `<plate>` element.
     in_plate: bool,
+    /// Whether the parser is currently inside a `<model_instance>` under `<plate>`.
     in_model_instance: bool,
+    /// Active `plater_id` for the enclosing `<plate>`.
     current_plate_id: Option<u32>,
+    /// Collected object and part extruder bindings.
     bindings: Vec<ModelExtruderBinding>,
+    /// Mapping from `object_id` to `plater_id` used to backfill `plate_index` after parsing.
     object_plate_map: HashMap<String, u32>,
 }
 
 impl ModelSettingsState {
+    /// Applies a `<metadata>` element to record extruder bindings or object-to-plate mappings.
     fn apply_metadata(
         &mut self,
         entry_name: &str,
@@ -1313,6 +1420,7 @@ impl ModelSettingsState {
     }
 }
 
+/// Parses `Metadata/model_settings.config` XML to extract per-object/per-part extruder bindings with plate indices.
 fn parse_model_settings_xml(
     entry_name: &str,
     bytes: &[u8],

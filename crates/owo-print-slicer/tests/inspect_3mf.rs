@@ -14,15 +14,14 @@ use zip::{CompressionMethod, ZipWriter};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Builds a 33-byte PNG signature + 13-byte RGB IHDR chunk (8-bit, no interlace) for fixture tests.
 fn minimal_valid_png(width: u32, height: u32) -> Vec<u8> {
     let mut png = Vec::with_capacity(33);
     png.extend_from_slice(&PNG_SIGNATURE);
-    // IHDR chunk length (13 bytes)
     png.extend_from_slice(&13u32.to_be_bytes());
     png.extend_from_slice(b"IHDR");
     png.extend_from_slice(&width.to_be_bytes());
     png.extend_from_slice(&height.to_be_bytes());
-    // bit depth=8, color type=2 (RGB), compression=0, filter=0, interlace=0
     png.extend_from_slice(&[8, 2, 0, 0, 0]);
     // Dummy 4-byte CRC (inspector validates magic + IHDR layout)
     png.extend_from_slice(&[0u8; 4]);
@@ -221,7 +220,6 @@ fn valid_multi_plate_multi_filament_archive_parses_all_fields() -> TestResult {
     assert_eq!(p1.objects[0].name, "bracket_left.step");
     assert!(!p1.objects[0].skipped);
     assert!(p1.objects[1].skipped);
-    // Sentinel id=255 must be filtered out
     assert_eq!(p1.filaments.len(), 1);
     assert_eq!(p1.filaments[0].id, 1);
     assert_ne!(p1.filaments[0].id, SENTINEL_UNUSED_FILAMENT_ID);
