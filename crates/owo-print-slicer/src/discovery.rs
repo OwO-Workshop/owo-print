@@ -23,6 +23,12 @@ const BAMBU_BUNDLE_REL_PATH: &str = "BambuStudio.app/Contents/MacOS/BambuStudio"
 /// Standard macOS system applications root directory.
 const SYSTEM_APPLICATIONS_DIR: &str = "/Applications";
 
+/// POSIX permission bitmask checking any execute bit (user/group/other).
+const UNIX_EXEC_BIT_MASK: u32 = 0o111;
+
+/// POSIX permission bitmask checking world-writable bit.
+const UNIX_WORLD_WRITE_MASK: u32 = 0o002;
+
 /// Supported headless slicer engine flavors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -47,7 +53,7 @@ pub(crate) fn has_control_or_nul(raw: &OsStr) -> bool {
         .any(|&b| b <= 0x1F || b == 0x7F)
 }
 
-/// Infers slicer flavor from the binary path when [`SlicerKind::Auto`] is requested.
+/// Infers slicer flavor from the binary filename when [`SlicerKind::Auto`] is requested.
 fn infer_kind_from_path(path: &Path) -> SlicerKind {
     let lower = path
         .file_name()
@@ -63,8 +69,9 @@ fn infer_kind_from_path(path: &Path) -> SlicerKind {
 }
 
 /// Validates a candidate slicer executable path fail-closed:
-/// non-empty, no NUL/control characters, no `..` traversal, canonicalized regular executable
-/// file, not world-writable, and parent directory not world-writable.
+/// non-empty, no NUL/control characters, no `..` traversal, leaf not a symlink,
+/// canonicalized regular executable file, not world-writable, and parent directory
+/// not world-writable.
 pub fn validate_slicer_executable(path: &Path) -> Result<PathBuf, SlicerError> {
     if path.as_os_str().is_empty() {
         return Err(SlicerError::InvalidPath {
@@ -87,6 +94,18 @@ pub fn validate_slicer_executable(path: &Path) -> Result<PathBuf, SlicerError> {
         });
     }
 
+    // Reject leaf symlinks explicitly before canonicalization (policies/security.md §5).
+    let leaf_meta = fs::symlink_metadata(path).map_err(|err| SlicerError::InvalidPath {
+        path: path.to_path_buf(),
+        reason: format!("unable to inspect slicer binary: {err}"),
+    })?;
+    if leaf_meta.file_type().is_symlink() {
+        return Err(SlicerError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "slicer binary path must not be a symlink".to_owned(),
+        });
+    }
+
     let canonical = fs::canonicalize(path).map_err(|err| SlicerError::InvalidPath {
         path: path.to_path_buf(),
         reason: format!("unable to canonicalize slicer binary: {err}"),
@@ -105,14 +124,14 @@ pub fn validate_slicer_executable(path: &Path) -> Result<PathBuf, SlicerError> {
     }
 
     let mode = meta.permissions().mode();
-    if mode & 0o111 == 0 {
+    if mode & UNIX_EXEC_BIT_MASK == 0 {
         return Err(SlicerError::InvalidPath {
             path: canonical,
             reason: "slicer binary is not executable".to_owned(),
         });
     }
 
-    if mode & 0o002 != 0 {
+    if mode & UNIX_WORLD_WRITE_MASK != 0 {
         return Err(SlicerError::InvalidPath {
             path: canonical,
             reason: "slicer binary must not be world-writable".to_owned(),
@@ -129,7 +148,7 @@ pub fn validate_slicer_executable(path: &Path) -> Result<PathBuf, SlicerError> {
         reason: format!("unable to stat slicer parent directory: {err}"),
     })?;
 
-    if parent_meta.permissions().mode() & 0o002 != 0 {
+    if parent_meta.permissions().mode() & UNIX_WORLD_WRITE_MASK != 0 {
         return Err(SlicerError::InvalidPath {
             path: canonical,
             reason: "slicer binary parent directory must not be world-writable".to_owned(),
@@ -139,6 +158,19 @@ pub fn validate_slicer_executable(path: &Path) -> Result<PathBuf, SlicerError> {
     Ok(canonical)
 }
 
+/// Validates an override path (explicit config or `OWO_PRINT_SLICER_BIN`) and resolves its flavor.
+fn resolve_override(kind: SlicerKind, path: &Path) -> Result<SlicerBinary, SlicerError> {
+    let canonical = validate_slicer_executable(path)?;
+    let resolved_kind = match kind {
+        SlicerKind::Auto => infer_kind_from_path(&canonical),
+        explicit => explicit,
+    };
+    Ok(SlicerBinary {
+        kind: resolved_kind,
+        path: canonical,
+    })
+}
+
 /// Resolves a local slicer binary using `explicit_path`, `OWO_PRINT_SLICER_BIN`,
 /// `/Applications/*.app`, and `~/Applications/*.app`.
 pub fn discover_slicer(
@@ -146,7 +178,17 @@ pub fn discover_slicer(
     explicit_path: Option<&Path>,
 ) -> Result<SlicerBinary, SlicerError> {
     let env_override = std::env::var_os(ENV_SLICER_BIN);
-    let user_apps_dir = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications"));
+    let user_apps_dir = std::env::var_os("HOME").and_then(|raw_home| {
+        let home = PathBuf::from(&raw_home);
+        if raw_home.is_empty()
+            || !home.is_absolute()
+            || has_control_or_nul(&raw_home)
+            || home.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        Some(home.join("Applications"))
+    });
     discover_slicer_with(
         kind,
         explicit_path,
@@ -165,27 +207,11 @@ pub fn discover_slicer_with(
     user_apps_dir: Option<&Path>,
 ) -> Result<SlicerBinary, SlicerError> {
     if let Some(path) = explicit_path {
-        let canonical = validate_slicer_executable(path)?;
-        let resolved_kind = match kind {
-            SlicerKind::Auto => infer_kind_from_path(&canonical),
-            explicit => explicit,
-        };
-        return Ok(SlicerBinary {
-            kind: resolved_kind,
-            path: canonical,
-        });
+        return resolve_override(kind, path);
     }
 
     if let Some(raw_env) = env_override {
-        let canonical = validate_slicer_executable(Path::new(raw_env))?;
-        let resolved_kind = match kind {
-            SlicerKind::Auto => infer_kind_from_path(&canonical),
-            explicit => explicit,
-        };
-        return Ok(SlicerBinary {
-            kind: resolved_kind,
-            path: canonical,
-        });
+        return resolve_override(kind, Path::new(raw_env));
     }
 
     let mut candidates: Vec<(SlicerKind, PathBuf)> = Vec::with_capacity(4);

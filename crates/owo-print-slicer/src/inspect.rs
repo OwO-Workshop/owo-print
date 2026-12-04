@@ -2,7 +2,8 @@
 
 //! Hardened pure-Rust `.3mf` ZIP/XML/JSON/G-code/PNG metadata and thumbnail inspector.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Seek};
 use std::path::{Component, Path};
@@ -44,6 +45,12 @@ pub const MAX_COMPRESSION_RATIO: u64 = 100;
 /// Minimum decompressed byte count before applying the compression ratio guard.
 pub const MIN_RATIO_CHECK_BYTES: u64 = 4096;
 
+/// Maximum nesting depth allowed in `.3mf` XML metadata documents.
+pub const MAX_XML_DEPTH: usize = 64;
+
+/// Maximum allowed PNG thumbnail width or height in pixels to prevent pixel bombs.
+pub const MAX_PNG_DIMENSION: u32 = 16_384;
+
 /// Canonical 8-byte PNG file header magic signature.
 pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -57,14 +64,22 @@ const UNIX_SYMLINK_MODE: u32 = 0o120_000;
 /// Streaming chunk size for MD5 verification without buffering full G-code in RAM (32 KiB).
 const GCODE_STREAM_CHUNK_BYTES: usize = 32 * 1024;
 
-/// Minimum byte length of a valid PNG signature + IHDR chunk header (8 + 4 + 4 + 13 = 29, header check 24).
-const MIN_PNG_HEADER_BYTES: usize = 24;
+/// Minimum byte length of a valid PNG signature + complete IHDR chunk (8 + 4 + 4 + 13 + 4 = 33).
+const MIN_PNG_IHDR_TOTAL_BYTES: usize = 33;
 
 /// Expected byte length of the PNG IHDR chunk payload.
 const PNG_IHDR_PAYLOAD_LEN: u32 = 13;
 
 /// Expected hexadecimal character length of an MD5 digest.
 const MD5_HEX_LEN: usize = 32;
+
+/// Duration parsing multipliers in seconds (`PROG-051`).
+const SECS_PER_DAY: u64 = 86_400;
+const SECS_PER_HOUR: u64 = 3_600;
+const SECS_PER_MINUTE: u64 = 60;
+
+/// Lowercase ASCII hexadecimal lookup table for zero-allocation digest encoding.
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Configurable resource limits for `.3mf` inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,16 +290,36 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
 
     // Audit every ZIP central-directory entry fail-closed before reading any payload.
     let mut entry_indices: HashMap<String, usize> = HashMap::with_capacity(archive.len());
+    let mut seen_case_folded: HashSet<String> = HashSet::with_capacity(archive.len());
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i)?;
         let name = entry.name()?.into_owned();
         validate_zip_entry_name(&name)?;
+
+        // Reject exact or ASCII case-folded duplicates to prevent parser-differential spoofing.
+        let folded = name.to_ascii_lowercase();
+        if !seen_case_folded.insert(folded) {
+            return Err(InspectError::MalformedMetadata {
+                entry: name,
+                detail: "duplicate ZIP entry name rejected fail-closed".to_owned(),
+            });
+        }
 
         let is_unix_symlink = entry
             .unix_mode()
             .is_some_and(|mode| (mode & UNIX_FILE_TYPE_MASK) == UNIX_SYMLINK_MODE);
         if entry.is_symlink() || is_unix_symlink {
             return Err(InspectError::ZipSymlink { entry: name });
+        }
+
+        if entry.compressed_size() > archive_size_bytes {
+            return Err(InspectError::ZipBombExceeded {
+                entry: name,
+                detail: format!(
+                    "declared compressed size {} exceeds archive size {archive_size_bytes}",
+                    entry.compressed_size()
+                ),
+            });
         }
 
         check_compression_ratio(
@@ -299,6 +334,7 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
 
     let mut manifest = SlicedArchiveManifest::default();
     let mut cumulative_bytes: u64 = 0;
+    let mut cumulative_streamed_bytes: u64 = 0;
 
     if let Some(&idx) = entry_indices.get("Metadata/slice_info.config") {
         let bytes = read_bounded_entry(
@@ -369,6 +405,7 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
                 limits,
                 expected_md5,
                 &mut cumulative_bytes,
+                &mut cumulative_streamed_bytes,
             )?;
             plate.layer_count = header_info.layer_count;
             plate.gcode_nozzle_temp_c = header_info.nozzle_temp_c;
@@ -379,6 +416,11 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
             if expected_md5.is_some() {
                 plate.gcode_md5_verified = true;
             }
+        } else if options.verify_md5 && plate.gcode_md5.is_some() {
+            return Err(InspectError::MalformedMetadata {
+                entry: gcode_entry_name,
+                detail: "MD5 digest present without matching plate G-code entry".to_owned(),
+            });
         }
 
         if options.extract_thumbnails {
@@ -427,7 +469,7 @@ fn validate_zip_entry_name(name: &str) -> Result<(), InspectError> {
         || name.starts_with('/')
         || name.starts_with('\\')
         || name.contains('\\')
-        || name.bytes().any(|b| b <= 0x1F || b == 0x7F)
+        || has_control_or_nul(OsStr::new(name))
     {
         return Err(InspectError::ZipTraversal {
             entry: name.to_owned(),
@@ -441,33 +483,13 @@ fn validate_zip_entry_name(name: &str) -> Result<(), InspectError> {
         });
     }
 
-    let mut saw_normal = false;
-    for (idx, component) in Path::new(trimmed).components().enumerate() {
-        match component {
-            Component::Normal(seg) => {
-                // Reject Windows drive-letter prefixes (e.g. "C:") even on Unix hosts.
-                if idx == 0 && seg.to_string_lossy().contains(':') {
-                    return Err(InspectError::ZipTraversal {
-                        entry: name.to_owned(),
-                    });
-                }
-                saw_normal = true;
-            }
-            Component::ParentDir
-            | Component::CurDir
-            | Component::RootDir
-            | Component::Prefix(_) => {
-                return Err(InspectError::ZipTraversal {
-                    entry: name.to_owned(),
-                });
-            }
+    // Inspect raw segments directly so interior `.` or `//` cannot bypass Path::components().
+    for (idx, seg) in trimmed.split('/').enumerate() {
+        if seg.is_empty() || seg == "." || seg == ".." || (idx == 0 && seg.contains(':')) {
+            return Err(InspectError::ZipTraversal {
+                entry: name.to_owned(),
+            });
         }
-    }
-
-    if !saw_normal {
-        return Err(InspectError::ZipTraversal {
-            entry: name.to_owned(),
-        });
     }
 
     Ok(())
@@ -482,10 +504,9 @@ fn check_compression_ratio(
     if uncompressed_bytes < MIN_RATIO_CHECK_BYTES {
         return Ok(());
     }
-    let denom = compressed_bytes.max(1);
-    if let Some(max_allowed) = denom.checked_mul(max_ratio)
-        && uncompressed_bytes > max_allowed
-    {
+    let denom = u128::from(compressed_bytes.max(1));
+    let max_allowed = denom.saturating_mul(u128::from(max_ratio));
+    if u128::from(uncompressed_bytes) > max_allowed {
         return Err(InspectError::ZipBombExceeded {
             entry: entry_name.to_owned(),
             detail: format!(
@@ -577,17 +598,28 @@ fn inspect_gcode_entry<R: Read + Seek>(
     limits: &InspectLimits,
     expected_md5: Option<&str>,
     cumulative_bytes: &mut u64,
+    cumulative_streamed_bytes: &mut u64,
 ) -> Result<GcodeHeaderInfo, InspectError> {
+    let remaining_budget = limits
+        .max_cumulative_bytes
+        .checked_sub(*cumulative_bytes)
+        .ok_or_else(|| InspectError::ZipBombExceeded {
+            entry: entry_name.to_owned(),
+            detail: "cumulative inspector byte budget exhausted".to_owned(),
+        })?;
+
     let mut entry = archive.by_index(index)?;
     let compressed_size = entry.compressed_size();
-    let header_cap = limits.max_gcode_header_bytes as usize;
+    let header_cap =
+        usize::try_from(limits.max_gcode_header_bytes.min(remaining_budget)).unwrap_or(usize::MAX);
 
     let mut header_bytes = Vec::with_capacity(header_cap.min(GCODE_STREAM_CHUNK_BYTES));
+    let mut header_truncated = false;
 
     if let Some(expected) = expected_md5 {
         let mut hasher = Md5::new();
         let mut chunk = [0u8; GCODE_STREAM_CHUNK_BYTES];
-        let mut total_streamed: u64 = 0;
+        let mut entry_streamed: u64 = 0;
 
         loop {
             let read_n = entry.read(&mut chunk)?;
@@ -595,33 +627,45 @@ fn inspect_gcode_entry<R: Read + Seek>(
                 break;
             }
             let slice = &chunk[..read_n];
-            total_streamed = total_streamed.checked_add(read_n as u64).ok_or_else(|| {
+            entry_streamed = entry_streamed.checked_add(read_n as u64).ok_or_else(|| {
                 InspectError::ZipBombExceeded {
                     entry: entry_name.to_owned(),
                     detail: "G-code stream byte counter overflow".to_owned(),
                 }
             })?;
-            if total_streamed > limits.max_archive_file_bytes {
+            *cumulative_streamed_bytes = cumulative_streamed_bytes
+                .checked_add(read_n as u64)
+                .ok_or_else(|| InspectError::ZipBombExceeded {
+                    entry: entry_name.to_owned(),
+                    detail: "cumulative G-code stream byte counter overflow".to_owned(),
+                })?;
+            if *cumulative_streamed_bytes > limits.max_archive_file_bytes {
                 return Err(InspectError::ZipBombExceeded {
                     entry: entry_name.to_owned(),
                     detail: format!(
-                        "G-code stream exceeded maximum allowed size of {} bytes",
+                        "cumulative G-code stream exceeded maximum allowed size of {} bytes",
                         limits.max_archive_file_bytes
                     ),
                 });
             }
             check_compression_ratio(
                 entry_name,
-                total_streamed,
+                entry_streamed,
                 compressed_size,
                 limits.max_compression_ratio,
             )?;
 
             hasher.update(slice);
             if header_bytes.len() < header_cap {
+                // Clamping remaining capacity to zero once header_cap is reached.
                 let remaining = header_cap.saturating_sub(header_bytes.len());
                 let take_n = remaining.min(slice.len());
                 header_bytes.extend_from_slice(&slice[..take_n]);
+                if take_n < slice.len() {
+                    header_truncated = true;
+                }
+            } else {
+                header_truncated = true;
             }
         }
 
@@ -635,10 +679,21 @@ fn inspect_gcode_entry<R: Read + Seek>(
             });
         }
     } else {
+        let take_cap =
+            (header_cap as u64)
+                .checked_add(1)
+                .ok_or_else(|| InspectError::ZipBombExceeded {
+                    entry: entry_name.to_owned(),
+                    detail: "G-code header read limit overflow".to_owned(),
+                })?;
         entry
             .by_ref()
-            .take(limits.max_gcode_header_bytes)
+            .take(take_cap)
             .read_to_end(&mut header_bytes)?;
+        if header_bytes.len() > header_cap {
+            header_bytes.truncate(header_cap);
+            header_truncated = true;
+        }
         check_compression_ratio(
             entry_name,
             header_bytes.len() as u64,
@@ -663,13 +718,24 @@ fn inspect_gcode_entry<R: Read + Seek>(
         });
     }
 
-    Ok(parse_gcode_header(&String::from_utf8_lossy(&header_bytes)))
+    // Discard any partial line split across the 64 KiB header boundary.
+    let header_slice = if header_truncated {
+        match header_bytes.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => &header_bytes[..pos],
+            None => &header_bytes[..],
+        }
+    } else {
+        &header_bytes[..]
+    };
+
+    Ok(parse_gcode_header(&String::from_utf8_lossy(header_slice)))
 }
 
 fn format_md5_hex(digest: &[u8]) -> String {
     let mut hex = String::with_capacity(MD5_HEX_LEN);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
+    for &byte in digest {
+        hex.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
+        hex.push(HEX_DIGITS[usize::from(byte & 0x0F)] as char);
     }
     hex
 }
@@ -729,7 +795,9 @@ fn parse_gcode_header(header: &str) -> GcodeHeaderInfo {
         {
             info.bed_temp_c = parse_first_f64(rest);
         } else if info.estimated_secs.is_none()
-            && let Some(rest) = lower.strip_prefix("estimated printing time (normal mode) =")
+            && let Some(rest) = lower
+                .strip_prefix("estimated printing time (normal mode) =")
+                .or_else(|| lower.strip_prefix("total estimated time:"))
         {
             info.estimated_secs = parse_duration_comment_secs(rest);
         }
@@ -752,15 +820,16 @@ fn parse_first_f64(raw: &str) -> Option<f64> {
 fn parse_duration_comment_secs(raw: &str) -> Option<u64> {
     let mut total: u64 = 0;
     let mut matched = false;
-    for token in raw.split_whitespace() {
+    for raw_token in raw.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| matches!(c, ',' | ';'));
         if let Some(d) = token.strip_suffix('d').and_then(|v| v.parse::<u64>().ok()) {
-            total = total.checked_add(d.checked_mul(86_400)?)?;
+            total = total.checked_add(d.checked_mul(SECS_PER_DAY)?)?;
             matched = true;
         } else if let Some(h) = token.strip_suffix('h').and_then(|v| v.parse::<u64>().ok()) {
-            total = total.checked_add(h.checked_mul(3_600)?)?;
+            total = total.checked_add(h.checked_mul(SECS_PER_HOUR)?)?;
             matched = true;
         } else if let Some(m) = token.strip_suffix('m').and_then(|v| v.parse::<u64>().ok()) {
-            total = total.checked_add(m.checked_mul(60)?)?;
+            total = total.checked_add(m.checked_mul(SECS_PER_MINUTE)?)?;
             matched = true;
         } else if let Some(s) = token.strip_suffix('s').and_then(|v| v.parse::<u64>().ok()) {
             total = total.checked_add(s)?;
@@ -771,11 +840,11 @@ fn parse_duration_comment_secs(raw: &str) -> Option<u64> {
 }
 
 fn validate_png_header(entry_name: &str, bytes: &[u8]) -> Result<(u32, u32), InspectError> {
-    if bytes.len() < MIN_PNG_HEADER_BYTES {
+    if bytes.len() < MIN_PNG_IHDR_TOTAL_BYTES {
         return Err(InspectError::InvalidPng {
             entry: entry_name.to_owned(),
             detail: format!(
-                "PNG truncated ({} bytes, need at least {MIN_PNG_HEADER_BYTES})",
+                "PNG truncated ({} bytes, need at least {MIN_PNG_IHDR_TOTAL_BYTES})",
                 bytes.len()
             ),
         });
@@ -798,10 +867,12 @@ fn validate_png_header(entry_name: &str, bytes: &[u8]) -> Result<(u32, u32), Ins
 
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
         return Err(InspectError::InvalidPng {
             entry: entry_name.to_owned(),
-            detail: format!("non-positive PNG dimensions {width}x{height}"),
+            detail: format!(
+                "PNG dimensions {width}x{height} outside valid 1..={MAX_PNG_DIMENSION} bounds"
+            ),
         });
     }
 
@@ -847,6 +918,7 @@ fn parse_slice_info_xml(
     let mut reader = XmlReader::from_reader(bytes);
     let mut buf = Vec::new();
     let mut tag_stack: Vec<String> = Vec::new();
+    let mut seen_plate_indices: HashSet<u32> = HashSet::new();
     let mut in_header = false;
     let mut current_plate: Option<SlicedPlateManifest> = None;
 
@@ -859,59 +931,55 @@ fn parse_slice_info_xml(
             }
             Ok(Event::Start(ref e)) => {
                 let tag = e.name().as_ref().to_owned();
+                if tag_stack.len() >= MAX_XML_DEPTH {
+                    return Err(InspectError::MalformedMetadata {
+                        entry: entry_name.to_owned(),
+                        detail: format!("XML nesting depth exceeds maximum {MAX_XML_DEPTH}"),
+                    });
+                }
                 tag_stack.push(tag.clone());
                 match tag.as_str() {
                     "header" => in_header = true,
-                    "plate" => current_plate = Some(SlicedPlateManifest::default()),
-                    "header_item" if in_header => {
-                        apply_header_item(entry_name, e, manifest)?;
-                    }
-                    "metadata" => {
-                        if let Some(ref mut plate) = current_plate {
-                            apply_plate_metadata(entry_name, e, plate)?;
+                    "plate" => {
+                        if current_plate.is_some() {
+                            return Err(InspectError::MalformedMetadata {
+                                entry: entry_name.to_owned(),
+                                detail: "nested <plate> element rejected".to_owned(),
+                            });
                         }
+                        current_plate = Some(SlicedPlateManifest::default());
                     }
-                    "object" => {
-                        if let Some(ref mut plate) = current_plate {
-                            apply_plate_object(entry_name, e, plate)?;
-                        }
-                    }
-                    "filament" => {
-                        if let Some(ref mut plate) = current_plate {
-                            apply_plate_filament(entry_name, e, plate)?;
-                        }
-                    }
-                    _ => {}
+                    other => dispatch_slice_info_leaf(
+                        entry_name,
+                        other,
+                        e,
+                        in_header,
+                        manifest,
+                        current_plate.as_mut(),
+                    )?,
                 }
             }
             Ok(Event::Empty(ref e)) => {
                 let tag = e.name().as_ref().to_owned();
-                match tag.as_str() {
-                    "header_item" if in_header => {
-                        apply_header_item(entry_name, e, manifest)?;
-                    }
-                    "metadata" => {
-                        if let Some(ref mut plate) = current_plate {
-                            apply_plate_metadata(entry_name, e, plate)?;
-                        }
-                    }
-                    "object" => {
-                        if let Some(ref mut plate) = current_plate {
-                            apply_plate_object(entry_name, e, plate)?;
-                        }
-                    }
-                    "filament" => {
-                        if let Some(ref mut plate) = current_plate {
-                            apply_plate_filament(entry_name, e, plate)?;
-                        }
-                    }
-                    _ => {}
+                if tag == "plate" {
+                    return Err(InspectError::MalformedMetadata {
+                        entry: entry_name.to_owned(),
+                        detail: "empty <plate/> missing positive <metadata key=\"index\"/>"
+                            .to_owned(),
+                    });
                 }
+                dispatch_slice_info_leaf(
+                    entry_name,
+                    tag.as_str(),
+                    e,
+                    in_header,
+                    manifest,
+                    current_plate.as_mut(),
+                )?;
             }
             Ok(Event::End(ref e)) => {
                 let tag = e.name().as_ref().to_owned();
-                let popped = tag_stack.pop();
-                if popped.as_deref() != Some(tag.as_str()) {
+                if tag_stack.pop().as_deref() != Some(tag.as_str()) {
                     return Err(InspectError::MalformedMetadata {
                         entry: entry_name.to_owned(),
                         detail: format!("mismatched XML closing tag '</{tag}>'"),
@@ -921,6 +989,19 @@ fn parse_slice_info_xml(
                     "header" => in_header = false,
                     "plate" => {
                         if let Some(plate) = current_plate.take() {
+                            if plate.index == 0 {
+                                return Err(InspectError::MalformedMetadata {
+                                    entry: entry_name.to_owned(),
+                                    detail: "plate missing positive <metadata key=\"index\"/>"
+                                        .to_owned(),
+                                });
+                            }
+                            if !seen_plate_indices.insert(plate.index) {
+                                return Err(InspectError::MalformedMetadata {
+                                    entry: entry_name.to_owned(),
+                                    detail: format!("duplicate plate index {}", plate.index),
+                                });
+                            }
                             manifest.plates.push(plate);
                         }
                     }
@@ -949,6 +1030,38 @@ fn parse_slice_info_xml(
     Ok(())
 }
 
+fn dispatch_slice_info_leaf(
+    entry_name: &str,
+    tag: &str,
+    elem: &BytesStart<'_>,
+    in_header: bool,
+    manifest: &mut SlicedArchiveManifest,
+    current_plate: Option<&mut SlicedPlateManifest>,
+) -> Result<(), InspectError> {
+    match tag {
+        "header_item" if in_header => apply_header_item(entry_name, elem, manifest),
+        "metadata" => {
+            if let Some(plate) = current_plate {
+                apply_plate_metadata(entry_name, elem, plate)?;
+            }
+            Ok(())
+        }
+        "object" => {
+            if let Some(plate) = current_plate {
+                apply_plate_object(entry_name, elem, plate)?;
+            }
+            Ok(())
+        }
+        "filament" => {
+            if let Some(plate) = current_plate {
+                apply_plate_filament(entry_name, elem, plate)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn apply_header_item(
     entry_name: &str,
     elem: &BytesStart<'_>,
@@ -974,23 +1087,39 @@ fn apply_plate_metadata(
     if let (Some(key), Some(value)) = (attrs.get("key"), attrs.get("value")) {
         match key.as_str() {
             "index" => {
-                if let Ok(idx) = value.trim().parse::<u32>() {
-                    plate.index = idx;
+                let idx =
+                    value
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| InspectError::MalformedMetadata {
+                            entry: entry_name.to_owned(),
+                            detail: format!("invalid plate index value '{value}'"),
+                        })?;
+                if idx == 0 {
+                    return Err(InspectError::MalformedMetadata {
+                        entry: entry_name.to_owned(),
+                        detail: "plate index must be >= 1".to_owned(),
+                    });
                 }
+                plate.index = idx;
             }
             "printer_model_id" => plate.printer_model_id = Some(value.clone()),
             "nozzle_diameters" => {
                 plate.nozzle_diameters = value
                     .split([',', ';'])
                     .filter_map(|s| s.trim().parse::<f64>().ok())
-                    .filter(|v| v.is_finite())
+                    .filter(|v| v.is_finite() && *v > 0.0)
                     .collect();
             }
             "prediction" => {
                 plate.prediction_secs = value.trim().parse::<u64>().ok();
             }
             "weight" => {
-                plate.weight_grams = value.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                plate.weight_grams = value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0);
             }
             "support_used" => plate.support_used = parse_bool_attr(value),
             "outside" => plate.outside = parse_bool_attr(value),
@@ -1040,16 +1169,16 @@ fn apply_plate_filament(
         used_m: attrs
             .get("used_m")
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite()),
+            .filter(|v| v.is_finite() && *v >= 0.0),
         used_g: attrs
             .get("used_g")
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite()),
+            .filter(|v| v.is_finite() && *v >= 0.0),
         group_id: attrs.get("group_id").cloned(),
         nozzle_diameter: attrs
             .get("nozzle_diameter")
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite()),
+            .filter(|v| v.is_finite() && *v > 0.0),
         volume_type: attrs.get("volume_type").cloned(),
         used_for_object: attrs
             .get("used_for_object")
@@ -1136,6 +1265,54 @@ fn json_string_vec(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Vec<S
     }
 }
 
+#[derive(Default)]
+struct ModelSettingsState {
+    current_object_id: Option<String>,
+    current_part_id: Option<String>,
+    in_plate: bool,
+    in_model_instance: bool,
+    current_plate_id: Option<u32>,
+    bindings: Vec<ModelExtruderBinding>,
+    object_plate_map: HashMap<String, u32>,
+}
+
+impl ModelSettingsState {
+    fn apply_metadata(
+        &mut self,
+        entry_name: &str,
+        elem: &BytesStart<'_>,
+    ) -> Result<(), InspectError> {
+        let attrs = collect_xml_attrs(entry_name, elem)?;
+        let (Some(key), Some(value)) = (attrs.get("key"), attrs.get("value")) else {
+            return Ok(());
+        };
+
+        if key == "extruder"
+            && let (Some(obj_id), Ok(extruder)) = (
+                self.current_object_id.as_deref(),
+                value.trim().parse::<u32>(),
+            )
+        {
+            self.bindings.push(ModelExtruderBinding {
+                object_id: obj_id.to_owned(),
+                part_id: self.current_part_id.clone(),
+                plate_index: None,
+                extruder,
+            });
+        } else if self.in_plate && !self.in_model_instance && key == "plater_id" {
+            self.current_plate_id = value.trim().parse::<u32>().ok();
+        } else if self.in_plate
+            && self.in_model_instance
+            && key == "object_id"
+            && let Some(plate_idx) = self.current_plate_id
+        {
+            self.object_plate_map.insert(value.clone(), plate_idx);
+        }
+
+        Ok(())
+    }
+}
+
 fn parse_model_settings_xml(
     entry_name: &str,
     bytes: &[u8],
@@ -1143,14 +1320,7 @@ fn parse_model_settings_xml(
     let mut reader = XmlReader::from_reader(bytes);
     let mut buf = Vec::new();
     let mut tag_stack: Vec<String> = Vec::new();
-    let mut current_object_id: Option<String> = None;
-    let mut current_part_id: Option<String> = None;
-    let mut in_plate = false;
-    let mut in_model_instance = false;
-    let mut current_plate_id: Option<u32> = None;
-
-    let mut bindings: Vec<ModelExtruderBinding> = Vec::new();
-    let mut object_plate_map: HashMap<String, u32> = HashMap::new();
+    let mut state = ModelSettingsState::default();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1161,59 +1331,41 @@ fn parse_model_settings_xml(
             }
             Ok(Event::Start(ref e)) => {
                 let tag = e.name().as_ref().to_owned();
+                if tag_stack.len() >= MAX_XML_DEPTH {
+                    return Err(InspectError::MalformedMetadata {
+                        entry: entry_name.to_owned(),
+                        detail: format!("XML nesting depth exceeds maximum {MAX_XML_DEPTH}"),
+                    });
+                }
                 tag_stack.push(tag.clone());
                 match tag.as_str() {
                     "object" => {
                         let attrs = collect_xml_attrs(entry_name, e)?;
-                        current_object_id = attrs.get("id").cloned();
+                        state.current_object_id = attrs.get("id").cloned();
                     }
                     "part" => {
                         let attrs = collect_xml_attrs(entry_name, e)?;
-                        current_part_id = attrs.get("id").cloned();
+                        state.current_part_id = attrs.get("id").cloned();
                     }
                     "plate" => {
-                        in_plate = true;
-                        current_plate_id = None;
+                        state.in_plate = true;
+                        state.current_plate_id = None;
                     }
-                    "model_instance" if in_plate => {
-                        in_model_instance = true;
+                    "model_instance" if state.in_plate => {
+                        state.in_model_instance = true;
                     }
-                    "metadata" => {
-                        apply_model_settings_metadata(
-                            entry_name,
-                            e,
-                            current_object_id.as_deref(),
-                            current_part_id.as_deref(),
-                            in_plate,
-                            in_model_instance,
-                            &mut current_plate_id,
-                            &mut bindings,
-                            &mut object_plate_map,
-                        )?;
-                    }
+                    "metadata" => state.apply_metadata(entry_name, e)?,
                     _ => {}
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                let tag = e.name().as_ref().to_owned();
-                if tag == "metadata" {
-                    apply_model_settings_metadata(
-                        entry_name,
-                        e,
-                        current_object_id.as_deref(),
-                        current_part_id.as_deref(),
-                        in_plate,
-                        in_model_instance,
-                        &mut current_plate_id,
-                        &mut bindings,
-                        &mut object_plate_map,
-                    )?;
+                if e.name().as_ref() == "metadata" {
+                    state.apply_metadata(entry_name, e)?;
                 }
             }
             Ok(Event::End(ref e)) => {
                 let tag = e.name().as_ref().to_owned();
-                let popped = tag_stack.pop();
-                if popped.as_deref() != Some(tag.as_str()) {
+                if tag_stack.pop().as_deref() != Some(tag.as_str()) {
                     return Err(InspectError::MalformedMetadata {
                         entry: entry_name.to_owned(),
                         detail: format!("mismatched XML closing tag '</{tag}>'"),
@@ -1221,15 +1373,15 @@ fn parse_model_settings_xml(
                 }
                 match tag.as_str() {
                     "object" => {
-                        current_object_id = None;
-                        current_part_id = None;
+                        state.current_object_id = None;
+                        state.current_part_id = None;
                     }
-                    "part" => current_part_id = None,
-                    "model_instance" => in_model_instance = false,
+                    "part" => state.current_part_id = None,
+                    "model_instance" => state.in_model_instance = false,
                     "plate" => {
-                        in_plate = false;
-                        in_model_instance = false;
-                        current_plate_id = None;
+                        state.in_plate = false;
+                        state.in_model_instance = false;
+                        state.current_plate_id = None;
                     }
                     _ => {}
                 }
@@ -1253,52 +1405,13 @@ fn parse_model_settings_xml(
         });
     }
 
-    for binding in &mut bindings {
+    for binding in &mut state.bindings {
         if binding.plate_index.is_none()
-            && let Some(&plate_idx) = object_plate_map.get(&binding.object_id)
+            && let Some(&plate_idx) = state.object_plate_map.get(&binding.object_id)
         {
             binding.plate_index = Some(plate_idx);
         }
     }
 
-    Ok(bindings)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_model_settings_metadata(
-    entry_name: &str,
-    elem: &BytesStart<'_>,
-    current_object_id: Option<&str>,
-    current_part_id: Option<&str>,
-    in_plate: bool,
-    in_model_instance: bool,
-    current_plate_id: &mut Option<u32>,
-    bindings: &mut Vec<ModelExtruderBinding>,
-    object_plate_map: &mut HashMap<String, u32>,
-) -> Result<(), InspectError> {
-    let attrs = collect_xml_attrs(entry_name, elem)?;
-    let (Some(key), Some(value)) = (attrs.get("key"), attrs.get("value")) else {
-        return Ok(());
-    };
-
-    if key == "extruder"
-        && let (Some(obj_id), Ok(extruder)) = (current_object_id, value.trim().parse::<u32>())
-    {
-        bindings.push(ModelExtruderBinding {
-            object_id: obj_id.to_owned(),
-            part_id: current_part_id.map(str::to_owned),
-            plate_index: None,
-            extruder,
-        });
-    } else if in_plate && !in_model_instance && key == "plater_id" {
-        *current_plate_id = value.trim().parse::<u32>().ok();
-    } else if in_plate
-        && in_model_instance
-        && key == "object_id"
-        && let Some(plate_idx) = *current_plate_id
-    {
-        object_plate_map.insert(value.clone(), plate_idx);
-    }
-
-    Ok(())
+    Ok(state.bindings)
 }

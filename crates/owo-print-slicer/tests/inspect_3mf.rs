@@ -585,3 +585,238 @@ fn rejects_cumulative_byte_budget_breach_across_entries() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn rejects_case_folded_duplicate_zip_entries() -> TestResult {
+    let dup_case = build_zip(&[
+        (
+            "Metadata/plate_1.png",
+            &minimal_valid_png(64, 64),
+            CompressionMethod::Stored,
+            None,
+        ),
+        (
+            "metadata/PLATE_1.PNG",
+            &minimal_valid_png(64, 64),
+            CompressionMethod::Stored,
+            None,
+        ),
+    ])?;
+    let err = inspect_3mf_reader(
+        Cursor::new(&dup_case),
+        dup_case.len() as u64,
+        &InspectOptions::default(),
+    )
+    .err()
+    .ok_or("expected case-folded duplicate ZIP entry rejection")?;
+    assert!(matches!(err, InspectError::MalformedMetadata { .. }));
+    Ok(())
+}
+
+#[test]
+fn rejects_interior_dot_and_double_slash_zip_entries() -> TestResult {
+    for bad in [
+        "Metadata/./slice_info.config",
+        "Metadata//slice_info.config",
+    ] {
+        let archive = build_zip(&[(bad, b"<config/>", CompressionMethod::Stored, None)])?;
+        let err = inspect_3mf_reader(
+            Cursor::new(&archive),
+            archive.len() as u64,
+            &InspectOptions::default(),
+        )
+        .err()
+        .ok_or("expected ZipTraversal")?;
+        assert!(
+            matches!(err, InspectError::ZipTraversal { .. }),
+            "expected ZipTraversal for {bad}, got {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_duplicate_zero_and_nested_plate_indices() -> TestResult {
+    let duplicate_plates = br#"<?xml version="1.0"?>
+<config>
+  <plate><metadata key="index" value="1"/></plate>
+  <plate><metadata key="index" value="1"/></plate>
+</config>"#;
+    let missing_index = br#"<?xml version="1.0"?><config><plate/></config>"#;
+    let zero_index = br#"<?xml version="1.0"?><config><plate><metadata key="index" value="0"/></plate></config>"#;
+    let nested_plate = br#"<?xml version="1.0"?><config><plate><metadata key="index" value="1"/><plate><metadata key="index" value="2"/></plate></plate></config>"#;
+
+    for xml in [
+        duplicate_plates.as_slice(),
+        missing_index.as_slice(),
+        zero_index.as_slice(),
+        nested_plate.as_slice(),
+    ] {
+        let archive = build_zip(&[(
+            "Metadata/slice_info.config",
+            xml,
+            CompressionMethod::Stored,
+            None,
+        )])?;
+        let err = inspect_3mf_reader(
+            Cursor::new(&archive),
+            archive.len() as u64,
+            &InspectOptions::default(),
+        )
+        .err()
+        .ok_or("expected MalformedMetadata for invalid plate structure")?;
+        assert!(
+            matches!(err, InspectError::MalformedMetadata { .. }),
+            "expected MalformedMetadata, got {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_model_settings_xml_doctype_xxe() -> TestResult {
+    let xxe = br#"<?xml version="1.0"?>
+<!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+<config/>"#;
+    let archive = build_zip(&[(
+        "Metadata/model_settings.config",
+        xxe,
+        CompressionMethod::Stored,
+        None,
+    )])?;
+    let err = inspect_3mf_reader(
+        Cursor::new(&archive),
+        archive.len() as u64,
+        &InspectOptions::default(),
+    )
+    .err()
+    .ok_or("expected XmlEntityForbidden")?;
+    assert!(matches!(err, InspectError::XmlEntityForbidden { .. }));
+    Ok(())
+}
+
+#[test]
+fn rejects_pixel_bomb_and_truncated_png_dimensions() -> TestResult {
+    let huge_png = minimal_valid_png(100_000, 100_000);
+    let truncated_png = &minimal_valid_png(64, 64)[..24];
+    for png in [huge_png.as_slice(), truncated_png] {
+        let archive = build_zip(&[
+            (
+                "Metadata/slice_info.config",
+                sample_slice_info_xml().as_bytes(),
+                CompressionMethod::Stored,
+                None,
+            ),
+            ("Metadata/plate_1.png", png, CompressionMethod::Stored, None),
+        ])?;
+        let err = inspect_3mf_reader(
+            Cursor::new(&archive),
+            archive.len() as u64,
+            &InspectOptions::default(),
+        )
+        .err()
+        .ok_or("expected InvalidPng")?;
+        assert!(matches!(err, InspectError::InvalidPng { .. }));
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_md5_without_matching_gcode_when_verification_enabled() -> TestResult {
+    let archive = build_zip(&[
+        (
+            "Metadata/slice_info.config",
+            sample_slice_info_xml().as_bytes(),
+            CompressionMethod::Stored,
+            None,
+        ),
+        (
+            "Metadata/plate_1.gcode.md5",
+            b"d41d8cd98f00b204e9800998ecf8427e",
+            CompressionMethod::Stored,
+            None,
+        ),
+    ])?;
+    let err = inspect_3mf_reader(
+        Cursor::new(&archive),
+        archive.len() as u64,
+        &InspectOptions::default(),
+    )
+    .err()
+    .ok_or("expected MalformedMetadata for orphan md5")?;
+    assert!(matches!(err, InspectError::MalformedMetadata { .. }));
+    Ok(())
+}
+
+#[test]
+fn parses_gcode_fallback_duration_comments() -> TestResult {
+    let slice_info = br#"<?xml version="1.0"?>
+<config>
+  <plate>
+    <metadata key="index" value="1"/>
+  </plate>
+</config>"#;
+    let gcode = b"; total estimated time: 1h 2m 3s\n; total layer number: 15\nG28\n";
+    let archive = build_zip(&[
+        (
+            "Metadata/slice_info.config",
+            slice_info,
+            CompressionMethod::Stored,
+            None,
+        ),
+        (
+            "Metadata/plate_1.gcode",
+            gcode,
+            CompressionMethod::Stored,
+            None,
+        ),
+    ])?;
+    let manifest = inspect_3mf_reader(
+        Cursor::new(&archive),
+        archive.len() as u64,
+        &InspectOptions::default(),
+    )?;
+    assert_eq!(manifest.plates.len(), 1);
+    assert_eq!(manifest.plates[0].prediction_secs, Some(3723));
+    assert_eq!(manifest.total_prediction_secs, 3723);
+    Ok(())
+}
+
+#[test]
+fn inspect_3mf_on_disk_parses_regular_file_and_rejects_symlinks_and_traversal() -> TestResult {
+    use owo_print_slicer::inspect_3mf;
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::path::Path;
+
+    let dir = std::env::temp_dir().join(format!("owo-inspect-disk-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    DirBuilder::new().mode(0o700).create(&dir)?;
+
+    let archive_bytes = build_zip(&[(
+        "Metadata/slice_info.config",
+        sample_slice_info_xml().as_bytes(),
+        CompressionMethod::Deflated,
+        None,
+    )])?;
+    let real_file = dir.join("valid.gcode.3mf");
+    fs::write(&real_file, &archive_bytes)?;
+    let link_file = dir.join("link.gcode.3mf");
+    symlink(&real_file, &link_file)?;
+
+    let ok_manifest = inspect_3mf(&real_file)?;
+    assert_eq!(ok_manifest.plates.len(), 2);
+
+    let sym_err = inspect_3mf(&link_file)
+        .err()
+        .ok_or("expected ZipSymlink for symlink archive")?;
+    assert!(matches!(sym_err, InspectError::ZipSymlink { .. }));
+
+    let trav_err = inspect_3mf(Path::new("../escape.3mf"))
+        .err()
+        .ok_or("expected ZipTraversal for .. path")?;
+    assert!(matches!(trav_err, InspectError::ZipTraversal { .. }));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

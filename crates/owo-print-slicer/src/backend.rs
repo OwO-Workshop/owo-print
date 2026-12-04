@@ -3,6 +3,7 @@
 //! `SlicerBackend` trait, type-enforced `ArgvBuilder`, headless `CliSlicerBackend`, and
 //! build-time gated `MockSlicerBackend`.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read};
@@ -10,7 +11,7 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -28,32 +29,38 @@ pub const DEFAULT_SLICE_TIMEOUT_SECS: u64 = 300;
 /// Default wall-clock timeout for a slicer `--help` / `--version` probe (15 seconds).
 pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 15;
 
-/// Maximum captured stdout/stderr byte count per subprocess invocation (64 KiB).
+/// Maximum captured stdout/stderr tail byte count per subprocess invocation (64 KiB).
 pub const MAX_STDIO_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// Polling cadence while waiting for a child slicer process to finish or time out.
 const CHILD_WAIT_POLL_INTERVAL_MS: u64 = 20;
 
-/// Maximum attempts to allocate a unique owned `0700` staging directory without collision.
-const MAX_STAGING_DIR_ATTEMPTS: u32 = 32;
+/// Maximum attempts to allocate a unique owned `0700` staging directory or atomic temp file.
+const MAX_STAGING_ATTEMPTS: u32 = 32;
 
 /// Streaming chunk size for draining child stdout/stderr pipes without deadlocking.
 const STDIO_READ_CHUNK_BYTES: usize = 8 * 1024;
 
-/// Default staged filename passed to `--export-3mf`.
+/// Fixed staged filename passed to `--export-3mf` inside our owned `0700` staging dir.
 const DEFAULT_EXPORT_FILENAME: &str = "sliced.gcode.3mf";
 
 /// Explicit environment variable allowlist forwarded to slicer subprocesses (`policies/security.md` §7).
 const SUBPROCESS_ENV_ALLOWLIST: [&str; 5] = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL"];
+
+/// POSIX mode for owned private staging directories (`policies/security.md` §3).
+const MODE_DIR_OWNER_ONLY: u32 = 0o700;
+
+/// POSIX mode for staged and output `.3mf` files (`policies/security.md` §6).
+const MODE_FILE_OWNER_ONLY: u32 = 0o600;
+
+/// POSIX bitmask rejecting group- or world-writable private runtime directories (`policies/security.md` §3).
+const UNIX_GROUP_WORLD_WRITE_MASK: u32 = 0o022;
 
 /// macOS `SIGABRT` signal number emitted when Cocoa/WindowServer aborts.
 const MACOS_SIGABRT: i32 = 6;
 
 /// Shell/POSIX convention exit code for `SIGABRT` (`128 + 6`).
 const EXIT_CODE_SIGABRT: i32 = 134;
-
-/// macOS `EXDEV` errno for cross-filesystem `rename(2)`.
-const MACOS_EXDEV_ERRNO: i32 = 18;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -78,10 +85,14 @@ impl BedType {
             Self::TexturedPeiPlate => Ok("Textured PEI Plate"),
             Self::SupertackPlate => Ok("Supertack Plate"),
             Self::Custom(raw) => {
-                if raw.trim().is_empty() || has_control_or_nul(OsStr::new(raw)) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('-')
+                    || has_control_or_nul(OsStr::new(raw))
+                {
                     return Err(SlicerError::InvalidArgument {
                         field: "curr_bed_type",
-                        reason: "custom bed type must be non-empty without control characters"
+                        reason: "custom bed type must be non-empty without leading '-' or control characters"
                             .to_owned(),
                     });
                 }
@@ -227,6 +238,31 @@ impl ArgvBuilder {
         }
     }
 
+    /// Constructs a slice-and-export argv builder directly from a [`SliceRequest`].
+    pub fn from_slice_request(
+        request: &SliceRequest,
+        output_dir: PathBuf,
+        export_filename: String,
+    ) -> Self {
+        Self {
+            action: BatchAction::SliceAndExport {
+                plate_target: request.plate_target,
+                export_filename,
+            },
+            data_dir: request.data_dir.clone(),
+            settings_files: request.settings_files.clone(),
+            filament_files: request.filament_files.clone(),
+            filament_ids: request.filament_ids.clone(),
+            bed_type: request.bed_type.clone(),
+            orient: request.orient,
+            arrange: request.arrange,
+            ensure_on_bed: request.ensure_on_bed,
+            allow_newer_file: request.allow_newer_file,
+            output_dir: Some(output_dir),
+            input_models: request.input_models.clone(),
+        }
+    }
+
     pub fn data_dir(mut self, dir: PathBuf) -> Self {
         self.data_dir = Some(dir);
         self
@@ -287,7 +323,7 @@ impl ArgvBuilder {
         let mut argv: Vec<OsString> = Vec::new();
 
         if let Some(ref data_dir) = self.data_dir {
-            validate_safe_arg_path(data_dir, "data_dir")?;
+            validate_option_path(data_dir, "data_dir")?;
             argv.push(OsString::from("--datadir"));
             argv.push(data_dir.as_os_str().to_os_string());
         }
@@ -363,7 +399,7 @@ impl ArgvBuilder {
                             reason: "slice action requires --outputdir staging directory"
                                 .to_owned(),
                         })?;
-                validate_safe_arg_path(output_dir, "output_dir")?;
+                validate_option_path(output_dir, "output_dir")?;
                 if self.input_models.is_empty() {
                     return Err(SlicerError::InvalidArgument {
                         field: "input_models",
@@ -452,6 +488,14 @@ impl CliSlicerBackend {
         timeout: Duration,
         tmpdir_override: Option<&Path>,
     ) -> Result<CommandCapture, SlicerError> {
+        let deadline =
+            Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| SlicerError::InvalidArgument {
+                    field: "timeout",
+                    reason: "timeout duration overflows monotonic clock".to_owned(),
+                })?;
+
         let mut cmd = Command::new(&self.binary.path);
         cmd.args(argv);
         cmd.env_clear();
@@ -469,40 +513,43 @@ impl CliSlicerBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn()?;
-        let stdout_pipe = child
+        let mut child_guard = ChildGuard::new(cmd.spawn()?);
+        let stdout_pipe = child_guard
+            .child_mut()
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("failed to capture slicer stdout pipe"))?;
-        let stderr_pipe = child
+        let stderr_pipe = child_guard
+            .child_mut()
             .stderr
             .take()
             .ok_or_else(|| io::Error::other("failed to capture slicer stderr pipe"))?;
 
-        let stdout_buf = Arc::new(Mutex::new(Vec::new()));
-        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+        let stdout_buf = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_buf = Arc::new(Mutex::new(VecDeque::new()));
         let stdout_buf_t = Arc::clone(&stdout_buf);
         let stderr_buf_t = Arc::clone(&stderr_buf);
 
         let stdout_handle = thread::spawn(move || {
-            read_bounded_and_drain(stdout_pipe, stdout_buf_t, MAX_STDIO_CAPTURE_BYTES);
+            read_tail_and_drain(stdout_pipe, stdout_buf_t, MAX_STDIO_CAPTURE_BYTES);
         });
         let stderr_handle = thread::spawn(move || {
-            read_bounded_and_drain(stderr_pipe, stderr_buf_t, MAX_STDIO_CAPTURE_BYTES);
+            read_tail_and_drain(stderr_pipe, stderr_buf_t, MAX_STDIO_CAPTURE_BYTES);
         });
 
-        let deadline = Instant::now() + timeout;
         let poll_sleep = Duration::from_millis(CHILD_WAIT_POLL_INTERVAL_MS);
 
         let status = loop {
-            match child.try_wait()? {
-                Some(exit_status) => break exit_status,
+            match child_guard.child_mut().try_wait()? {
+                Some(exit_status) => {
+                    child_guard.disarm();
+                    break exit_status;
+                }
                 None => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        // Snapshot captured stderr without blocking on any grandchild holding the pipe FD open.
-                        let stderr_bytes = snapshot_buffer(&stderr_buf);
+                        child_guard.kill_and_reap();
+                        // Snapshot captured stderr tail without blocking on leaked grandchild pipe FDs.
+                        let stderr_bytes = snapshot_tail(&stderr_buf);
                         return Err(SlicerError::Timeout {
                             timeout_secs: timeout.as_secs().max(1),
                             stderr_tail: String::from_utf8_lossy(&stderr_bytes).into_owned(),
@@ -515,8 +562,8 @@ impl CliSlicerBackend {
 
         let _ = stdout_handle.join();
         let _ = stderr_handle.join();
-        let stdout_bytes = snapshot_buffer(&stdout_buf);
-        let stderr_bytes = snapshot_buffer(&stderr_buf);
+        let stdout_bytes = snapshot_tail(&stdout_buf);
+        let stderr_bytes = snapshot_tail(&stderr_buf);
 
         let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
         let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
@@ -570,7 +617,7 @@ impl SlicerBackend for CliSlicerBackend {
 
         let detected_kind = match self.binary.kind {
             SlicerKind::Auto => {
-                let lower = version.to_ascii_lowercase();
+                let lower = combined.to_ascii_lowercase();
                 if lower.contains("orca") {
                     SlicerKind::OrcaSlicer
                 } else if lower.contains("bambu") {
@@ -622,17 +669,7 @@ impl SlicerBackend for CliSlicerBackend {
             validate_existing_regular_file(filament, "filament_files")?;
         }
         if let Some(ref data_dir) = request.data_dir {
-            validate_safe_arg_path(data_dir, "data_dir")?;
-            let meta = fs::symlink_metadata(data_dir).map_err(|err| SlicerError::InvalidPath {
-                path: data_dir.clone(),
-                reason: format!("unable to stat data_dir: {err}"),
-            })?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(SlicerError::InvalidPath {
-                    path: data_dir.clone(),
-                    reason: "data_dir must be a non-symlink directory".to_owned(),
-                });
-            }
+            validate_existing_non_symlink_dir(data_dir, "data_dir", false)?;
         }
         validate_output_destination(&request.output_path)?;
 
@@ -642,46 +679,14 @@ impl SlicerBackend for CliSlicerBackend {
             .or(self.staging_root.as_deref());
         let staging_dir = StagingDir::create(staging_base)?;
 
-        let export_filename = request
-            .output_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|name| validate_export_filename(name).is_ok())
-            .unwrap_or(DEFAULT_EXPORT_FILENAME)
-            .to_owned();
+        let export_filename = DEFAULT_EXPORT_FILENAME.to_owned();
+        let argv = ArgvBuilder::from_slice_request(
+            request,
+            staging_dir.path().to_path_buf(),
+            export_filename.clone(),
+        )
+        .build()?;
 
-        let mut builder = ArgvBuilder::new(BatchAction::SliceAndExport {
-            plate_target: request.plate_target,
-            export_filename: export_filename.clone(),
-        })
-        .output_dir(staging_dir.path().to_path_buf())
-        .input_models(request.input_models.clone())
-        .ensure_on_bed(request.ensure_on_bed)
-        .allow_newer_file(request.allow_newer_file);
-
-        if let Some(ref data_dir) = request.data_dir {
-            builder = builder.data_dir(data_dir.clone());
-        }
-        if !request.settings_files.is_empty() {
-            builder = builder.load_settings(request.settings_files.clone());
-        }
-        if !request.filament_files.is_empty() {
-            builder = builder.load_filaments(request.filament_files.clone());
-        }
-        if !request.filament_ids.is_empty() {
-            builder = builder.load_filament_ids(request.filament_ids.clone());
-        }
-        if let Some(ref bed_type) = request.bed_type {
-            builder = builder.curr_bed_type(bed_type.clone());
-        }
-        if let Some(orient) = request.orient {
-            builder = builder.orient(orient);
-        }
-        if let Some(arrange) = request.arrange {
-            builder = builder.arrange(arrange);
-        }
-
-        let argv = builder.build()?;
         let timeout = request.timeout.unwrap_or(self.default_timeout);
         let _capture = self.run_command(&argv, timeout, Some(staging_dir.path()))?;
 
@@ -722,33 +727,83 @@ impl SlicerBackend for CliSlicerBackend {
     }
 }
 
+struct ChildGuard {
+    child: Child,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    fn disarm(&mut self) {
+        self.reaped = true;
+    }
+
+    fn kill_and_reap(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
 struct CommandCapture {
     stdout: String,
     stderr: String,
 }
 
-fn read_bounded_and_drain<R: Read>(mut reader: R, dest: Arc<Mutex<Vec<u8>>>, max_bytes: usize) {
+/// Retains the trailing `max_bytes` of a child stream while draining all bytes to prevent pipe deadlock.
+fn read_tail_and_drain<R: Read>(mut reader: R, dest: Arc<Mutex<VecDeque<u8>>>, max_bytes: usize) {
     let mut buf = [0u8; STDIO_READ_CHUNK_BYTES];
-    let mut captured_len: usize = 0;
     loop {
         match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
             Ok(n) => {
-                if captured_len < max_bytes {
-                    let remaining = max_bytes.saturating_sub(captured_len);
-                    let take_n = remaining.min(n);
-                    if let Ok(mut guard) = dest.lock() {
-                        guard.extend_from_slice(&buf[..take_n]);
+                if max_bytes == 0 {
+                    continue;
+                }
+                let slice = &buf[..n];
+                let mut guard = dest.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if slice.len() >= max_bytes {
+                    guard.clear();
+                    guard.extend(&slice[slice.len() - max_bytes..]);
+                } else {
+                    // Clamping overflow to drop only the oldest bytes beyond max_bytes.
+                    let overflow = guard
+                        .len()
+                        .saturating_add(slice.len())
+                        .saturating_sub(max_bytes);
+                    if overflow > 0 {
+                        guard.drain(..overflow);
                     }
-                    captured_len = captured_len.saturating_add(take_n);
+                    guard.extend(slice);
                 }
             }
         }
     }
 }
 
-fn snapshot_buffer(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
-    buf.lock().map(|guard| guard.clone()).unwrap_or_default()
+fn snapshot_tail(buf: &Arc<Mutex<VecDeque<u8>>>) -> Vec<u8> {
+    let guard = buf.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.iter().copied().collect()
 }
 
 fn is_aqua_session_abort(exit_code: Option<i32>, signal: Option<i32>, stderr: &str) -> bool {
@@ -762,7 +817,6 @@ fn is_aqua_session_abort(exit_code: Option<i32>, signal: Option<i32>, stderr: &s
         "aqua session",
         "lsopenurlswithrole",
         "failed to initialize gui",
-        "wxapp",
         "cgconnection",
     ];
     if aqua_signatures.iter().any(|sig| lower.contains(sig)) {
@@ -774,6 +828,7 @@ fn is_aqua_session_abort(exit_code: Option<i32>, signal: Option<i32>, stderr: &s
         && (lower.contains("cocoa")
             || lower.contains("nswindow")
             || lower.contains("quartz")
+            || lower.contains("wxapp")
             || lower.contains("display"))
 }
 
@@ -799,10 +854,22 @@ fn validate_safe_arg_path(path: &Path, field: &'static str) -> Result<(), Slicer
     Ok(())
 }
 
+/// Validates a path passed as an option value before `--`, also rejecting leading `-`.
+fn validate_option_path(path: &Path, field: &'static str) -> Result<(), SlicerError> {
+    validate_safe_arg_path(path, field)?;
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        return Err(SlicerError::InvalidArgument {
+            field,
+            reason: "option path must not start with '-'".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn join_semicolon_paths(paths: &[PathBuf], field: &'static str) -> Result<OsString, SlicerError> {
     let mut joined = OsString::new();
     for (idx, path) in paths.iter().enumerate() {
-        validate_safe_arg_path(path, field)?;
+        validate_option_path(path, field)?;
         if path.as_os_str().as_encoded_bytes().contains(&b';') {
             return Err(SlicerError::InvalidArgument {
                 field,
@@ -882,6 +949,38 @@ fn validate_existing_regular_file(path: &Path, field: &'static str) -> Result<()
     Ok(())
 }
 
+fn validate_existing_non_symlink_dir(
+    dir: &Path,
+    field: &'static str,
+    require_private_perms: bool,
+) -> Result<(), SlicerError> {
+    validate_option_path(dir, field)?;
+    let meta = fs::symlink_metadata(dir).map_err(|err| SlicerError::InvalidPath {
+        path: dir.to_path_buf(),
+        reason: format!("{field} unavailable: {err}"),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SlicerError::InvalidPath {
+            path: dir.to_path_buf(),
+            reason: format!("{field} must be a non-symlink directory"),
+        });
+    }
+    if require_private_perms && (meta.permissions().mode() & UNIX_GROUP_WORLD_WRITE_MASK != 0) {
+        return Err(SlicerError::InvalidPath {
+            path: dir.to_path_buf(),
+            reason: format!("{field} must not be group- or world-writable"),
+        });
+    }
+    Ok(())
+}
+
+fn normalized_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
 fn validate_output_destination(path: &Path) -> Result<(), SlicerError> {
     validate_safe_arg_path(path, "output_path")?;
     if path.file_name().is_none() {
@@ -890,18 +989,31 @@ fn validate_output_destination(path: &Path) -> Result<(), SlicerError> {
             reason: "output_path must include a filename".to_owned(),
         });
     }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(SlicerError::InvalidPath {
-            path: path.to_path_buf(),
-            reason: "output_path must not be a symlink".to_owned(),
-        });
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SlicerError::InvalidPath {
+                    path: path.to_path_buf(),
+                    reason: "output_path must not be a symlink".to_owned(),
+                });
+            }
+            if !meta.is_file() {
+                return Err(SlicerError::InvalidPath {
+                    path: path.to_path_buf(),
+                    reason: "output_path exists and is not a regular file".to_owned(),
+                });
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(SlicerError::InvalidPath {
+                path: path.to_path_buf(),
+                reason: format!("unable to inspect output_path: {err}"),
+            });
+        }
     }
-    let parent = path.parent().ok_or_else(|| SlicerError::InvalidPath {
-        path: path.to_path_buf(),
-        reason: "output_path must have a parent directory".to_owned(),
-    })?;
+
+    let parent = normalized_parent(path);
     let parent_meta = fs::symlink_metadata(parent).map_err(|err| SlicerError::InvalidPath {
         path: parent.to_path_buf(),
         reason: format!("output parent directory unavailable: {err}"),
@@ -922,22 +1034,18 @@ struct StagingDir {
 impl StagingDir {
     fn create(explicit_root: Option<&Path>) -> Result<Self, SlicerError> {
         let base = if let Some(root) = explicit_root {
-            validate_safe_arg_path(root, "staging_root")?;
-            let meta = fs::symlink_metadata(root).map_err(|err| SlicerError::InvalidPath {
-                path: root.to_path_buf(),
-                reason: format!("staging_root unavailable: {err}"),
-            })?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(SlicerError::InvalidPath {
-                    path: root.to_path_buf(),
-                    reason: "staging_root must be a non-symlink directory".to_owned(),
-                });
-            }
+            validate_existing_non_symlink_dir(root, "staging_root", true)?;
             root.to_path_buf()
-        } else if let Some(darwin_tmp) = std::env::var_os("DARWIN_USER_TEMP_DIR") {
-            PathBuf::from(darwin_tmp)
         } else {
-            std::env::temp_dir()
+            let candidate = std::env::var_os("DARWIN_USER_TEMP_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            validate_option_path(&candidate, "staging_root")?;
+            fs::canonicalize(&candidate).map_err(|err| SlicerError::InvalidPath {
+                path: candidate,
+                reason: format!("unable to resolve platform temp directory: {err}"),
+            })?
         };
 
         let pid = std::process::id();
@@ -946,10 +1054,13 @@ impl StagingDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
 
-        for _ in 0..MAX_STAGING_DIR_ATTEMPTS {
+        for _ in 0..MAX_STAGING_ATTEMPTS {
             let seq = STAGING_SEQ.fetch_add(1, Ordering::SeqCst);
             let candidate = base.join(format!("owo-print-stage-{pid}-{nanos}-{seq}"));
-            match DirBuilder::new().mode(0o700).create(&candidate) {
+            match DirBuilder::new()
+                .mode(MODE_DIR_OWNER_ONLY)
+                .create(&candidate)
+            {
                 Ok(()) => return Ok(Self { path: candidate }),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(SlicerError::Io(err)),
@@ -996,39 +1107,45 @@ impl Drop for TempFileGuard {
 }
 
 fn move_staged_output_atomically(staged: &Path, destination: &Path) -> Result<(), SlicerError> {
-    fs::set_permissions(staged, Permissions::from_mode(0o600))?;
+    fs::set_permissions(staged, Permissions::from_mode(MODE_FILE_OWNER_ONLY))?;
+    // Flush staged file data to disk before atomic rename(2) (policies/security.md §6).
+    File::open(staged)?.sync_all()?;
 
     match fs::rename(staged, destination) {
         Ok(()) => Ok(()),
-        Err(err)
-            if err.kind() == io::ErrorKind::CrossesDevices
-                || err.raw_os_error() == Some(MACOS_EXDEV_ERRNO) =>
-        {
-            let parent = destination
-                .parent()
-                .ok_or_else(|| SlicerError::InvalidPath {
-                    path: destination.to_path_buf(),
-                    reason: "destination has no parent directory".to_owned(),
-                })?;
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            let parent = normalized_parent(destination);
             let pid = std::process::id();
-            let seq = STAGING_SEQ.fetch_add(1, Ordering::SeqCst);
-            let sibling_tmp = parent.join(format!(".owo-print-atomic-{pid}-{seq}.tmp"));
 
-            let mut dst_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&sibling_tmp)?;
-            let mut guard = TempFileGuard::new(sibling_tmp.clone());
+            for _ in 0..MAX_STAGING_ATTEMPTS {
+                let seq = STAGING_SEQ.fetch_add(1, Ordering::SeqCst);
+                let sibling_tmp = parent.join(format!(".owo-print-atomic-{pid}-{seq}.tmp"));
+                let mut dst_file = match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(MODE_FILE_OWNER_ONLY)
+                    .open(&sibling_tmp)
+                {
+                    Ok(f) => f,
+                    Err(open_err) if open_err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(open_err) => return Err(SlicerError::Io(open_err)),
+                };
+                let mut guard = TempFileGuard::new(sibling_tmp.clone());
 
-            let mut src_file = File::open(staged)?;
-            io::copy(&mut src_file, &mut dst_file)?;
-            dst_file.sync_all()?;
-            drop(dst_file);
+                let mut src_file = File::open(staged)?;
+                io::copy(&mut src_file, &mut dst_file)?;
+                dst_file.sync_all()?;
+                drop(dst_file);
 
-            fs::rename(&sibling_tmp, destination)?;
-            guard.disarm();
-            Ok(())
+                fs::rename(&sibling_tmp, destination)?;
+                guard.disarm();
+                return Ok(());
+            }
+
+            Err(SlicerError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted attempts to create unique atomic sibling output file",
+            )))
         }
         Err(err) => Err(SlicerError::Io(err)),
     }
@@ -1091,7 +1208,7 @@ pub struct MockSlicerBackend {
     probe: SlicerProbe,
     model_info: ModelInfo,
     manifest: SlicedArchiveManifest,
-    recorded_requests: std::sync::Mutex<Vec<SliceRequest>>,
+    recorded_requests: Mutex<Vec<SliceRequest>>,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -1101,7 +1218,7 @@ impl MockSlicerBackend {
             probe,
             model_info,
             manifest,
-            recorded_requests: std::sync::Mutex::new(Vec::new()),
+            recorded_requests: Mutex::new(Vec::new()),
         }
     }
 

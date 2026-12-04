@@ -506,10 +506,10 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
     symlink(&real_model, &symlink_model)?;
 
     let noisy_bin = root.path().join("bin/OrcaSlicer-noisy");
-    // Emit ~128 KiB to stderr (2x the 64 KiB capture cap) and exit 1
+    // Emit ~128 KiB to stderr (2x the 64 KiB capture cap) with a trailing marker and exit 1
     write_executable_script(
         &noisy_bin,
-        "#!/bin/sh\ni=0\nline='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nwhile [ $i -lt 2048 ]; do\n  printf '%s\\n' \"$line\" >&2\n  i=$((i + 1))\ndone\nexit 1\n",
+        "#!/bin/sh\ni=0\nline='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nwhile [ $i -lt 2048 ]; do\n  printf '%s\\n' \"$line\" >&2\n  i=$((i + 1))\ndone\nprintf 'FINAL_STDERR_MARKER\\n' >&2\nexit 1\n",
     )?;
     let backend = CliSlicerBackend::new(SlicerBinary {
         kind: SlicerKind::OrcaSlicer,
@@ -527,7 +527,26 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
         .ok_or("expected symlink model rejection")?;
     assert!(matches!(sym_err, SlicerError::InvalidPath { .. }));
 
-    // Oversized stderr must not deadlock and must be bounded to <= 64 KiB
+    // Existing directory at output_path must fail closed
+    let existing_dir = root.path().join("out_is_dir");
+    fs::create_dir(&existing_dir)?;
+    let dir_err = backend
+        .slice(&SliceRequest::new(vec![real_model.clone()], existing_dir))
+        .err()
+        .ok_or("expected existing directory output rejection")?;
+    assert!(matches!(dir_err, SlicerError::InvalidPath { .. }));
+
+    // Duration::MAX timeout must return typed InvalidArgument without panicking
+    let mut overflow_req =
+        SliceRequest::new(vec![real_model.clone()], root.path().join("out.gcode.3mf"));
+    overflow_req.timeout = Some(Duration::MAX);
+    let overflow_err = backend
+        .slice(&overflow_req)
+        .err()
+        .ok_or("expected timeout overflow InvalidArgument")?;
+    assert!(matches!(overflow_err, SlicerError::InvalidArgument { .. }));
+
+    // Oversized stderr must not deadlock, must cap at 64 KiB, and must retain the trailing marker
     let noisy_err = backend
         .slice(&SliceRequest::new(
             vec![real_model],
@@ -543,9 +562,43 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
         } => {
             assert_eq!(exit_code, Some(1));
             assert_eq!(stderr_tail.len(), owo_print_slicer::MAX_STDIO_CAPTURE_BYTES);
+            assert!(
+                stderr_tail.contains("FINAL_STDERR_MARKER"),
+                "stderr_tail must retain trailing bytes, not just leading bytes"
+            );
         }
         other => return Err(format!("expected ProcessFailed, got {other:?}").into()),
     }
+
+    // Leaf symlink to slicer executable must fail closed
+    let link_bin = root.path().join("bin/OrcaSlicer-link");
+    symlink(&noisy_bin, &link_bin)?;
+    let link_err = validate_slicer_executable(&link_bin)
+        .err()
+        .ok_or("expected leaf symlink binary rejection")?;
+    assert!(matches!(link_err, SlicerError::InvalidPath { .. }));
+
+    // Leading '-' in BedType::Custom and option paths must fail closed
+    let custom_bed_err = BedType::Custom("--evil-flag".to_owned())
+        .as_cli_value()
+        .err()
+        .ok_or("expected leading '-' rejection in custom bed type")?;
+    assert!(matches!(
+        custom_bed_err,
+        SlicerError::InvalidArgument { .. }
+    ));
+
+    let opt_dash_err = ArgvBuilder::new(BatchAction::SliceAndExport {
+        plate_target: SlicePlateTarget::All,
+        export_filename: "out.gcode.3mf".to_owned(),
+    })
+    .output_dir(PathBuf::from("staging"))
+    .load_settings(vec![PathBuf::from("-evil.json")])
+    .input_models(vec![PathBuf::from("part.stl")])
+    .build()
+    .err()
+    .ok_or("expected leading '-' rejection in option path")?;
+    assert!(matches!(opt_dash_err, SlicerError::InvalidArgument { .. }));
 
     Ok(())
 }
