@@ -20,7 +20,9 @@ pub const SHA256_FINGERPRINT_HEX_LEN: usize = 64;
 /// Recorded SHA-256 certificate pin mismatch captured during TLS handshake verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsPinMismatchRecord {
+    /// Expected lowercase 64-character SHA-256 hex certificate pin.
     pub expected: String,
+    /// Actual lowercase 64-character SHA-256 hex digest of the presented leaf certificate.
     pub actual: String,
 }
 

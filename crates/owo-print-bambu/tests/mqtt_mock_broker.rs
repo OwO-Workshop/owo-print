@@ -348,7 +348,6 @@ async fn pinned_tls_connect_subscribes_pushes_telemetry_and_publishes_commands()
         Some(broker.cert_sha256_hex.as_str())
     );
 
-    // (a) Verify CONNECT credentials (`bblp` + AccessCode), SUBSCRIBE report topic, and initial pushall.
     let mut saw_connect = false;
     let mut saw_subscribe = false;
     let mut saw_pushall = false;
@@ -380,7 +379,6 @@ async fn pinned_tls_connect_subscribes_pushes_telemetry_and_publishes_commands()
     }
     assert!(saw_connect && saw_subscribe && saw_pushall);
 
-    // (c) Incoming mock report updates watch::Receiver<Option<PrinterTelemetry>>.
     let report_json = serde_json::to_vec(&json!({
         "print": {
             "command": "push_status",
@@ -438,7 +436,6 @@ async fn pinned_tls_connect_subscribes_pushes_telemetry_and_publishes_commands()
     assert_eq!(vortek.holder_state, VortekHolderState::Idle);
     assert_eq!(vortek.holder_position, VortekHolderPosition::Centre);
 
-    // (d) pause, ledctrl, and project_file arrive verbatim on device/<serial>/request.
     client.send_command(PrinterCommand::Pause).await?;
     let BrokerEvent::Publish {
         topic,
@@ -521,7 +518,6 @@ async fn pinned_tls_connect_subscribes_pushes_telemetry_and_publishes_commands()
         json!([{ "ams_id": 0, "slot_id": 0 }])
     );
 
-    // ACS rejection report from broker surfaces DeveloperModeRequired on error_receiver.
     let mut err_rx = client.error_receiver();
     let acs_payload = serde_json::to_vec(&json!({
         "print": {
@@ -585,11 +581,9 @@ async fn tofu_mode_captures_leaf_cert_sha256_fingerprint() -> Result<(), PrintEr
         Some(broker.cert_sha256_hex.as_str())
     );
 
-    // Client Debug output must never leak the LAN access code.
     let debug_str = format!("{client:?}");
     assert!(!debug_str.contains(TEST_ACCESS_CODE));
 
-    // Sending project_file with ams_mapping before initial telemetry arrives must fail closed.
     let pre_telemetry_req = ProjectFileRequest {
         file: "part.gcode.3mf".to_owned(),
         plate_index: 1,
@@ -650,12 +644,10 @@ async fn reconnect_automatically_resubscribes_and_sends_pushall() -> Result<(), 
     let client = BambuMqttClient::new(config, creds)?;
     client.connect().await?;
 
-    // Drain initial Connect + Subscribe + PushAll.
     for _ in 0..3 {
         let _ = broker.next_event().await?;
     }
 
-    // Force broker to drop the active TLS stream so the background event loop auto-reconnects.
     broker.drop_active_connection().await?;
 
     let mut saw_connect = false;
@@ -713,12 +705,10 @@ async fn tofu_mid_session_cert_swap_fails_closed_with_tls_pin_mismatch() -> Resu
         Some(initial_sha.as_str())
     );
 
-    // Drain initial Connect + Subscribe + PushAll.
     for _ in 0..3 {
         let _ = broker.next_event().await?;
     }
 
-    // Rotate the broker certificate and drop the active connection to simulate a LAN MITM swap.
     let swapped_sha = broker.rotate_certificate()?;
     assert_ne!(initial_sha, swapped_sha);
     broker.drop_active_connection().await?;

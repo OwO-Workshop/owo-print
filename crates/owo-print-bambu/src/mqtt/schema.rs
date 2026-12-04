@@ -53,9 +53,13 @@ pub enum ReportOutcome {
     TelemetryUpdated(Box<PrinterTelemetry>),
     /// Non-telemetry command acknowledgement (e.g., `result: "success"` or generic failure).
     CommandAck {
+        /// Echoed command name from the printer envelope, if present.
         command: Option<String>,
+        /// Echoed wire sequence identifier, if present.
         sequence_id: Option<String>,
+        /// Raw printer result status string (e.g., `"success"` or `"failed"`).
         result: String,
+        /// Optional human-readable diagnostic reason or error message from the printer.
         reason: Option<String>,
     },
     /// Report contained neither telemetry updates nor a command result (e.g., module `info`).
@@ -95,7 +99,6 @@ pub fn apply_report_patch(
         ));
     };
 
-    // Detect ACS / Developer Mode rejections across all standard Bambu envelope sections.
     for section_key in ["print", "system", "pushing", "info"] {
         if let Some(section) = root_obj.get(section_key).and_then(Value::as_object) {
             check_acs_rejection(section)?;
@@ -330,12 +333,10 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
     // richer per-extruder data always takes precedence when both appear in the same packet.
     merge_legacy_nozzle_fields(state, print);
 
-    // Merge H2C/H2D `device` sub-object (dual extruders, chamber control, nested Vortek).
     if let Some(device) = print.get("device").and_then(Value::as_object) {
         merge_device_section(state, device, explicit_active_extruder.is_some());
     }
 
-    // Merge structured `print.nozzles` array when present.
     if let Some(nozzles_arr) = print.get("nozzles").and_then(Value::as_array) {
         for entry in nozzles_arr {
             if let Some(obj) = entry.as_object() {
@@ -344,20 +345,16 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
         }
     }
 
-    // Keep `is_active` synchronized with `active_extruder` (or nozzle 0 when single-nozzle).
     sync_active_nozzle_flags(state);
 
-    // Merge top-level `print.vortek` (in addition to `print.device.vortek` handled above).
     if let Some(vortek_obj) = print.get("vortek").and_then(Value::as_object) {
         merge_vortek_section(state, vortek_obj);
     }
 
-    // Merge lighting nodes individually so partial `lights_report` deltas preserve untouched zones.
     if let Some(lights_arr) = print.get("lights_report").and_then(Value::as_array) {
         merge_lights_report(state, lights_arr);
     }
 
-    // Merge AMS units by unit ID and trays by tray ID.
     if let Some(ams_units_arr) = print
         .get("ams")
         .and_then(Value::as_object)
@@ -367,7 +364,6 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
         merge_ams_units(state, ams_units_arr);
     }
 
-    // Merge external spool (`vt_tray`, canonical ID 254).
     if let Some(vt_obj) = print.get("vt_tray").and_then(Value::as_object) {
         let tray = state
             .vt_tray
@@ -636,6 +632,7 @@ fn apply_vortek_slot_fields(slot: &mut VortekSlot, obj: &Map<String, Value>) {
     }
 }
 
+/// Merges lighting nodes individually so partial `lights_report` deltas preserve untouched zones.
 fn merge_lights_report(state: &mut PrinterTelemetry, lights_arr: &[Value]) {
     for entry in lights_arr {
         let Some(obj) = entry.as_object() else {

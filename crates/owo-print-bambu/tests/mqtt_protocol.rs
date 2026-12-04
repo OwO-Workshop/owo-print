@@ -312,7 +312,6 @@ fn h2c_full_pushall_and_sparse_delta_preserve_untouched_state() -> Result<(), Pr
     assert_eq!(full.hms_alerts.len(), 1);
     assert_eq!(full.hms_alerts[0].severity, HmsSeverity::Common);
 
-    // Now apply a sparse push_status delta updating ONLY nozzle_temper and mc_percent.
     let delta_bytes = serde_json::to_vec(&json!({
         "print": {
             "command": "push_status",
@@ -335,7 +334,6 @@ fn h2c_full_pushall_and_sparse_delta_preserve_untouched_state() -> Result<(), Pr
     assert_eq!(merged.nozzles[0].temp_c, 225.25);
     assert_eq!(merged.sequence_id.as_deref(), Some("102"));
 
-    // Untouched fields MUST NOT be zeroed or dropped.
     assert_eq!(merged.nozzles[1], full.nozzles[1]);
     assert_eq!(merged.vortek, full.vortek);
     assert_eq!(merged.ams_units, full.ams_units);
@@ -347,7 +345,6 @@ fn h2c_full_pushall_and_sparse_delta_preserve_untouched_state() -> Result<(), Pr
     assert_eq!(merged.chamber_temp_c, Some(55.5));
     assert_eq!(merged.gcode_state, GcodeState::Running);
 
-    // Sparse lighting delta updates only work_light without clobbering chamber_light / chamber_light2.
     let light_delta = serde_json::to_vec(&json!({
         "print": {
             "command": "push_status",
@@ -417,14 +414,12 @@ fn legacy_x1_p1_report_parses_without_vortek() -> Result<(), PrintError> {
 fn exact_command_wire_contracts_match_bambu_spec() -> Result<(), PrintError> {
     let telemetry = single_ams_telemetry(true);
 
-    // 1. pushall
     let pushall = build_command_json(&PrinterCommand::PushAll, 1, &PrinterModel::H2C, None)?;
     assert_eq!(
         pushall,
         json!({ "pushing": { "command": "pushall", "sequence_id": "1" } })
     );
 
-    // 2. project_file (H2C emits both ams_mapping and ams_mapping2)
     let h2c_mapping = AmsMapping::from_slot_refs(vec![AmsSlotRef {
         ams_id: 0,
         slot_id: 0,
@@ -468,7 +463,6 @@ fn exact_command_wire_contracts_match_bambu_spec() -> Result<(), PrintError> {
         })
     );
 
-    // 2b. legacy X1C without explicit ams_mapping2 omits ams_mapping2 cleanly
     let legacy_req = ProjectFileRequest {
         file: "benchy.gcode.3mf".to_owned(),
         plate_index: 2,
@@ -496,7 +490,6 @@ fn exact_command_wire_contracts_match_bambu_spec() -> Result<(), PrintError> {
         json!("Metadata/plate_2.gcode")
     );
 
-    // 3. pause / resume / stop
     assert_eq!(
         build_command_json(&PrinterCommand::Pause, 3, &PrinterModel::H2C, None)?,
         json!({ "print": { "command": "pause", "sequence_id": "3" } })
@@ -510,7 +503,6 @@ fn exact_command_wire_contracts_match_bambu_spec() -> Result<(), PrintError> {
         json!({ "print": { "command": "stop", "sequence_id": "5" } })
     );
 
-    // 4. print_speed (all 4 profiles)
     for (profile, expected_param) in [
         (SpeedProfile::Silent, "1"),
         (SpeedProfile::Standard, "2"),
@@ -535,7 +527,6 @@ fn exact_command_wire_contracts_match_bambu_spec() -> Result<(), PrintError> {
         );
     }
 
-    // 5. ledctrl (all 3 H2C lighting nodes)
     for (node, mode, expected_mode) in [
         (LIGHT_NODE_CHAMBER, LightMode::On, "on"),
         (LIGHT_NODE_CHAMBER_2, LightMode::Off, "off"),
@@ -567,7 +558,6 @@ fn exact_command_wire_contracts_match_bambu_spec() -> Result<(), PrintError> {
         );
     }
 
-    // 6. gcode_line
     let gcode = build_command_json(
         &PrinterCommand::SendGcodeLine {
             gcode: "G28".to_owned(),
@@ -589,7 +579,6 @@ fn exact_command_wire_contracts_match_bambu_spec() -> Result<(), PrintError> {
 fn preflight_guards_reject_out_of_range_ams_and_unsafe_gcode() -> Result<(), PrintError> {
     let one_ams_no_vt = single_ams_telemetry(false);
 
-    // Out-of-range index 4 when only 1 AMS (slots 0..=3) is attached must fail fast.
     let bad_legacy_req = ProjectFileRequest {
         file: "part.gcode.3mf".to_owned(),
         plate_index: 1,
@@ -612,7 +601,6 @@ fn preflight_guards_reject_out_of_range_ams_and_unsafe_gcode() -> Result<(), Pri
     );
     assert!(matches!(err, Err(PrintError::InvalidAmsMapping(_))));
 
-    // Requesting external spool 254 when vt_tray is absent must fail fast.
     let missing_vt_req = ProjectFileRequest {
         file: "part.gcode.3mf".to_owned(),
         plate_index: 1,
@@ -634,7 +622,6 @@ fn preflight_guards_reject_out_of_range_ams_and_unsafe_gcode() -> Result<(), Pri
     );
     assert!(matches!(err_vt, Err(PrintError::InvalidAmsMapping(_))));
 
-    // NUL byte in gcode_line must be rejected.
     let nul_err = build_command_json(
         &PrinterCommand::SendGcodeLine {
             gcode: "G28\0M104 S200".to_owned(),
@@ -646,7 +633,6 @@ fn preflight_guards_reject_out_of_range_ams_and_unsafe_gcode() -> Result<(), Pri
     );
     assert!(matches!(nul_err, Err(PrintError::ProtocolError(_))));
 
-    // Empty gcode_line must be rejected.
     let empty_err = build_command_json(
         &PrinterCommand::SendGcodeLine {
             gcode: "   \n ".to_owned(),
@@ -658,7 +644,6 @@ fn preflight_guards_reject_out_of_range_ams_and_unsafe_gcode() -> Result<(), Pri
     );
     assert!(matches!(empty_err, Err(PrintError::ProtocolError(_))));
 
-    // gcode_line blocked during Running unless allow_while_running == true.
     let running_telemetry = PrinterTelemetry {
         gcode_state: GcodeState::Running,
         ..PrinterTelemetry::default()
@@ -774,7 +759,6 @@ fn topic_helpers_and_sha256_pin_utilities_validate_boundaries() -> Result<(), Pr
 
 #[test]
 fn h2c_device_nested_packed_temps_and_all_vortek_holder_variants_parse() -> Result<(), PrintError> {
-    // Packed Bambu H2D/H2C temp: target=230 (0x00E6), current=215 (0x00D7) -> (230 << 16) | 215
     let packed_nozzle_temp: u64 = (230 << 16) | 215;
     let packed_chamber_temp: u64 = (60 << 16) | 52;
     let payload = serde_json::to_vec(&json!({
@@ -935,7 +919,6 @@ fn temp_commands_path_traversal_and_oversized_reports_are_handled_safely() -> Re
         Err(PrintError::ProtocolError(_))
     ));
 
-    // Reject remote-host URLs, backslashes, and whitespace in project_file paths.
     for bad_path in [
         "ftp://evil.example/part.gcode.3mf",
         "file://host/part.gcode.3mf",
@@ -970,7 +953,6 @@ fn temp_commands_path_traversal_and_oversized_reports_are_handled_safely() -> Re
         );
     }
 
-    // SendGcodeLine with allow_while_running == false fails closed on None or Prepare state.
     assert!(matches!(
         build_command_json(
             &PrinterCommand::SendGcodeLine {
@@ -1000,7 +982,6 @@ fn temp_commands_path_traversal_and_oversized_reports_are_handled_safely() -> Re
         Err(PrintError::ProtocolError(_))
     ));
 
-    // Malformed v2 sentinel pair fails pre-flight validation even without live telemetry.
     let bad_v2 = AmsMapping::from_v2_only(vec![AmsSlotRef {
         ams_id: EXTERNAL_SPOOL_TRAY_ID,
         slot_id: 0,
@@ -1016,7 +997,6 @@ fn temp_commands_path_traversal_and_oversized_reports_are_handled_safely() -> Re
 #[test]
 fn review_regression_command_ack_packed_zero_target_is_active_and_f32_overflow()
 -> Result<(), PrintError> {
-    // 1. Failed project_file ack echoing subtask_name returns CommandAck, not TelemetryUpdated.
     let ack_bytes = serde_json::to_vec(&json!({
         "print": {
             "command": "project_file",
@@ -1038,7 +1018,6 @@ fn review_regression_command_ack_packed_zero_target_is_active_and_f32_overflow()
         }
     );
 
-    // 2. nozzles[].is_active without active_extruder preserves active nozzle 1.
     let active_bytes = serde_json::to_vec(&json!({
         "print": {
             "command": "push_status",
@@ -1059,7 +1038,6 @@ fn review_regression_command_ack_packed_zero_target_is_active_and_f32_overflow()
     assert!(!active_tel.nozzles[0].is_active);
     assert!(active_tel.nozzles[1].is_active);
 
-    // 3. Packed H2D/H2C temp cooling to target == 0 resets target_temp_c to 0.0.
     let heated_bytes = serde_json::to_vec(&json!({
         "print": {
             "command": "push_status",
@@ -1100,7 +1078,6 @@ fn review_regression_command_ack_packed_zero_target_is_active_and_f32_overflow()
     assert_eq!(cooled.chamber_temp_c, Some(45.0));
     assert_eq!(cooled.chamber_target_temp_c, Some(0.0));
 
-    // 4. Out-of-f32-range float (1e300) is ignored rather than storing f32::INFINITY.
     let inf_bytes = serde_json::to_vec(&json!({
         "print": {
             "command": "push_status",
@@ -1115,7 +1092,6 @@ fn review_regression_command_ack_packed_zero_target_is_active_and_f32_overflow()
     };
     assert_eq!(inf_tel.bed_temp_c, None);
 
-    // 5. TOFU verifier stages candidate cert without committing before signature verification.
     let tofu = owo_print_bambu::PinnedLanCertVerifier::tofu();
     let cert_der = rustls::pki_types::CertificateDer::from(vec![0x30, 0x82, 0x01, 0x0a]);
     let server_name = rustls::pki_types::ServerName::try_from("192.168.1.50")
