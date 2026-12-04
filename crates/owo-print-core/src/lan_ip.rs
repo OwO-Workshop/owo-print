@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 /// Typed errors emitted when rejecting disallowed printer addresses.
@@ -44,6 +47,25 @@ impl FromStr for LanPrinterIp {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         LanIpValidator::parse(s)
+    }
+}
+
+impl Serialize for LanPrinterIp {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for LanPrinterIp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        LanIpValidator::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -199,5 +221,39 @@ mod tests {
                 "expected EmptyOrWhitespace for {raw:?}, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn serde_routes_strictly_through_lan_ip_validator() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct BoxedIp {
+            ip: LanPrinterIp,
+        }
+
+        let valid: BoxedIp = toml::from_str(r#"ip = "192.168.1.50""#)?;
+        assert_eq!(valid.ip.to_string(), "192.168.1.50");
+        let serialized = toml::to_string(&valid)?;
+        let reparsed: BoxedIp = toml::from_str(&serialized)?;
+        assert_eq!(reparsed, valid);
+
+        for (bad, expected_fragment) in [
+            ("8.8.8.8", "non-LAN"),
+            ("127.0.0.1", "loopback"),
+            ("::1", "raw IPv4 literal"),
+            ("api.bambulab.com", "raw IPv4 literal"),
+        ] {
+            let input = format!(r#"ip = "{bad}""#);
+            let err = match toml::from_str::<BoxedIp>(&input) {
+                Ok(parsed) => {
+                    return Err(format!("expected error for {bad}, got {parsed:?}").into());
+                }
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains(expected_fragment),
+                "expected error containing {expected_fragment:?} for {bad}, got: {err}"
+            );
+        }
+        Ok(())
     }
 }

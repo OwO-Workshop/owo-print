@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 const MAX_PRINTER_ID_LEN: usize = 32;
@@ -65,6 +68,25 @@ impl FromStr for PrinterId {
     }
 }
 
+impl Serialize for PrinterId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PrinterId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +131,39 @@ mod tests {
                 "expected InvalidCharacters for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn serde_routes_strictly_through_printer_id_parse() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct BoxedId {
+            id: PrinterId,
+        }
+
+        let valid: BoxedId = toml::from_str(r#"id = "h2c-desk""#)?;
+        assert_eq!(valid.id.as_str(), "h2c-desk");
+        let serialized = toml::to_string(&valid)?;
+        let reparsed: BoxedId = toml::from_str(&serialized)?;
+        assert_eq!(reparsed, valid);
+
+        for (bad, expected_fragment) in [
+            ("", "must not be empty"),
+            ("H2C", "must match"),
+            ("../escape", "must match"),
+            ("bad id", "must match"),
+        ] {
+            let input = format!(r#"id = "{bad}""#);
+            let err = match toml::from_str::<BoxedId>(&input) {
+                Ok(parsed) => {
+                    return Err(format!("expected error for {bad:?}, got {parsed:?}").into());
+                }
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains(expected_fragment),
+                "expected error containing {expected_fragment:?} for {bad:?}, got: {err}"
+            );
+        }
+        Ok(())
     }
 }

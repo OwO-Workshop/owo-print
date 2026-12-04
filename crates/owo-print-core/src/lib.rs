@@ -1,7 +1,36 @@
-//! Pure-Rust domain primitives and fail-closed LAN validators for OwO Print.
+// SPDX-License-Identifier: Apache-2.0
 
+//! Pure-Rust domain primitives, fail-closed LAN firewall guards, Keychain credentials,
+//! configuration schemas, and backend traits for OwO Print.
+
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+pub mod backend;
+pub mod config;
+pub mod credentials;
+pub mod domain;
+pub mod error;
+pub mod lan_guard;
 pub mod lan_ip;
 pub mod printer_id;
 
+pub use backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
+pub use config::{CameraProtocol, FleetConfig, MAX_CONFIG_TOML_BYTES, PrinterProfile};
+#[cfg(target_os = "macos")]
+pub use credentials::MacOsKeychainStore;
+pub use credentials::{
+    AccessCode, CredentialStore, DEFAULT_KEYCHAIN_SERVICE, InMemoryCredentialStore,
+    MAX_PRINTER_SERIAL_LEN, MIN_PRINTER_SERIAL_LEN, validate_printer_serial,
+};
+pub use domain::{
+    AMS_SLOTS_PER_UNIT, AmsMapping, AmsSlotRef, AmsUnit, CameraFrame, CameraFrameFormat,
+    EXTERNAL_SPOOL_TRAY_ID, FilamentTray, GcodeState, HmsAlert, HmsSeverity,
+    LEGACY_UNUSED_AMS_INDEX, LightMode, LightStates, NozzleState, PrinterCommand, PrinterModel,
+    PrinterTelemetry, ProjectFileRequest, SpeedProfile, UNUSED_AMS_SLOT_REF, UploadTarget,
+    UploadedProjectFile, VORTEK_MAX_SLOT, VORTEK_MIN_SLOT, VortekHolderPosition, VortekHolderState,
+    VortekRackState, VortekSlot,
+};
+pub use error::PrintError;
+pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};
 pub use lan_ip::{LanIpError, LanIpValidator, LanPrinterIp};
 pub use printer_id::{PrinterId, PrinterIdError};
