@@ -500,6 +500,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
