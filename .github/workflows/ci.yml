@@ -22,12 +22,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Install cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check bans
-      - name: Run CI checks (License, ADR-0002, fmt, clippy, test)
-        run: /bin/bash ./scripts/ci.sh
+      - name: Install cargo-deny (Apple Silicon native)
+        uses: taiki-e/install-action@cargo-deny
+      - name: Run CI checks (License, ADR-0002, fmt, clippy, test, cargo-deny)
+        run: |
+          set -euo pipefail
+          cargo deny --version
+          /bin/bash ./scripts/ci.sh
       - name: Verify arm64 release binary
         run: |
           set -euo pipefail
