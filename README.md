@@ -60,6 +60,7 @@ Every tool in **[The OwO Line](https://constdecimalserrno.dev/owo/)** works stan
 ## Workspace Layout
 
 - `crates/owo-print-core` — pure-Rust domain primitives (`LanIpValidator`, `LanPrinterIp`, `LanGuard`/`LanSocketAddr`, `PrinterId`, Keychain `CredentialStore`, `FleetConfig`, H2C Vortek/AMS domain, and `PrinterBackend`; upcoming `SlicerBackend` and Physical Safety Gate contracts).
+- `crates/owo-print-bambu` — LAN-only Bambu Lab MQTT-over-TLS (`:8883`) client (`BambuMqttClient`), H2C Vortek + legacy sparse delta parser, ACS/Developer Mode rejection detection, pre-flight AMS/`gcode_line` guards, and `PinnedLanCertVerifier` (SHA-256 pinning + TOFU capture).
 - `crates/owo-print-cli` — native Apple Silicon `owo-print` CLI skeleton (`--version`, `--help`, IP/ID validation helpers; upcoming `owo-printd` LAN daemon and `owo-print mcp` stdio bridge).
 - `.owo-spec/` — read-only synced mirror of [`OwO-Workshop/owo-spec`](https://github.com/OwO-Workshop/owo-spec) verified in CI (`check-owo-spec.yml`). See [`.owo-spec/products/owo-print.md`](.owo-spec/products/owo-print.md) for the complete product design document.
 

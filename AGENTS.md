@@ -17,6 +17,7 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter, policies, product
 ## Workspace Components
 
 - `crates/owo-print-core`: Pure-Rust domain model (`LanIpValidator`, `LanPrinterIp`, `LanGuard`, `LanSocketAddr`, `PrinterId`, `CredentialStore` / `MacOsKeychainStore`, `FleetConfig`, H2C Vortek/AMS domain, `PrinterBackend`; future `SlicerBackend` trait and safety-gate types).
+- `crates/owo-print-bambu`: LAN-only Bambu Lab H2C/H2D/X1/P1/A1 MQTT-over-TLS (`:8883`) telemetry & command client (`BambuMqttClient`, sparse delta parser & ACS/Dev Mode rejection detector, pre-flight `ams_mapping`/`gcode_line` guards, and `PinnedLanCertVerifier` with SHA-256 pinning & signature-verified TOFU capture).
 - `crates/owo-print-cli`: Native `arm64` CLI binary (`owo-print`, future `owo-printd` daemon & `owo-print mcp` stdio bridge).
 - `.owo-spec/`: Read-only synced mirror of `OwO-Workshop/owo-spec` verified in CI (`check-owo-spec.yml`).
 
