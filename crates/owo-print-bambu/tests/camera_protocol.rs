@@ -904,13 +904,22 @@ fn jpeg_stream_extractor_handles_embedded_eoi_in_app1_segment_and_enforces_max_b
 async fn rtsps_piped_decoder_emits_jpeg_frames_and_kills_child_on_drop() -> Result<(), PrintError> {
     use std::os::unix::fs::PermissionsExt;
 
-    let script_path = std::env::temp_dir().join(format!(
+    struct TempScript(std::path::PathBuf);
+    impl Drop for TempScript {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let script_file = TempScript(std::env::temp_dir().join(format!(
         "owo-print-mock-vt-decoder-{}.sh",
         std::process::id()
-    ));
-    let script = "#!/bin/sh\nprintf '\\377\\330\\377\\341\\000\\006\\252\\377\\331\\273\\377\\332\\000\\004\\001\\000\\022\\377\\331'\nsleep 30\n";
-    std::fs::write(&script_path, script)?;
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+    )));
+    // Emit one valid JPEG (with embedded 0xFF 0xD9 inside APP1) then `exec /bin/cat` so
+    // no orphan child survives SIGKILL when `ChildKillGuard` tears down the subprocess.
+    let script = "#!/bin/sh\nprintf '\\377\\330\\377\\341\\000\\006\\252\\377\\331\\273\\377\\332\\000\\004\\001\\000\\022\\377\\331'\nexec /bin/cat >/dev/null\n";
+    std::fs::write(&script_file.0, script)?;
+    std::fs::set_permissions(&script_file.0, std::fs::Permissions::from_mode(0o755))?;
 
     let (acceptor, cert_sha) = generate_self_signed_acceptor()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -974,12 +983,13 @@ async fn rtsps_piped_decoder_emits_jpeg_frames_and_kills_child_on_drop() -> Resu
         CameraProtocol::Rtsps322,
         Some(cert_sha),
     )?;
-    cfg.decoder_mode = RtspsDecoderMode::CustomBinary(script_path.clone());
+    cfg.decoder_mode = RtspsDecoderMode::CustomBinary(script_file.0.clone());
 
     let streamer = BambuCameraStreamer::new(cfg, creds)?;
     let mut stream = streamer.start_stream().await?;
 
-    let frame = timeout(TEST_TIMEOUT, stream.recv())
+    // Allow headroom for macOS first-exec provenance evaluation on freshly written test scripts.
+    let frame = timeout(Duration::from_secs(15), stream.recv())
         .await
         .map_err(|_| {
             PrintError::ProtocolError("timed out waiting for piped JPEG frame".to_owned())
@@ -993,7 +1003,13 @@ async fn rtsps_piped_decoder_emits_jpeg_frames_and_kills_child_on_drop() -> Resu
     assert_eq!(frame.bytes.len(), 19);
 
     drop(stream);
-    let _ = timeout(Duration::from_secs(2), server_handle).await;
-    let _ = std::fs::remove_file(&script_path);
+    timeout(Duration::from_secs(3), server_handle)
+        .await
+        .map_err(|_| {
+            PrintError::ProtocolError("RTSPS server did not observe clean drop".to_owned())
+        })?
+        .map_err(|err| {
+            PrintError::ProtocolError(format!("mock RTSPS server task failed: {err}"))
+        })?;
     Ok(())
 }
