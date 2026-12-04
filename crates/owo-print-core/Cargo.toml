@@ -11,5 +11,22 @@ description = "Core LAN-only 3D printer domain types and fail-closed validators 
 [lints]
 workspace = true
 
+[features]
+default = []
+test-loopback = []
+
 [dependencies]
+async-trait.workspace = true
+serde.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation.workspace = true
+security-framework.workspace = true
+security-framework-sys.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1.44", default-features = false, features = ["rt", "macros", "sync"] }
