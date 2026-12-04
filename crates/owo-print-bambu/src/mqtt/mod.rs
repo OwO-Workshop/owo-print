@@ -32,6 +32,15 @@ pub const HMS_ACS_COMMAND_VERIFICATION_ATTR: u64 = 0x0500_0500;
 /// HMS `code` field for Bambu ACS command verification failure (`0500-0500-0001-0007`).
 pub const HMS_ACS_COMMAND_VERIFICATION_CODE: u64 = 0x0001_0007;
 
+/// Primary chamber light node supported across X1, P1, H2D, and H2C models.
+pub const LIGHT_NODE_CHAMBER: &str = "chamber_light";
+
+/// Secondary H2C chamber light node.
+pub const LIGHT_NODE_CHAMBER_2: &str = "chamber_light2";
+
+/// Dedicated H2C work/toolhead light node.
+pub const LIGHT_NODE_WORK: &str = "work_light";
+
 /// Builds the Bambu MQTT telemetry report topic (`device/<serial>/report`) after serial validation.
 pub fn report_topic(serial: &str) -> Result<String, PrintError> {
     validate_printer_serial(serial)?;

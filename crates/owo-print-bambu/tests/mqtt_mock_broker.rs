@@ -5,7 +5,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use owo_print_bambu::{
@@ -38,9 +38,11 @@ enum BrokerEvent {
     },
     Subscribe {
         topic: String,
+        qos: u8,
     },
     Publish {
         topic: String,
+        qos: u8,
         payload: Vec<u8>,
     },
 }
@@ -48,31 +50,38 @@ enum BrokerEvent {
 struct MockTlsMqttBroker {
     addr: LanSocketAddr,
     cert_sha256_hex: String,
+    acceptor: Arc<RwLock<TlsAcceptor>>,
     events_rx: mpsc::Receiver<BrokerEvent>,
     outbound_tx: mpsc::Sender<(String, Vec<u8>)>,
     drop_tx: mpsc::Sender<()>,
     handle: tokio::task::JoinHandle<()>,
 }
 
+fn generate_self_signed_acceptor() -> Result<(TlsAcceptor, String), PrintError> {
+    let certified = rcgen::generate_simple_self_signed(vec!["bambulab-h2c.local".to_owned()])
+        .map_err(|err| PrintError::ProtocolError(format!("rcgen failed: {err}")))?;
+    let cert_der: CertificateDer<'static> = certified.cert.der().clone();
+    let cert_sha256_hex = sha256_hex(cert_der.as_ref());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+
+    let provider = lan_crypto_provider();
+    let server_config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| PrintError::ProtocolError(format!("tls server config: {err}")))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|err| PrintError::ProtocolError(format!("tls server cert: {err}")))?;
+
+    Ok((TlsAcceptor::from(Arc::new(server_config)), cert_sha256_hex))
+}
+
 impl MockTlsMqttBroker {
     async fn start() -> Result<Self, PrintError> {
-        let certified = rcgen::generate_simple_self_signed(vec!["bambulab-h2c.local".to_owned()])
-            .map_err(|err| PrintError::ProtocolError(format!("rcgen failed: {err}")))?;
-        let cert_der: CertificateDer<'static> = certified.cert.der().clone();
-        let cert_sha256_hex = sha256_hex(cert_der.as_ref());
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            certified.signing_key.serialize_der(),
-        ));
-
-        let provider = lan_crypto_provider();
-        let server_config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|err| PrintError::ProtocolError(format!("tls server config: {err}")))?
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)
-            .map_err(|err| PrintError::ProtocolError(format!("tls server cert: {err}")))?;
-
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let (initial_acceptor, cert_sha256_hex) = generate_self_signed_acceptor()?;
+        let acceptor = Arc::new(RwLock::new(initial_acceptor));
+        let acceptor_task = Arc::clone(&acceptor);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let local_addr = listener.local_addr()?;
         let lan_addr = LanGuard::allow_loopback_for_tests().validate_socket_addr(local_addr)?;
@@ -86,7 +95,11 @@ impl MockTlsMqttBroker {
                 let Ok((tcp, _)) = listener.accept().await else {
                     break;
                 };
-                let Ok(mut tls_stream) = acceptor.accept(tcp).await else {
+                let current_acceptor = match acceptor_task.read() {
+                    Ok(guard) => guard.clone(),
+                    Err(_) => break,
+                };
+                let Ok(mut tls_stream) = current_acceptor.accept(tcp).await else {
                     continue;
                 };
 
@@ -104,8 +117,8 @@ impl MockTlsMqttBroker {
                                     let _ = tls_stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
                                 }
                                 8 => {
-                                    if let Some((pid, topic)) = parse_subscribe(&body) {
-                                        let _ = events_tx.send(BrokerEvent::Subscribe { topic }).await;
+                                    if let Some((pid, topic, qos)) = parse_subscribe(&body) {
+                                        let _ = events_tx.send(BrokerEvent::Subscribe { topic, qos }).await;
                                         let _ = tls_stream
                                             .write_all(&[0x90, 0x03, (pid >> 8) as u8, (pid & 0xFF) as u8, 0x00])
                                             .await;
@@ -114,7 +127,7 @@ impl MockTlsMqttBroker {
                                 3 => {
                                     let qos = (flags >> 1) & 0x03;
                                     if let Some((topic, payload, pid)) = parse_publish(&body, qos) {
-                                        let _ = events_tx.send(BrokerEvent::Publish { topic, payload }).await;
+                                        let _ = events_tx.send(BrokerEvent::Publish { topic, qos, payload }).await;
                                         if qos == 1 && let Some(pid) = pid {
                                             let _ = tls_stream
                                                 .write_all(&[0x40, 0x02, (pid >> 8) as u8, (pid & 0xFF) as u8])
@@ -152,11 +165,21 @@ impl MockTlsMqttBroker {
         Ok(Self {
             addr: lan_addr,
             cert_sha256_hex,
+            acceptor,
             events_rx,
             outbound_tx,
             drop_tx,
             handle,
         })
+    }
+
+    fn rotate_certificate(&self) -> Result<String, PrintError> {
+        let (new_acceptor, new_sha256) = generate_self_signed_acceptor()?;
+        let mut guard = self.acceptor.write().map_err(|_| {
+            PrintError::ProtocolError("mock broker acceptor lock poisoned".to_owned())
+        })?;
+        *guard = new_acceptor;
+        Ok(new_sha256)
     }
 
     async fn next_event(&mut self) -> Result<BrokerEvent, PrintError> {
@@ -252,11 +275,12 @@ fn parse_connect_credentials(body: &[u8]) -> Option<(Option<String>, Option<Stri
     Some((username, password))
 }
 
-fn parse_subscribe(body: &[u8]) -> Option<(u16, String)> {
+fn parse_subscribe(body: &[u8]) -> Option<(u16, String, u8)> {
     let pid = u16::from_be_bytes([*body.first()?, *body.get(1)?]);
     let mut offset = 2usize;
     let topic = read_utf8_field(body, &mut offset)?;
-    Some((pid, topic))
+    let qos = *body.get(offset)?;
+    Some((pid, topic, qos))
 }
 
 fn parse_publish(body: &[u8], qos: u8) -> Option<(String, Vec<u8>, Option<u16>)> {
@@ -335,12 +359,18 @@ async fn pinned_tls_connect_subscribes_pushes_telemetry_and_publishes_commands()
                 assert_eq!(password.as_deref(), Some(TEST_ACCESS_CODE));
                 saw_connect = true;
             }
-            BrokerEvent::Subscribe { topic } => {
+            BrokerEvent::Subscribe { topic, qos } => {
                 assert_eq!(topic, format!("device/{TEST_SERIAL}/report"));
+                assert_eq!(qos, 0);
                 saw_subscribe = true;
             }
-            BrokerEvent::Publish { topic, payload } => {
+            BrokerEvent::Publish {
+                topic,
+                qos,
+                payload,
+            } => {
                 assert_eq!(topic, format!("device/{TEST_SERIAL}/request"));
+                assert_eq!(qos, 0);
                 let parsed: serde_json::Value = serde_json::from_slice(&payload)
                     .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
                 assert_eq!(parsed["pushing"]["command"], json!("pushall"));
@@ -410,12 +440,18 @@ async fn pinned_tls_connect_subscribes_pushes_telemetry_and_publishes_commands()
 
     // (d) pause, ledctrl, and project_file arrive verbatim on device/<serial>/request.
     client.send_command(PrinterCommand::Pause).await?;
-    let BrokerEvent::Publish { topic, payload } = broker.next_event().await? else {
+    let BrokerEvent::Publish {
+        topic,
+        qos,
+        payload,
+    } = broker.next_event().await?
+    else {
         return Err(PrintError::ProtocolError(
             "expected pause publish".to_owned(),
         ));
     };
     assert_eq!(topic, format!("device/{TEST_SERIAL}/request"));
+    assert_eq!(qos, 0);
     let pause_json: serde_json::Value = serde_json::from_slice(&payload)
         .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
     assert_eq!(pause_json["print"]["command"], json!("pause"));
@@ -426,12 +462,18 @@ async fn pinned_tls_connect_subscribes_pushes_telemetry_and_publishes_commands()
             mode: LightMode::On,
         })
         .await?;
-    let BrokerEvent::Publish { topic, payload } = broker.next_event().await? else {
+    let BrokerEvent::Publish {
+        topic,
+        qos,
+        payload,
+    } = broker.next_event().await?
+    else {
         return Err(PrintError::ProtocolError(
             "expected ledctrl publish".to_owned(),
         ));
     };
     assert_eq!(topic, format!("device/{TEST_SERIAL}/request"));
+    assert_eq!(qos, 0);
     let led_json: serde_json::Value = serde_json::from_slice(&payload)
         .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
     assert_eq!(led_json["system"]["command"], json!("ledctrl"));
@@ -455,12 +497,18 @@ async fn pinned_tls_connect_subscribes_pushes_telemetry_and_publishes_commands()
     client
         .send_command(PrinterCommand::StartProjectFile(req))
         .await?;
-    let BrokerEvent::Publish { topic, payload } = broker.next_event().await? else {
+    let BrokerEvent::Publish {
+        topic,
+        qos,
+        payload,
+    } = broker.next_event().await?
+    else {
         return Err(PrintError::ProtocolError(
             "expected project_file publish".to_owned(),
         ));
     };
     assert_eq!(topic, format!("device/{TEST_SERIAL}/request"));
+    assert_eq!(qos, 0);
     let proj_json: serde_json::Value = serde_json::from_slice(&payload)
         .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
     assert_eq!(proj_json["print"]["command"], json!("project_file"));
@@ -620,12 +668,18 @@ async fn reconnect_automatically_resubscribes_and_sends_pushall() -> Result<(), 
                 assert_eq!(password.as_deref(), Some(TEST_ACCESS_CODE));
                 saw_connect = true;
             }
-            BrokerEvent::Subscribe { topic } if topic == format!("device/{TEST_SERIAL}/report") => {
+            BrokerEvent::Subscribe { topic, qos }
+                if topic == format!("device/{TEST_SERIAL}/report") =>
+            {
+                assert_eq!(qos, 0);
                 saw_sub = true;
             }
-            BrokerEvent::Publish { topic, payload }
-                if topic == format!("device/{TEST_SERIAL}/request") =>
-            {
+            BrokerEvent::Publish {
+                topic,
+                qos,
+                payload,
+            } if topic == format!("device/{TEST_SERIAL}/request") => {
+                assert_eq!(qos, 0);
                 let parsed: serde_json::Value = serde_json::from_slice(&payload)
                     .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
                 if parsed["pushing"]["command"] == json!("pushall") {
@@ -638,5 +692,94 @@ async fn reconnect_automatically_resubscribes_and_sends_pushall() -> Result<(), 
     assert!(saw_connect && saw_sub && saw_pushall);
 
     client.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tofu_mid_session_cert_swap_fails_closed_with_tls_pin_mismatch() -> Result<(), PrintError> {
+    let mut broker = MockTlsMqttBroker::start().await?;
+    let initial_sha = broker.cert_sha256_hex.clone();
+    let creds = test_credentials()?;
+    let mut config = BambuMqttConfig::new(broker.addr, TEST_SERIAL, PrinterModel::H2C, None)?;
+    config.initial_reconnect_backoff_ms = 20;
+    config.max_reconnect_backoff_ms = 80;
+
+    let client = BambuMqttClient::new(config, creds)?;
+    let mut err_rx = client.error_receiver();
+
+    client.connect().await?;
+    assert_eq!(
+        client.captured_tls_fingerprint().as_deref(),
+        Some(initial_sha.as_str())
+    );
+
+    // Drain initial Connect + Subscribe + PushAll.
+    for _ in 0..3 {
+        let _ = broker.next_event().await?;
+    }
+
+    // Rotate the broker certificate and drop the active connection to simulate a LAN MITM swap.
+    let swapped_sha = broker.rotate_certificate()?;
+    assert_ne!(initial_sha, swapped_sha);
+    broker.drop_active_connection().await?;
+
+    // Wait until error_receiver emits TlsPinMismatch (may first see connection interrupted).
+    let mismatch = timeout(TEST_TIMEOUT, async {
+        loop {
+            if let Some(MqttSessionError::TlsPinMismatch { expected, actual }) =
+                err_rx.borrow().clone()
+            {
+                return Ok::<_, PrintError>((expected, actual));
+            }
+            err_rx
+                .changed()
+                .await
+                .map_err(|_| PrintError::ProtocolError("error channel closed".to_owned()))?;
+        }
+    })
+    .await
+    .map_err(|_| PrintError::ProtocolError("timed out waiting for TlsPinMismatch".to_owned()))??;
+
+    assert_eq!(mismatch.0, initial_sha);
+    assert_eq!(mismatch.1, swapped_sha);
+
+    client.disconnect().await?;
+    Ok(())
+}
+
+#[test]
+fn invalid_config_timing_fields_are_rejected_at_construction() -> Result<(), PrintError> {
+    let addr = LanGuard::allow_loopback_for_tests().parse_socket_addr("127.0.0.1:8883")?;
+    let creds = test_credentials()?;
+
+    let mut zero_keepalive = BambuMqttConfig::new(addr, TEST_SERIAL, PrinterModel::H2C, None)?;
+    zero_keepalive.keep_alive_secs = 0;
+    assert!(matches!(
+        BambuMqttClient::new(zero_keepalive, Arc::clone(&creds)),
+        Err(PrintError::ConfigError(_))
+    ));
+
+    let mut overflow_keepalive = BambuMqttConfig::new(addr, TEST_SERIAL, PrinterModel::H2C, None)?;
+    overflow_keepalive.keep_alive_secs = u64::from(u16::MAX) + 1;
+    assert!(matches!(
+        BambuMqttClient::new(overflow_keepalive, Arc::clone(&creds)),
+        Err(PrintError::ConfigError(_))
+    ));
+
+    let mut zero_backoff = BambuMqttConfig::new(addr, TEST_SERIAL, PrinterModel::H2C, None)?;
+    zero_backoff.initial_reconnect_backoff_ms = 0;
+    assert!(matches!(
+        BambuMqttClient::new(zero_backoff, Arc::clone(&creds)),
+        Err(PrintError::ConfigError(_))
+    ));
+
+    let mut inverted_backoff = BambuMqttConfig::new(addr, TEST_SERIAL, PrinterModel::H2C, None)?;
+    inverted_backoff.initial_reconnect_backoff_ms = 500;
+    inverted_backoff.max_reconnect_backoff_ms = 100;
+    assert!(matches!(
+        BambuMqttClient::new(inverted_backoff, creds),
+        Err(PrintError::ConfigError(_))
+    ));
+
     Ok(())
 }

@@ -9,14 +9,7 @@ use owo_print_core::{
 };
 use serde_json::{Map, Value, json};
 
-/// Primary chamber light node supported across X1, P1, H2D, and H2C models.
-pub const LIGHT_NODE_CHAMBER: &str = "chamber_light";
-
-/// Secondary H2C chamber light node.
-pub const LIGHT_NODE_CHAMBER_2: &str = "chamber_light2";
-
-/// Dedicated H2C work/toolhead light node.
-pub const LIGHT_NODE_WORK: &str = "work_light";
+pub use crate::mqtt::{LIGHT_NODE_CHAMBER, LIGHT_NODE_CHAMBER_2, LIGHT_NODE_WORK};
 
 /// Default `ledctrl` on-phase duration in milliseconds.
 const LED_DEFAULT_ON_TIME_MS: u32 = 500;
@@ -30,9 +23,12 @@ const LED_DEFAULT_LOOP_TIMES: u32 = 1;
 /// Default `ledctrl` interval between blink cycles in milliseconds.
 const LED_DEFAULT_INTERVAL_TIME_MS: u32 = 1000;
 
+/// Maximum AMS unit index representable in legacy flat `ams_mapping` without colliding with `254`.
+const MAX_LEGACY_AMS_ID: i32 = 62;
+
 /// Maximum valid legacy flat `ams_mapping` index before the reserved range (`62 * 4 + 3 = 251`).
 const MAX_LEGACY_FLAT_INDEX: i32 =
-    62 * (AMS_SLOTS_PER_UNIT as i32) + (AMS_SLOTS_PER_UNIT as i32 - 1);
+    MAX_LEGACY_AMS_ID * (AMS_SLOTS_PER_UNIT as i32) + (AMS_SLOTS_PER_UNIT as i32 - 1);
 
 /// Validates an `AmsMapping` pre-flight before publishing a `project_file` command.
 ///
@@ -59,6 +55,22 @@ pub fn validate_ams_mapping_preflight(
         if entry > MAX_LEGACY_FLAT_INDEX {
             return Err(PrintError::InvalidAmsMapping(format!(
                 "ams_mapping[{idx}] index {entry} exceeds maximum legacy flat index {MAX_LEGACY_FLAT_INDEX}"
+            )));
+        }
+    }
+
+    for (idx, &slot_ref) in mapping.ams_mapping2.iter().enumerate() {
+        if slot_ref.is_unused() || slot_ref.is_external_spool() {
+            continue;
+        }
+        if slot_ref.ams_id == EXTERNAL_SPOOL_TRAY_ID
+            || slot_ref.slot_id == EXTERNAL_SPOOL_TRAY_ID
+            || slot_ref.ams_id == UNUSED_AMS_SLOT_REF.ams_id
+            || slot_ref.slot_id == UNUSED_AMS_SLOT_REF.slot_id
+        {
+            return Err(PrintError::InvalidAmsMapping(format!(
+                "ams_mapping2[{idx}] has malformed sentinel pair (ams_id={}, slot_id={})",
+                slot_ref.ams_id, slot_ref.slot_id
             )));
         }
     }
@@ -272,18 +284,42 @@ fn resolve_ams_mapping2(
 }
 
 fn validate_project_file_path(file: &str) -> Result<(), PrintError> {
-    let trimmed = file.trim();
-    if trimmed.is_empty() {
+    if file.is_empty() || file.trim() != file {
         return Err(PrintError::ProtocolError(
-            "project_file path must not be empty".to_owned(),
+            "project_file path must not be empty or contain surrounding whitespace".to_owned(),
         ));
     }
-    if file.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7F) {
+    if file.bytes().any(|b| b.is_ascii_control()) {
         return Err(PrintError::ProtocolError(
             "project_file path must not contain NUL or control characters".to_owned(),
         ));
     }
-    if file.split(['/', '\\']).any(|segment| segment == "..") {
+    if file.contains('\\') {
+        return Err(PrintError::ProtocolError(
+            "project_file path must use forward slashes only".to_owned(),
+        ));
+    }
+    if file.starts_with("//") {
+        return Err(PrintError::ProtocolError(
+            "project_file path must not begin with a network authority ('//')".to_owned(),
+        ));
+    }
+    if file.contains("://") && !(file.starts_with("ftp:///") || file.starts_with("file:///")) {
+        return Err(PrintError::ProtocolError(
+            "project_file URL must use hostless local 'ftp:///' or 'file:///' scheme only"
+                .to_owned(),
+        ));
+    }
+    let path_part = file
+        .strip_prefix("ftp:///")
+        .or_else(|| file.strip_prefix("file:///"))
+        .unwrap_or(file);
+    if path_part.starts_with('/') && file.contains("://") {
+        return Err(PrintError::ProtocolError(
+            "project_file URL must not contain redundant leading slashes".to_owned(),
+        ));
+    }
+    if path_part.split('/').any(|segment| segment == "..") {
         return Err(PrintError::ProtocolError(
             "project_file path must not contain parent directory traversal ('..')".to_owned(),
         ));
@@ -292,7 +328,7 @@ fn validate_project_file_path(file: &str) -> Result<(), PrintError> {
 }
 
 fn format_project_url(file: &str) -> String {
-    if file.starts_with("ftp://") || file.starts_with("file://") {
+    if file.starts_with("ftp:///") || file.starts_with("file:///") {
         file.to_owned()
     } else if let Some(stripped) = file.strip_prefix('/') {
         format!("ftp:///{stripped}")
@@ -306,9 +342,7 @@ fn format_project_url(file: &str) -> String {
 fn extract_subtask_name(file: &str) -> Result<String, PrintError> {
     let stripped = file
         .strip_prefix("ftp:///")
-        .or_else(|| file.strip_prefix("ftp://"))
         .or_else(|| file.strip_prefix("file:///"))
-        .or_else(|| file.strip_prefix("file://"))
         .unwrap_or(file);
     let name = stripped.rsplit('/').next().unwrap_or(stripped).trim();
     if name.is_empty() {
@@ -325,7 +359,7 @@ fn build_ledctrl_json(node: &str, mode: &LightMode, seq: &str) -> Result<Value, 
         LIGHT_NODE_CHAMBER | LIGHT_NODE_CHAMBER_2 | LIGHT_NODE_WORK
     ) {
         return Err(PrintError::ProtocolError(format!(
-            "unsupported Bambu light node '{node}' (expected chamber_light, chamber_light2, or work_light)"
+            "unsupported Bambu light node '{node}' (expected {LIGHT_NODE_CHAMBER}, {LIGHT_NODE_CHAMBER_2}, or {LIGHT_NODE_WORK})"
         )));
     }
 
@@ -372,13 +406,24 @@ fn build_gcode_line_json(
         ));
     }
 
-    if !allow_while_running
-        && current_telemetry.is_some_and(|t| t.gcode_state == GcodeState::Running)
-    {
-        return Err(PrintError::ProtocolError(
-            "gcode_line blocked while printer is Running unless allow_while_running is explicitly set"
-                .to_owned(),
-        ));
+    if !allow_while_running {
+        match current_telemetry.map(|t| &t.gcode_state) {
+            None => {
+                return Err(PrintError::ProtocolError(
+                    "gcode_line blocked before initial printer telemetry is received unless allow_while_running is explicitly set"
+                        .to_owned(),
+                ));
+            }
+            Some(GcodeState::Running | GcodeState::Prepare | GcodeState::Unknown(_)) => {
+                return Err(PrintError::ProtocolError(
+                    "gcode_line blocked while printer is Running, Preparing, or in an Unknown state unless allow_while_running is explicitly set"
+                        .to_owned(),
+                ));
+            }
+            Some(
+                GcodeState::Idle | GcodeState::Pause | GcodeState::Finish | GcodeState::Failed,
+            ) => {}
+        }
     }
 
     let normalized = if gcode.ends_with('\n') {

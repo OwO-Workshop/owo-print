@@ -935,5 +935,201 @@ fn temp_commands_path_traversal_and_oversized_reports_are_handled_safely() -> Re
         Err(PrintError::ProtocolError(_))
     ));
 
+    // Reject remote-host URLs, backslashes, and whitespace in project_file paths.
+    for bad_path in [
+        "ftp://evil.example/part.gcode.3mf",
+        "file://host/part.gcode.3mf",
+        "//evil.example/part.gcode.3mf",
+        "dir\\part.gcode.3mf",
+        " part.gcode.3mf",
+        "part.gcode.3mf ",
+        "ftp:////cache/part.gcode.3mf",
+    ] {
+        let req = ProjectFileRequest {
+            file: bad_path.to_owned(),
+            plate_index: 1,
+            use_ams: false,
+            ams_mapping: None,
+            bed_leveling: false,
+            flow_calibration: false,
+            vibration_calibration: false,
+            layer_inspect: false,
+            timelapse: false,
+        };
+        assert!(
+            matches!(
+                build_command_json(
+                    &PrinterCommand::StartProjectFile(req),
+                    14,
+                    &PrinterModel::H2C,
+                    None
+                ),
+                Err(PrintError::ProtocolError(_))
+            ),
+            "expected ProtocolError for bad project_file path: {bad_path}"
+        );
+    }
+
+    // SendGcodeLine with allow_while_running == false fails closed on None or Prepare state.
+    assert!(matches!(
+        build_command_json(
+            &PrinterCommand::SendGcodeLine {
+                gcode: "G28".to_owned(),
+                allow_while_running: false,
+            },
+            15,
+            &PrinterModel::H2C,
+            None,
+        ),
+        Err(PrintError::ProtocolError(_))
+    ));
+    let prepare_telemetry = PrinterTelemetry {
+        gcode_state: GcodeState::Prepare,
+        ..PrinterTelemetry::default()
+    };
+    assert!(matches!(
+        build_command_json(
+            &PrinterCommand::SendGcodeLine {
+                gcode: "G28".to_owned(),
+                allow_while_running: false,
+            },
+            16,
+            &PrinterModel::H2C,
+            Some(&prepare_telemetry),
+        ),
+        Err(PrintError::ProtocolError(_))
+    ));
+
+    // Malformed v2 sentinel pair fails pre-flight validation even without live telemetry.
+    let bad_v2 = AmsMapping::from_v2_only(vec![AmsSlotRef {
+        ams_id: EXTERNAL_SPOOL_TRAY_ID,
+        slot_id: 0,
+    }]);
+    assert!(matches!(
+        owo_print_bambu::validate_ams_mapping_preflight(&bad_v2, None),
+        Err(PrintError::InvalidAmsMapping(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn review_regression_command_ack_packed_zero_target_is_active_and_f32_overflow()
+-> Result<(), PrintError> {
+    // 1. Failed project_file ack echoing subtask_name returns CommandAck, not TelemetryUpdated.
+    let ack_bytes = serde_json::to_vec(&json!({
+        "print": {
+            "command": "project_file",
+            "sequence_id": "42",
+            "result": "failed",
+            "subtask_name": "rejected_job.gcode.3mf",
+            "msg": "sd card missing"
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ack_outcome = apply_report_patch(None, &ack_bytes)?;
+    assert_eq!(
+        ack_outcome,
+        ReportOutcome::CommandAck {
+            command: Some("project_file".to_owned()),
+            sequence_id: Some("42".to_owned()),
+            result: "failed".to_owned(),
+            reason: Some("sd card missing".to_owned()),
+        }
+    );
+
+    // 2. nozzles[].is_active without active_extruder preserves active nozzle 1.
+    let active_bytes = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "nozzles": [
+                { "index": 0, "temp_c": 30.0, "is_active": false },
+                { "index": 1, "temp_c": 210.0, "is_active": true }
+            ]
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(active_tel) = apply_report_patch(None, &active_bytes)?
+    else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert_eq!(active_tel.active_extruder, Some(1));
+    assert!(!active_tel.nozzles[0].is_active);
+    assert!(active_tel.nozzles[1].is_active);
+
+    // 3. Packed H2D/H2C temp cooling to target == 0 resets target_temp_c to 0.0.
+    let heated_bytes = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "device": {
+                "ctc": { "info": { "temp": (60u64 << 16) | 52 } },
+                "extruder": { "info": [{ "id": 0, "temp": (230u64 << 16) | 215 }] }
+            }
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(heated) = apply_report_patch(None, &heated_bytes)? else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert_eq!(heated.nozzles[0].target_temp_c, 230.0);
+    assert_eq!(heated.chamber_target_temp_c, Some(60.0));
+
+    let cooled_bytes = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "device": {
+                "ctc": { "info": { "temp": 45 } },
+                "extruder": { "info": [{ "id": 0, "temp": 180 }] }
+            }
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(cooled) =
+        apply_report_patch(Some(heated.as_ref()), &cooled_bytes)?
+    else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert_eq!(cooled.nozzles[0].temp_c, 180.0);
+    assert_eq!(cooled.nozzles[0].target_temp_c, 0.0);
+    assert_eq!(cooled.chamber_temp_c, Some(45.0));
+    assert_eq!(cooled.chamber_target_temp_c, Some(0.0));
+
+    // 4. Out-of-f32-range float (1e300) is ignored rather than storing f32::INFINITY.
+    let inf_bytes = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "bed_temper": 1e300
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(inf_tel) = apply_report_patch(None, &inf_bytes)? else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert_eq!(inf_tel.bed_temp_c, None);
+
+    // 5. TOFU verifier stages candidate cert without committing before signature verification.
+    let tofu = owo_print_bambu::PinnedLanCertVerifier::tofu();
+    let cert_der = rustls::pki_types::CertificateDer::from(vec![0x30, 0x82, 0x01, 0x0a]);
+    let server_name = rustls::pki_types::ServerName::try_from("192.168.1.50")
+        .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let verified = rustls::client::danger::ServerCertVerifier::verify_server_cert(
+        &tofu,
+        &cert_der,
+        &[],
+        &server_name,
+        &[],
+        rustls::pki_types::UnixTime::now(),
+    );
+    assert!(verified.is_ok());
+    assert_eq!(tofu.captured_fingerprint_hex(), None);
+
     Ok(())
 }

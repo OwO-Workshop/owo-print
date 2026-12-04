@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::hint::black_box;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use owo_print_core::PrintError;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -35,9 +35,15 @@ impl fmt::Display for VerifierFailure {
 
 impl std::error::Error for VerifierFailure {}
 
+#[derive(Default)]
+struct TofuPinState {
+    committed: Option<[u8; 32]>,
+    pending: Option<[u8; 32]>,
+}
+
 enum PinMode {
     Pinned([u8; 32]),
-    Tofu(Mutex<Option<[u8; 32]>>),
+    Tofu(Mutex<TofuPinState>),
 }
 
 impl fmt::Debug for PinMode {
@@ -55,9 +61,13 @@ impl fmt::Debug for PinMode {
 /// Custom `rustls` certificate verifier for local LAN printer self-signed certificates.
 ///
 /// Validates the presented leaf DER certificate against either an explicit SHA-256
-/// fingerprint pin or Trust-On-First-Use capture (which locks to the first observed
-/// certificate on this verifier instance so reconnects cannot silently swap certificates).
-/// Handshake signatures are always verified against the leaf certificate's public key.
+/// fingerprint pin or Trust-On-First-Use capture. In TOFU mode, the leaf fingerprint
+/// is only committed after TLS 1.2/1.3 handshake signature verification proves possession
+/// of the certificate's private key, and subsequent handshakes on this verifier instance
+/// fail hard if the certificate changes.
+///
+/// Instantiate a dedicated verifier per transport (MQTT, FTPS, camera) rather than sharing
+/// one mutable verifier across concurrent transports.
 #[derive(Debug)]
 pub struct PinnedLanCertVerifier {
     mode: PinMode,
@@ -76,12 +86,12 @@ impl PinnedLanCertVerifier {
         })
     }
 
-    /// Creates a Trust-On-First-Use verifier that captures and locks to the first leaf
-    /// certificate fingerprint observed during handshake.
+    /// Creates a Trust-On-First-Use verifier that captures and locks to the first
+    /// signature-verified leaf certificate fingerprint observed during handshake.
     #[must_use]
     pub fn tofu() -> Self {
         Self {
-            mode: PinMode::Tofu(Mutex::new(None)),
+            mode: PinMode::Tofu(Mutex::new(TofuPinState::default())),
             last_mismatch: Mutex::new(None),
             provider: lan_crypto_provider(),
         }
@@ -95,24 +105,15 @@ impl PinnedLanCertVerifier {
         }
     }
 
-    /// Returns the expected lowercase SHA-256 hex fingerprint when configured in pinned mode.
-    #[must_use]
-    pub fn expected_fingerprint_hex(&self) -> Option<String> {
-        match &self.mode {
-            PinMode::Pinned(expected) => Some(encode_hex_32(expected)),
-            PinMode::Tofu(_) => None,
-        }
-    }
-
-    /// Returns the verified or TOFU-captured lowercase SHA-256 hex fingerprint, if available.
+    /// Returns the verified or TOFU-committed lowercase SHA-256 hex fingerprint, if available.
     #[must_use]
     pub fn captured_fingerprint_hex(&self) -> Option<String> {
         match &self.mode {
             PinMode::Pinned(expected) => Some(encode_hex_32(expected)),
-            PinMode::Tofu(captured) => captured
-                .lock()
-                .ok()
-                .and_then(|guard| (*guard).map(|bytes| encode_hex_32(&bytes))),
+            PinMode::Tofu(state) => {
+                let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.committed.map(|bytes| encode_hex_32(&bytes))
+            }
         }
     }
 
@@ -121,24 +122,69 @@ impl PinnedLanCertVerifier {
     pub fn last_mismatch(&self) -> Option<TlsPinMismatchRecord> {
         self.last_mismatch
             .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Clears any previously recorded certificate pin mismatch.
     pub fn clear_last_mismatch(&self) {
-        if let Ok(mut guard) = self.last_mismatch.lock() {
-            *guard = None;
-        }
+        let mut guard = self
+            .last_mismatch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = None;
     }
 
     fn record_mismatch(&self, expected: &[u8; 32], actual: &[u8; 32]) {
-        if let Ok(mut guard) = self.last_mismatch.lock() {
-            *guard = Some(TlsPinMismatchRecord {
-                expected: encode_hex_32(expected),
-                actual: encode_hex_32(actual),
-            });
+        let mut guard = self
+            .last_mismatch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(TlsPinMismatchRecord {
+            expected: encode_hex_32(expected),
+            actual: encode_hex_32(actual),
+        });
+    }
+
+    fn commit_tofu_if_matching(&self, cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
+        let PinMode::Tofu(state) = &self.mode else {
+            return Ok(());
+        };
+        let actual = sha256_bytes(cert.as_ref());
+        let mut guard = state.lock().map_err(|_| {
+            rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
+                VerifierFailure("TOFU certificate pin lock poisoned".to_owned()),
+            ))))
+        })?;
+
+        if let Some(existing) = guard.committed {
+            if !constant_time_eq_32(&existing, &actual) {
+                self.record_mismatch(&existing, &actual);
+                return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
+                    OtherError(Arc::new(VerifierFailure(format!(
+                        "TOFU-committed TLS certificate mismatch during signature check (expected {}, got {})",
+                        encode_hex_32(&existing),
+                        encode_hex_32(&actual)
+                    )))),
+                )));
+            }
+            return Ok(());
         }
+
+        if let Some(pending) = guard.pending
+            && constant_time_eq_32(&pending, &actual)
+        {
+            guard.committed = Some(pending);
+            guard.pending = None;
+            return Ok(());
+        }
+
+        Err(rustls::Error::InvalidCertificate(CertificateError::Other(
+            OtherError(Arc::new(VerifierFailure(
+                "handshake signature certificate did not match verified TOFU leaf certificate"
+                    .to_owned(),
+            ))),
+        )))
     }
 }
 
@@ -174,8 +220,8 @@ impl ServerCertVerifier for PinnedLanCertVerifier {
                 self.clear_last_mismatch();
                 Ok(ServerCertVerified::assertion())
             }
-            PinMode::Tofu(captured) => {
-                let mut guard = captured.lock().map_err(|_| {
+            PinMode::Tofu(state) => {
+                let mut guard = state.lock().map_err(|_| {
                     rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(
                         Arc::new(VerifierFailure(
                             "TOFU certificate pin lock poisoned".to_owned(),
@@ -183,7 +229,7 @@ impl ServerCertVerifier for PinnedLanCertVerifier {
                     )))
                 })?;
 
-                if let Some(existing) = *guard {
+                if let Some(existing) = guard.committed {
                     if !constant_time_eq_32(&existing, &actual) {
                         self.record_mismatch(&existing, &actual);
                         return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
@@ -195,7 +241,8 @@ impl ServerCertVerifier for PinnedLanCertVerifier {
                         )));
                     }
                 } else {
-                    *guard = Some(actual);
+                    // Stage candidate digest until TLS handshake signature proves private-key possession.
+                    guard.pending = Some(actual);
                 }
 
                 self.clear_last_mismatch();
@@ -210,12 +257,14 @@ impl ServerCertVerifier for PinnedLanCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
+        let valid = verify_tls12_signature(
             message,
             cert,
             dss,
             &self.provider.signature_verification_algorithms,
-        )
+        )?;
+        self.commit_tofu_if_matching(cert)?;
+        Ok(valid)
     }
 
     fn verify_tls13_signature(
@@ -224,12 +273,14 @@ impl ServerCertVerifier for PinnedLanCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
+        let valid = verify_tls13_signature(
             message,
             cert,
             dss,
             &self.provider.signature_verification_algorithms,
-        )
+        )?;
+        self.commit_tofu_if_matching(cert)?;
+        Ok(valid)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

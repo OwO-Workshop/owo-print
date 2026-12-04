@@ -412,7 +412,6 @@ dependencies = [
  "rcgen",
  "rumqttc",
  "rustls",
- "serde",
  "serde_json",
  "sha2",
  "tokio",

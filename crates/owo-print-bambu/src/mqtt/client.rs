@@ -15,7 +15,7 @@ use rumqttc::{
     AsyncClient, ConnectReturnCode, Event, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration,
     Transport,
 };
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -32,6 +32,12 @@ const MQTT_CHANNEL_CAPACITY: usize = 32;
 
 /// Maximum time to wait for initial TLS handshake + MQTT `CONNACK`.
 const INITIAL_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// Maximum valid MQTT 3.1.1 keep-alive interval in seconds (`u16::MAX`).
+const MAX_MQTT_KEEP_ALIVE_SECS: u64 = u16::MAX as u64;
+
+/// Process-wide monotonic counter producing unique MQTT client IDs across concurrent sessions.
+static CLIENT_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Typed asynchronous error observed by the background MQTT event loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,21 +70,43 @@ impl BambuMqttConfig {
         model: PrinterModel,
         tls_cert_sha256: Option<String>,
     ) -> Result<Self, PrintError> {
-        let serial = serial.into();
-        validate_printer_serial(&serial)?;
-        if let Some(ref pin) = tls_cert_sha256 {
-            let _ = parse_sha256_hex(pin)?;
-        }
-
-        Ok(Self {
+        let cfg = Self {
             addr,
-            serial,
+            serial: serial.into(),
             model,
             tls_cert_sha256,
             keep_alive_secs: MQTT_KEEP_ALIVE_SECS,
             initial_reconnect_backoff_ms: INITIAL_RECONNECT_BACKOFF_MS,
             max_reconnect_backoff_ms: MAX_RECONNECT_BACKOFF_MS,
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates all configuration fields up front (`PROG-075`).
+    pub fn validate(&self) -> Result<(), PrintError> {
+        validate_printer_serial(&self.serial)?;
+        if let Some(ref pin) = self.tls_cert_sha256 {
+            let _ = parse_sha256_hex(pin)?;
+        }
+        if self.keep_alive_secs == 0 || self.keep_alive_secs > MAX_MQTT_KEEP_ALIVE_SECS {
+            return Err(PrintError::ConfigError(format!(
+                "keep_alive_secs must be 1..={MAX_MQTT_KEEP_ALIVE_SECS} (got {})",
+                self.keep_alive_secs
+            )));
+        }
+        if self.initial_reconnect_backoff_ms == 0 {
+            return Err(PrintError::ConfigError(
+                "initial_reconnect_backoff_ms must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_reconnect_backoff_ms < self.initial_reconnect_backoff_ms {
+            return Err(PrintError::ConfigError(format!(
+                "max_reconnect_backoff_ms ({}) must be >= initial_reconnect_backoff_ms ({})",
+                self.max_reconnect_backoff_ms, self.initial_reconnect_backoff_ms
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -87,6 +115,13 @@ struct ActiveSession {
     verifier: Arc<PinnedLanCertVerifier>,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.shutdown_tx.send_replace(true);
+        self.task.abort();
+    }
 }
 
 /// Async LAN-only Bambu Lab MQTT TLS (`:8883`) client with reconnect backoff, auto-`pushall`,
@@ -99,6 +134,7 @@ pub struct BambuMqttClient {
     sequence_id: Arc<AtomicU64>,
     telemetry_tx: watch::Sender<Option<PrinterTelemetry>>,
     error_tx: watch::Sender<Option<MqttSessionError>>,
+    lifecycle_lock: AsyncMutex<()>,
     session: Mutex<Option<ActiveSession>>,
 }
 
@@ -118,11 +154,9 @@ impl BambuMqttClient {
         config: BambuMqttConfig,
         credentials: Arc<dyn CredentialStore>,
     ) -> Result<Self, PrintError> {
+        config.validate()?;
         let report_topic = report_topic(&config.serial)?;
         let request_topic = request_topic(&config.serial)?;
-        if let Some(ref pin) = config.tls_cert_sha256 {
-            let _ = parse_sha256_hex(pin)?;
-        }
 
         let (telemetry_tx, _) = watch::channel(None);
         let (error_tx, _) = watch::channel(None);
@@ -135,6 +169,7 @@ impl BambuMqttClient {
             sequence_id: Arc::new(AtomicU64::new(0)),
             telemetry_tx,
             error_tx,
+            lifecycle_lock: AsyncMutex::new(()),
             session: Mutex::new(None),
         })
     }
@@ -143,9 +178,20 @@ impl BambuMqttClient {
     /// authenticates with `bblp` + Keychain `AccessCode`, subscribes to `device/<serial>/report`,
     /// immediately publishes `pushall`, and spawns the background event loop.
     pub async fn connect(&self) -> Result<(), PrintError> {
-        if self.is_connected()? {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+
+        if self.has_live_session()? {
             return Ok(());
         }
+
+        // Clear any stale finished session or prior session errors before opening a fresh link.
+        {
+            let mut guard = self.session.lock().map_err(|_| {
+                PrintError::ProtocolError("MQTT client session lock poisoned".to_owned())
+            })?;
+            let _ = guard.take();
+        }
+        self.error_tx.send_replace(None);
 
         let access_code = self
             .credentials
@@ -162,16 +208,23 @@ impl BambuMqttClient {
         )?);
         let tls_config = build_lan_tls_config(Arc::clone(&verifier))?;
 
-        let client_id = format!("owo-print-{}", self.config.serial);
+        let session_nonce = CLIENT_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let client_id = format!(
+            "owo-print-{}-{}-{session_nonce}",
+            self.config.serial,
+            std::process::id()
+        );
         let mut mqtt_options = MqttOptions::new(
             client_id,
             self.config.addr.ip().to_string(),
             self.config.addr.port(),
         );
+        // `rumqttc::MqttOptions` retains an internal password copy for auto-reconnect;
+        // we immediately drop and zeroize our `AccessCode` wrapper after handoff.
         mqtt_options.set_credentials(BAMBU_MQTT_USERNAME, access_code.expose_secret());
         drop(access_code);
 
-        mqtt_options.set_keep_alive(Duration::from_secs(self.config.keep_alive_secs.max(1)));
+        mqtt_options.set_keep_alive(Duration::from_secs(self.config.keep_alive_secs));
         mqtt_options.set_max_packet_size(MQTT_MAX_PACKET_BYTES, MQTT_MAX_PACKET_BYTES);
         mqtt_options.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(
             tls_config,
@@ -204,11 +257,8 @@ impl BambuMqttClient {
             telemetry_tx: self.telemetry_tx.clone(),
             error_tx: self.error_tx.clone(),
             shutdown_rx,
-            initial_backoff_ms: self.config.initial_reconnect_backoff_ms.max(1),
-            max_backoff_ms: self
-                .config
-                .max_reconnect_backoff_ms
-                .max(self.config.initial_reconnect_backoff_ms.max(1)),
+            initial_backoff_ms: self.config.initial_reconnect_backoff_ms,
+            max_backoff_ms: self.config.max_reconnect_backoff_ms,
         });
 
         let mut guard = self.session.lock().map_err(|_| {
@@ -224,8 +274,11 @@ impl BambuMqttClient {
         Ok(())
     }
 
-    /// Cleanly disconnects from the LAN broker and terminates the background event loop.
+    /// Cleanly disconnects from the LAN broker, terminates the background event loop,
+    /// and clears cached telemetry so subsequent sessions fail closed until fresh `pushall`.
     pub async fn disconnect(&self) -> Result<(), PrintError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+
         let active = {
             let mut guard = self.session.lock().map_err(|_| {
                 PrintError::ProtocolError("MQTT client session lock poisoned".to_owned())
@@ -234,12 +287,14 @@ impl BambuMqttClient {
         };
 
         if let Some(session) = active {
+            // Best-effort non-blocking disconnect so a full request queue cannot hang teardown.
+            let _ = session.client.try_disconnect();
             session.shutdown_tx.send_replace(true);
-            let _ = session.client.disconnect().await;
             session.task.abort();
-            let _ = session.task.await;
+            drop(session);
         }
 
+        self.telemetry_tx.send_replace(None);
         Ok(())
     }
 
@@ -256,7 +311,7 @@ impl BambuMqttClient {
         self.error_tx.subscribe()
     }
 
-    /// Returns the verified or TOFU-captured lowercase SHA-256 certificate fingerprint hex.
+    /// Returns the verified or TOFU-committed lowercase SHA-256 certificate fingerprint hex.
     #[must_use]
     pub fn captured_tls_fingerprint(&self) -> Option<String> {
         let guard = self.session.lock().ok()?;
@@ -272,9 +327,13 @@ impl BambuMqttClient {
             let guard = self.session.lock().map_err(|_| {
                 PrintError::ProtocolError("MQTT client session lock poisoned".to_owned())
             })?;
-            guard.as_ref().map(|s| s.client.clone()).ok_or_else(|| {
-                PrintError::ProtocolError("MQTT client is not connected".to_owned())
-            })?
+            guard
+                .as_ref()
+                .filter(|s| !s.task.is_finished())
+                .map(|s| s.client.clone())
+                .ok_or_else(|| {
+                    PrintError::ProtocolError("MQTT client is not connected".to_owned())
+                })?
         };
 
         let current_telemetry = self.telemetry_tx.borrow().clone();
@@ -300,22 +359,11 @@ impl BambuMqttClient {
             .map_err(|err| PrintError::ProtocolError(format!("MQTT publish failed: {err}")))
     }
 
-    fn is_connected(&self) -> Result<bool, PrintError> {
+    fn has_live_session(&self) -> Result<bool, PrintError> {
         let guard = self.session.lock().map_err(|_| {
             PrintError::ProtocolError("MQTT client session lock poisoned".to_owned())
         })?;
-        Ok(guard.is_some())
-    }
-}
-
-impl Drop for BambuMqttClient {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.session.lock()
-            && let Some(session) = guard.take()
-        {
-            session.shutdown_tx.send_replace(true);
-            session.task.abort();
-        }
+        Ok(guard.as_ref().is_some_and(|s| !s.task.is_finished()))
     }
 }
 
@@ -406,8 +454,8 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
             }
 
             let poll_result = tokio::select! {
-                _ = ctx.shutdown_rx.changed() => {
-                    if *ctx.shutdown_rx.borrow() {
+                res = ctx.shutdown_rx.changed() => {
+                    if res.is_err() || *ctx.shutdown_rx.borrow() {
                         break;
                     }
                     continue;
@@ -419,20 +467,29 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
                 Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                     backoff_ms = ctx.initial_backoff_ms;
                     if ack.code == ConnectReturnCode::Success {
-                        if let Err(err) = subscribe_and_pushall(
-                            &ctx.client,
-                            &ctx.report_topic,
-                            &ctx.request_topic,
-                            &ctx.sequence_id,
-                            &ctx.model,
-                        )
-                        .await
-                        {
-                            ctx.error_tx
-                                .send_replace(Some(MqttSessionError::ProtocolError(
+                        // Spawn resubscribe + pushall off the poll task so a full 32-slot
+                        // command channel can drain while reconnect setup enqueues packets.
+                        let client = ctx.client.clone();
+                        let report_topic = ctx.report_topic.clone();
+                        let request_topic = ctx.request_topic.clone();
+                        let sequence_id = Arc::clone(&ctx.sequence_id);
+                        let model = ctx.model.clone();
+                        let error_tx = ctx.error_tx.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = subscribe_and_pushall(
+                                &client,
+                                &report_topic,
+                                &request_topic,
+                                &sequence_id,
+                                &model,
+                            )
+                            .await
+                            {
+                                error_tx.send_replace(Some(MqttSessionError::ProtocolError(
                                     err.to_string(),
                                 )));
-                        }
+                            }
+                        });
                     } else {
                         ctx.error_tx
                             .send_replace(Some(MqttSessionError::ProtocolError(format!(
@@ -482,11 +539,12 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
                         ))));
 
                     let delay = Duration::from_millis(backoff_ms);
+                    // Clamping intentional: exponential backoff is capped at `max_backoff_ms`.
                     backoff_ms = backoff_ms.saturating_mul(2).min(ctx.max_backoff_ms);
 
                     tokio::select! {
-                        _ = ctx.shutdown_rx.changed() => {
-                            if *ctx.shutdown_rx.borrow() {
+                        res = ctx.shutdown_rx.changed() => {
+                            if res.is_err() || *ctx.shutdown_rx.borrow() {
                                 break;
                             }
                         }
@@ -499,5 +557,6 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
 }
 
 fn next_sequence_id(counter: &AtomicU64) -> u64 {
+    // Clamping intentional: monotonic wire sequence_id saturates at u64::MAX rather than wrapping.
     counter.fetch_add(1, Ordering::Relaxed).saturating_add(1)
 }
