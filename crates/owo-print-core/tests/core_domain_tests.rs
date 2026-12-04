@@ -84,7 +84,6 @@ fn lan_guard_strict_accepts_all_rfc1918_and_link_local_cidr_boundaries() -> Resu
         let ip = guard.parse_ip(raw)?;
         assert_eq!(ip.to_string(), raw);
 
-        // Both-sides port boundary: 1 and 65535 pass; 0 rejected.
         let min_port_sock = guard.socket_addr(ip, 1)?;
         assert_eq!(min_port_sock.port(), 1);
         let max_port_sock = min_port_sock.with_port(65535)?;
@@ -253,7 +252,6 @@ fn lan_guard_test_loopback_allows_ipv4_loopback_only_and_still_rejects_everythin
 fn access_code_boundaries_redaction_and_bambu_format() -> Result<(), PrintError> {
     assert_eq!(DEFAULT_KEYCHAIN_SERVICE, "dev.constdecimalserrno.owo-print");
 
-    // Length boundaries: 1 and 32 accepted; 0 and 33 rejected.
     let one_char = AccessCode::parse("!")?;
     assert_eq!(one_char.expose_secret(), "!");
     assert!(!one_char.is_bambu_lan_format());
@@ -263,7 +261,6 @@ fn access_code_boundaries_redaction_and_bambu_format() -> Result<(), PrintError>
     let max_code = AccessCode::parse(&max_len_str)?;
     assert_eq!(max_code.expose_secret(), max_len_str);
 
-    // Byte boundaries: 0x21 ('!') and 0x7E ('~') pass; 0x20 (' ') and 0x7F (DEL) fail.
     let min_ascii = AccessCode::parse("\x21")?;
     assert_eq!(min_ascii.expose_secret(), "!");
     let max_ascii = AccessCode::parse("\x7E")?;
@@ -333,7 +330,6 @@ fn in_memory_credential_store_crud_and_serial_boundaries() -> Result<(), PrintEr
     store.delete_access_code(serial)?;
     assert!(store.get_access_code(serial)?.is_none());
 
-    // Serial boundaries: 4 and 64 pass; 3 and 65 fail.
     let min_serial = "A".repeat(MIN_PRINTER_SERIAL_LEN);
     let max_serial = "B".repeat(MAX_PRINTER_SERIAL_LEN);
     validate_printer_serial(&min_serial)?;
@@ -402,7 +398,6 @@ camera_mode = "rtsps322"
     let reparsed = FleetConfig::from_toml(&serialized)?;
     assert_eq!(parsed, reparsed);
 
-    // Oversized TOML input fails closed before parsing.
     let oversized = " ".repeat(MAX_CONFIG_TOML_BYTES + 1);
     match FleetConfig::from_toml(&oversized) {
         Err(PrintError::ConfigError(msg)) => assert!(msg.contains("exceeds maximum size")),
@@ -439,7 +434,6 @@ lan_ip = "192.168.1.50"
         }
     }
 
-    // Public IP in TOML fails closed.
     let public_ip_toml = r#"
 [[printers]]
 id = "h2c"
@@ -457,7 +451,6 @@ lan_ip = "8.8.8.8"
         }
     }
 
-    // Duplicate printer IDs fail closed.
     let dup_id_toml = r#"
 [[printers]]
 id = "h2c"
@@ -482,7 +475,6 @@ lan_ip = "192.168.1.51"
         }
     }
 
-    // Duplicate printer serials fail closed.
     let dup_serial_toml = r#"
 [[printers]]
 id = "h2c-1"
@@ -507,7 +499,6 @@ lan_ip = "192.168.1.51"
         }
     }
 
-    // Missing default_printer target fails closed.
     let bad_default = r#"
 default_printer = "missing-id"
 
@@ -527,7 +518,6 @@ lan_ip = "192.168.1.50"
         }
     }
 
-    // Invalid TLS pin length fails closed.
     let bad_pin = r#"
 [[printers]]
 id = "h2c"
@@ -546,7 +536,6 @@ tls_cert_sha256 = "deadbeef"
         }
     }
 
-    // Short serial (< 4 chars) fails closed.
     let bad_serial = r#"
 [[printers]]
 id = "h2c"
@@ -564,7 +553,6 @@ lan_ip = "192.168.1.50"
         }
     }
 
-    // Programmatic validation rejects empty name and empty Unknown model.
     let empty_name = FleetConfig {
         default_printer: None,
         printers: vec![PrinterProfile {
@@ -648,7 +636,6 @@ fn domain_helpers_and_ams_mapping_validation() -> Result<(), PrintError> {
     assert_eq!(SpeedProfile::from_bambu_level(0), None);
     assert_eq!(SpeedProfile::from_bambu_level(5), None);
 
-    // AmsSlotRef legacy index boundaries.
     assert_eq!(
         AmsSlotRef {
             ams_id: 62,
@@ -762,7 +749,6 @@ fn domain_helpers_and_ams_mapping_validation() -> Result<(), PrintError> {
         Err(PrintError::InvalidAmsMapping(_))
     ));
 
-    // CameraFrameFormat includes Rgba.
     assert_ne!(CameraFrameFormat::Jpeg, CameraFrameFormat::Rgba);
 
     Ok(())
@@ -880,7 +866,6 @@ fn full_h2c_telemetry_and_domain_serde_roundtrip() -> Result<(), Box<dyn std::er
     let cmd_back: PrinterCommand = toml::from_str(&cmd_toml)?;
     assert_eq!(cmd_back, cmd);
 
-    // PrinterModel empty/whitespace deserialization fails closed.
     #[derive(serde::Deserialize)]
     struct ModelWrap {
         #[allow(dead_code)]
