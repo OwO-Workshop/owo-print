@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-description = "LAN-only Bambu Lab H2C/H2D/X1/P1/A1 MQTT TLS (:8883) client and pinned TLS verifier for OwO Print"
+description = "LAN-only Bambu Lab H2C/H2D/X1/P1/A1 MQTT (:8883), Implicit FTPS (:990), and local camera (:322/:6000) transports for OwO Print"
 
 [lints]
 workspace = true
@@ -17,10 +17,11 @@ rumqttc.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 owo-print-core = { workspace = true, features = ["test-loopback"] }
 rcgen.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-rustls.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
