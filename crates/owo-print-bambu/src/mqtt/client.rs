@@ -42,8 +42,16 @@ static CLIENT_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Typed asynchronous error observed by the background MQTT event loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MqttSessionError {
+    /// Printer rejected an unsigned LAN MQTT command because Developer Mode is disabled.
     DeveloperModeRequired(String),
-    TlsPinMismatch { expected: String, actual: String },
+    /// Server leaf certificate SHA-256 digest diverged from the configured or TOFU-committed pin.
+    TlsPinMismatch {
+        /// Expected lowercase 64-character SHA-256 hex fingerprint.
+        expected: String,
+        /// Presented leaf certificate lowercase 64-character SHA-256 hex fingerprint.
+        actual: String,
+    },
+    /// Transport, framing, or broker protocol error observed by the background event loop.
     ProtocolError(String),
 }
 
@@ -53,12 +61,19 @@ pub enum MqttSessionError {
 /// is impossible by construction.
 #[derive(Debug, Clone)]
 pub struct BambuMqttConfig {
+    /// Validated LAN-only printer socket address (typically port 8883).
     pub addr: LanSocketAddr,
+    /// Printer hardware serial number used for MQTT topic routing and credential lookup.
     pub serial: String,
+    /// Target printer model controlling `ams_mapping2` emission and command formatting.
     pub model: PrinterModel,
+    /// Optional 64-character hex SHA-256 leaf-certificate pin; `None` enables TOFU capture.
     pub tls_cert_sha256: Option<String>,
+    /// MQTT 3.1.1 keep-alive interval in seconds (`1..=u16::MAX`).
     pub keep_alive_secs: u64,
+    /// Initial reconnect backoff delay in milliseconds (`>= 1`).
     pub initial_reconnect_backoff_ms: u64,
+    /// Upper bound for exponential reconnect backoff in milliseconds (`>= initial_reconnect_backoff_ms`).
     pub max_reconnect_backoff_ms: u64,
 }
 
@@ -184,7 +199,6 @@ impl BambuMqttClient {
             return Ok(());
         }
 
-        // Clear any stale finished session or prior session errors before opening a fresh link.
         {
             let mut guard = self.session.lock().map_err(|_| {
                 PrintError::ProtocolError("MQTT client session lock poisoned".to_owned())
@@ -235,7 +249,6 @@ impl BambuMqttClient {
         // Perform initial handshake synchronously so TLS pin mismatches and auth errors fail fast.
         await_initial_connack(&mut eventloop, &verifier).await?;
 
-        // Subscribe to report topic and immediately trigger full state push (`pushall`).
         subscribe_and_pushall(
             &client,
             &self.report_topic,
