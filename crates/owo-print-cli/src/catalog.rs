@@ -97,7 +97,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
         ),
         tool(
             "owo_print_list_files",
-            "List printable .3mf / .gcode.3mf files on printer storage over LAN FTPS.",
+            "List printable .3mf / .gcode.3mf files on printer storage over LAN FTPS (.gcode in Moonraker's gcodes root on Klipper).",
             printer_only(),
             true,
         ),
@@ -153,7 +153,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
         ),
         tool(
             "owo_print_upload_and_start_print",
-            "Validate a local .gcode.3mf and stage a pre-print Micro-Approval Card; uploads and starts only after a human approves. Refused while the printer's build plate is locked by the queue.",
+            "Validate a local .gcode.3mf (a plain .gcode on a klipper-moonraker printer) and stage a pre-print Micro-Approval Card; uploads and starts only after a human approves. Refused while the printer's build plate is locked by the queue.",
             schema(
                 json!({
                     "printer_id": printer_id(),

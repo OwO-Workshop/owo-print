@@ -6,9 +6,10 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use owo_print_core::{
@@ -20,21 +21,29 @@ use owo_print_core::{
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config};
-use crate::transport::map_tls_error;
+use crate::transport::{encode_hex_lower, map_tls_error};
 
 /// Moonraker's default `[server] ssl_port`. The print schema has no Moonraker port field.
 pub const MOONRAKER_TLS_PORT: u16 = 7130;
 
 /// Largest Moonraker response accepted, headers included.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Largest `.gcode` uploaded; the same cap as the staged copy of a sliced archive.
+pub const MAX_GCODE_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Longest remote `.gcode` name, matching the staging name rule.
+const MAX_GCODE_NAME_BYTES: usize = 128;
 
 /// Bound on connect, handshake and sending a request, and on a telemetry poll's answer.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -150,6 +159,7 @@ impl MoonrakerBackend {
                 | PrinterCommand::SetBedTemp { .. }
                 | PrinterCommand::SetNozzleTemp { .. }
                 | PrinterCommand::SendGcodeLine { .. }
+                | PrinterCommand::StartProjectFile(_)
         )
     }
 
@@ -211,34 +221,55 @@ impl Inner {
             self.addr,
             body.len()
         );
-        let timed_out = |what: &str| {
-            PrintError::ProtocolError(format!("Moonraker {what} at {} timed out", self.addr))
-        };
-
         let send = async {
-            let tcp = TcpStream::connect(self.addr.to_socket_addr()).await?;
-            let name = ServerName::IpAddress(IpAddr::V4(self.addr.ip().addr()).into());
-            let mut tls = TlsConnector::from(Arc::clone(&self.tls))
-                .connect(name, tcp)
-                .await
-                .map_err(|err| map_tls_error(&self.verifier, "Moonraker TLS handshake", err))?;
-            tls.write_all(head.as_bytes()).await?;
-            // The key goes straight from the zeroizing AccessCode to the TLS writer, never into
-            // a growable buffer whose freed copies would keep it.
-            if let Some(key) = key {
-                tls.write_all(b"X-Api-Key: ").await?;
-                tls.write_all(key.expose_secret().as_bytes()).await?;
-                tls.write_all(b"\r\n").await?;
-            }
-            tls.write_all(b"\r\n").await?;
+            let mut tls = self.open(&head, key).await?;
             tls.write_all(body.as_bytes()).await?;
             tls.flush().await?;
             Ok::<_, PrintError>(tls)
         };
         let mut tls = timeout(IO_TIMEOUT, send)
             .await
-            .map_err(|_| timed_out("connect or send"))??;
-        timeout(wait, read_response(&mut tls)).await.map_err(|_| {
+            .map_err(|_| self.timed_out("connect or send"))??;
+        let mut json = self.answer(&mut tls, method, path, wait).await?;
+        json.get_mut("result")
+            .map(Value::take)
+            .ok_or_else(|| PrintError::ProtocolError("Moonraker response: no result field".into()))
+    }
+
+    /// Connects through the pinned verifier and writes `head` plus the optional `X-Api-Key`
+    /// and the blank line that ends the headers; the caller sends the body.
+    async fn open(
+        &self,
+        head: &str,
+        key: Option<&AccessCode>,
+    ) -> Result<TlsStream<TcpStream>, PrintError> {
+        let tcp = TcpStream::connect(self.addr.to_socket_addr()).await?;
+        let name = ServerName::IpAddress(IpAddr::V4(self.addr.ip().addr()).into());
+        let mut tls = TlsConnector::from(Arc::clone(&self.tls))
+            .connect(name, tcp)
+            .await
+            .map_err(|err| map_tls_error(&self.verifier, "Moonraker TLS handshake", err))?;
+        tls.write_all(head.as_bytes()).await?;
+        // The key goes straight from the zeroizing AccessCode to the TLS writer, never into
+        // a growable buffer whose freed copies would keep it.
+        if let Some(key) = key {
+            tls.write_all(b"X-Api-Key: ").await?;
+            tls.write_all(key.expose_secret().as_bytes()).await?;
+            tls.write_all(b"\r\n").await?;
+        }
+        tls.write_all(b"\r\n").await?;
+        Ok(tls)
+    }
+
+    /// Waits up to `wait` for the full JSON answer to a request already sent.
+    async fn answer(
+        &self,
+        tls: &mut TlsStream<TcpStream>,
+        method: &str,
+        path: &str,
+        wait: Duration,
+    ) -> Result<Value, PrintError> {
+        timeout(wait, read_response(tls)).await.map_err(|_| {
             PrintError::ProtocolError(format!(
                 "{method} {path} was sent to Moonraker at {} but got no answer within {} s; \
                  its outcome is unknown, check the printer before retrying",
@@ -247,6 +278,150 @@ impl Inner {
             ))
         })?
     }
+
+    /// The error for a connect or send step that ran past `IO_TIMEOUT`.
+    fn timed_out(&self, what: &str) -> PrintError {
+        PrintError::ProtocolError(format!("Moonraker {what} at {} timed out", self.addr))
+    }
+
+    /// Streams `local` to `POST /server/files/upload` as `multipart/form-data` into the
+    /// `gcodes` root under `name`, with a trailing `checksum` field so Moonraker rejects bytes
+    /// that differ from what was sent. Returns the SHA-256 of the bytes sent.
+    ///
+    /// Fails before any socket opens on a bad name or local file; fails if the file grows or
+    /// shrinks mid-upload, or Moonraker answers anything but the file it stored in `gcodes`.
+    async fn upload(
+        &self,
+        local: &Path,
+        name: &str,
+        on_progress: &ProgressCallback,
+    ) -> Result<UploadedProjectFile, PrintError> {
+        let name = gcode_name(name)?;
+        let (file, size) = open_gcode(local)?;
+        let key = self.key()?;
+        // The checksum below catches a boundary collision: Moonraker would store a cut file.
+        let boundary = format!(
+            "owo-print-{:x}-{:x}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+            std::process::id()
+        );
+        let preamble = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\ngcodes\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        );
+        let trailer = |checksum: &str| {
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"checksum\"\r\n\r\n\
+                 {checksum}\r\n--{boundary}--\r\n"
+            )
+        };
+        let length = preamble.len() as u64 + size + trailer(&"0".repeat(64)).len() as u64;
+        let path = "/server/files/upload";
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\
+             Content-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {length}\r\n",
+            self.addr
+        );
+        let mut tls = timeout(IO_TIMEOUT, async {
+            let mut tls = self.open(&head, key.as_ref()).await?;
+            tls.write_all(preamble.as_bytes()).await?;
+            Ok::<_, PrintError>(tls)
+        })
+        .await
+        .map_err(|_| self.timed_out("connect or send"))??;
+
+        let mut file = tokio::fs::File::from_std(file);
+        let mut hasher = Sha256::new();
+        let mut sent = 0u64;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            sent += n as u64;
+            if sent > size {
+                break;
+            }
+            let bytes = chunk.get(..n).unwrap_or_default();
+            hasher.update(bytes);
+            timeout(IO_TIMEOUT, tls.write_all(bytes))
+                .await
+                .map_err(|_| self.timed_out("upload"))??;
+            on_progress(sent, size);
+        }
+        if sent != size {
+            return Err(PrintError::ProtocolError(format!(
+                "{} changed size during the upload; nothing was stored",
+                local.display()
+            )));
+        }
+        let sha256_hex = encode_hex_lower(&hasher.finalize());
+        timeout(IO_TIMEOUT, async {
+            tls.write_all(trailer(&sha256_hex).as_bytes()).await?;
+            tls.flush().await
+        })
+        .await
+        .map_err(|_| self.timed_out("upload"))??;
+
+        let reply = self.answer(&mut tls, "POST", path, COMMAND_TIMEOUT).await?;
+        let item = &reply["item"];
+        if item["root"] != "gcodes" || item["path"] != name {
+            return Err(PrintError::ProtocolError(format!(
+                "Moonraker stored the upload as {} in {}, not {name} in gcodes",
+                item["path"], item["root"]
+            )));
+        }
+        Ok(UploadedProjectFile {
+            remote_path: name.to_owned(),
+            project_url: format!("gcodes/{name}"),
+            bytes_written: size,
+            sha256_hex,
+        })
+    }
+}
+
+/// A remote `.gcode` name: `[A-Za-z0-9._-]`, not hidden, at most 128 bytes, no directory.
+fn gcode_name(name: &str) -> Result<&str, PrintError> {
+    let ok = name.len() <= MAX_GCODE_NAME_BYTES
+        && name.len() > ".gcode".len()
+        && name.ends_with(".gcode")
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if ok {
+        Ok(name)
+    } else {
+        Err(PrintError::ProtocolError(format!(
+            "Moonraker file name must be a .gcode of [A-Za-z0-9._-] (max {MAX_GCODE_NAME_BYTES} bytes)"
+        )))
+    }
+}
+
+/// Opens `path` once as a regular, non-symlink file of at most [`MAX_GCODE_UPLOAD_BYTES`],
+/// checking the opened fd is the file that was stat'ed; returns it and its size.
+fn open_gcode(path: &Path) -> Result<(std::fs::File, u64), PrintError> {
+    let refuse = |why: &str| PrintError::ProtocolError(format!("local .gcode {why}"));
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(refuse("path must not contain '..'"));
+    }
+    let linked = std::fs::symlink_metadata(path).map_err(|err| refuse(&err.to_string()))?;
+    if !linked.file_type().is_file() {
+        return Err(refuse("must be a regular non-symlink file"));
+    }
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.dev() != linked.dev() || opened.ino() != linked.ino() {
+        return Err(refuse("changed while opening"));
+    }
+    if opened.len() > MAX_GCODE_UPLOAD_BYTES {
+        return Err(refuse("is larger than 512 MiB"));
+    }
+    Ok((file, opened.len()))
 }
 
 /// Reads until one full `Content-Length` response is buffered; a close before that fails.
@@ -274,8 +449,9 @@ async fn read_response<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// Parses a buffered HTTP/1.1 response: `Ok(None)` while incomplete, the JSON `result` on a
-/// complete `200`, an error otherwise. Chunked or unframed bodies are refused.
+/// Parses a buffered HTTP/1.1 response: `Ok(None)` while incomplete, the JSON body on a
+/// complete `200` or `201` (an upload), an error otherwise. Chunked or unframed bodies are
+/// refused.
 fn parse_response(buf: &[u8]) -> Result<Option<Value>, PrintError> {
     let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Ok(None);
@@ -315,17 +491,14 @@ fn parse_response(buf: &[u8]) -> Result<Option<Value>, PrintError> {
     if buf.len() < body_start.saturating_add(length) {
         return Ok(None);
     }
-    if status != 200 {
+    if !matches!(status, 200 | 201) {
         return Err(PrintError::ProtocolError(format!(
             "Moonraker answered HTTP {status}"
         )));
     }
-    let mut json: Value = serde_json::from_slice(&buf[body_start..body_start + length])
-        .map_err(|_| bad("body is not JSON"))?;
-    match json.get_mut("result") {
-        Some(result) => Ok(Some(result.take())),
-        None => Err(bad("no result field")),
-    }
+    serde_json::from_slice(&buf[body_start..body_start + length])
+        .map(Some)
+        .map_err(|_| bad("body is not JSON"))
 }
 
 /// Maps a Moonraker `status` object (`webhooks`, `print_stats`, `heater_bed`, `extruder`,
@@ -509,23 +682,39 @@ impl PrinterBackend for MoonrakerBackend {
                 let line = gcode_line(&gcode, allow_while_running, current.as_ref())?;
                 self.inner.script(line).await
             }
-            PrinterCommand::StartProjectFile(_) => Err(not_implemented(
-                "starting a print (OwO-Workshop/owo-print#81)",
-            )),
+            PrinterCommand::StartProjectFile(req) => {
+                if req.use_ams || req.ams_mapping.is_some() {
+                    return Err(PrintError::ProtocolError(
+                        "klipper-moonraker printers have no AMS mapping".to_owned(),
+                    ));
+                }
+                let name = gcode_name(&req.file)?;
+                self.inner
+                    .post(&format!("/printer/print/start?filename={name}"), None)
+                    .await
+            }
             PrinterCommand::SetChamberTemp { .. } => Err(not_implemented("chamber temperature")),
             PrinterCommand::SetLight { .. } => Err(not_implemented("lights")),
             PrinterCommand::SetSpeedProfile(_) => Err(not_implemented("speed profiles")),
         }
     }
 
-    /// Always `NotImplemented` until #81; staging refuses uploads for Klipper first.
+    /// Uploads a plain `.gcode` (despite the trait's name) into Moonraker's `gcodes` root;
+    /// `target.remote_dir` must be `None`. Opens its own session; needs no `connect`.
     async fn upload_3mf(
         &self,
-        _local_path: &Path,
-        _target: UploadTarget,
-        _on_progress: ProgressCallback,
+        local_path: &Path,
+        target: UploadTarget,
+        on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
-        Err(not_implemented("file upload (OwO-Workshop/owo-print#81)"))
+        if target.remote_dir.is_some() {
+            return Err(PrintError::ProtocolError(
+                "Moonraker uploads go to the gcodes root; remote_dir must be unset".to_owned(),
+            ));
+        }
+        self.inner
+            .upload(local_path, &target.remote_filename, &on_progress)
+            .await
     }
 
     /// Always `NotImplemented` until #82.
@@ -533,9 +722,27 @@ impl PrinterBackend for MoonrakerBackend {
         Err(not_implemented("camera (OwO-Workshop/owo-print#82)"))
     }
 
-    /// Always `NotImplemented` until #81.
+    /// Paths in Moonraker's `gcodes` root, sorted.
     async fn list_files(&self) -> Result<Vec<String>, PrintError> {
-        Err(not_implemented("file listing (OwO-Workshop/owo-print#81)"))
+        let key = self.inner.key()?;
+        let listing = self
+            .inner
+            .request(
+                key.as_ref(),
+                "GET",
+                "/server/files/list?root=gcodes",
+                None,
+                IO_TIMEOUT,
+            )
+            .await?;
+        let mut names: Vec<String> = listing
+            .as_array()
+            .ok_or_else(|| PrintError::ProtocolError("Moonraker file list is not an array".into()))?
+            .iter()
+            .filter_map(|f| f["path"].as_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        Ok(names)
     }
 }
 
@@ -564,7 +771,9 @@ mod tests {
         );
         assert_eq!(parse_response(&full[..10])?, None);
         assert_eq!(parse_response(&full[..full.len() - 1])?, None);
-        assert_eq!(parse_response(&full)?, Some(json!("ok")));
+        assert_eq!(parse_response(&full)?, Some(json!({ "result": "ok" })));
+        let created = response("HTTP/1.1 201 Created\r\nContent-Length: 2", "{}");
+        assert_eq!(parse_response(&created)?, Some(json!({})));
         Ok(())
     }
 
@@ -578,7 +787,7 @@ mod tests {
                 "{}",
             ),
             response("HTTP/1.1 401 Unauthorized\r\nContent-Length: 2", "{}"),
-            response("HTTP/1.1 200 OK\r\nContent-Length: 2", "{}"),
+            response("HTTP/1.1 204 No Content\r\nContent-Length: 2", "{}"),
             response("HTTP/1.1 200 OK\r\nContent-Length: 3", "nop"),
             response("ICY 200 OK\r\nContent-Length: 2", "{}"),
             response("HTTP/1.1 200 OK\r\nContent-Length: +2", "{}"),

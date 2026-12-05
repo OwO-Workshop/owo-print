@@ -647,23 +647,31 @@ impl PrintService {
         }))
     }
 
-    /// Freezes a private copy of the `.gcode.3mf`, validates it, and stages an upload+start card
-    /// with a bed snapshot.
+    /// Freezes a private copy of the `.gcode.3mf` (a plain `.gcode` on a `klipper-moonraker`
+    /// printer), validates it, and stages an upload+start card with a bed snapshot.
     ///
     /// The copy is deleted when validation rejects it; the source file is never touched.
     /// Checks no plate gate; callers do.
     pub(crate) fn upload_and_start(&self, args: StartArgs) -> ToolResult {
         let profile = self.printer(&args.printer_id)?;
+        let klipper = profile.backend == PrinterBackendKind::KlipperMoonraker;
         let source = self.input_file("file_path", &args.file_path)?;
         let file_name = source
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_owned();
-        artifact_name("file_path", &file_name)?;
+        let extension = if klipper { ".gcode" } else { ".gcode.3mf" };
+        named_file("file_path", &file_name, extension)?;
+        let klipper_start = klipper
+            .then(|| klipper_start(profile, &file_name, &args))
+            .transpose()?;
 
         let staged = self.copy_for_upload(&source, &file_name)?;
-        let validated = self.validate_upload(profile, &staged.local_path, &file_name, args);
+        let validated = match klipper_start {
+            Some(ok) => Ok(ok),
+            None => self.validate_upload(profile, &staged.local_path, &file_name, args),
+        };
         let (request, summary) = match validated {
             Ok(ok) => ok,
             Err(err) => {
@@ -882,8 +890,8 @@ impl PrintService {
     /// `action`.
     ///
     /// Fails for an unknown printer, and stages nothing for a `klipper-moonraker` printer when
-    /// the card carries an upload or a command [`MoonrakerBackend::supports`] rejects (the
-    /// upload copy is deleted), so no card is approved only to fail at dispatch.
+    /// the card carries a command [`MoonrakerBackend::supports`] rejects (any upload copy is
+    /// deleted), so no card is approved only to fail at dispatch.
     ///
     /// A required snapshot that fails on a start or resume stages nothing under
     /// `[safety].require_live_bed_frame` (the start's frozen copy is deleted); otherwise the
@@ -892,7 +900,7 @@ impl PrintService {
     pub(crate) fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
         let profile = self.printer(action.printer_id.as_str())?;
         if profile.backend == PrinterBackendKind::KlipperMoonraker
-            && (action.upload.is_some() || !action.commands.iter().all(MoonrakerBackend::supports))
+            && !action.commands.iter().all(MoonrakerBackend::supports)
         {
             if let Some(upload) = &action.upload
                 && let Err(rm) = fs::remove_file(&upload.local_path)
@@ -900,8 +908,7 @@ impl PrintService {
                 eprintln!("owo-printd: could not remove refused upload copy: {rm}");
             }
             return Err(format!(
-                "{} is not supported on klipper-moonraker printers yet \
-                 (OwO-Workshop/owo-print#81); nothing was staged",
+                "{} is not supported on klipper-moonraker printers; nothing was staged",
                 action.tool
             ));
         }
@@ -1042,11 +1049,50 @@ pub(crate) fn action(
     }
 }
 
+/// The start request and card summary for a `klipper-moonraker` printer.
+///
+/// A plain `.gcode` has one plate and Moonraker has no AMS, timelapse or leveling switch, so
+/// asking for any of them is refused rather than silently dropped.
+fn klipper_start(
+    profile: &PrinterProfile,
+    file: &str,
+    args: &StartArgs,
+) -> Result<(ProjectFileRequest, String), String> {
+    let bambu_only = args.plate_index.is_some_and(|p| p != 1)
+        || args.ams_mapping.is_some()
+        || [args.use_ams, args.timelapse, args.bed_leveling].contains(&Some(true));
+    if bambu_only {
+        return Err(
+            "klipper-moonraker printers print a plain .gcode: plate_index must be 1, and \
+             ams_mapping, use_ams, timelapse and bed_leveling are not supported"
+                .to_owned(),
+        );
+    }
+    let request = ProjectFileRequest {
+        file: file.to_owned(),
+        plate_index: 1,
+        use_ams: false,
+        ams_mapping: None,
+        bed_leveling: false,
+        flow_calibration: false,
+        vibration_calibration: false,
+        layer_inspect: false,
+        timelapse: false,
+    };
+    let summary = format!("Upload {file} and start it on {} (Klipper)", profile.id);
+    Ok((request, summary))
+}
+
 /// Requires a `.gcode.3mf` name of `[A-Za-z0-9._-]`, not hidden, at most 128 bytes.
 pub(crate) fn artifact_name(field: &str, name: &str) -> Result<(), String> {
+    named_file(field, name, ".gcode.3mf")
+}
+
+/// Requires a name ending in `extension`, of `[A-Za-z0-9._-]`, not hidden, at most 128 bytes.
+fn named_file(field: &str, name: &str, extension: &str) -> Result<(), String> {
     let ok = name.len() <= MAX_ARTIFACT_NAME_BYTES
-        && name.len() > ".gcode.3mf".len()
-        && name.ends_with(".gcode.3mf")
+        && name.len() > extension.len()
+        && name.ends_with(extension)
         && !name.starts_with('.')
         && name
             .bytes()
@@ -1055,7 +1101,7 @@ pub(crate) fn artifact_name(field: &str, name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{field} must name a .gcode.3mf file using only [A-Za-z0-9._-] (max {MAX_ARTIFACT_NAME_BYTES} bytes)"
+            "{field} must name a {extension} file using only [A-Za-z0-9._-] (max {MAX_ARTIFACT_NAME_BYTES} bytes)"
         ))
     }
 }
@@ -1251,7 +1297,7 @@ struct SlotArg {
 pub(crate) struct StartArgs {
     /// Fleet profile id.
     printer_id: String,
-    /// Absolute `.gcode.3mf` path inside the home root.
+    /// Absolute `.gcode.3mf` path inside the home root; a plain `.gcode` for Klipper.
     file_path: String,
     /// Plate to print; defaults to 1.
     plate_index: Option<u32>,
