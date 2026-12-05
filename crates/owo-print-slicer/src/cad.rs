@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::discovery::has_control_or_nul;
 use crate::error::PlateError;
 
-/// Maximum accepted size of a CAD manifest.
+/// Maximum accepted size of a CAD manifest; real owo-hardware manifests are a few KiB, so
+/// 1 MiB only bounds memory against a hostile file.
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Printable volume `[x, y, z]` in millimeters for a model; `None` when unknown (fit fails closed).
@@ -183,7 +184,7 @@ pub(crate) fn read_capped_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, P
         max_bytes,
     };
     let mut bytes = Vec::new();
-    // Capped on the read itself, so a file that grows after the check above still fails.
+    // One byte past the cap is read, so an oversized file is detected instead of truncated.
     fs::File::open(path)
         .and_then(|f| f.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes))
         .map_err(io_at(path))?;
@@ -258,6 +259,11 @@ fn resolve_direct(path: &Path, kind: CadKind) -> Result<ResolvedPart, PlateError
 
 impl CadInput {
     /// Resolves this input to a validated, canonical model path.
+    ///
+    /// A direct file keeps its stem as part number and has no envelope. A manifest part takes
+    /// its STEP (else STL) relpath under the manifest dir, its envelope, and an STL fallback
+    /// when one exists. Fails with `UnsupportedExtension`, `UnsafePath`, `PartNotFound`,
+    /// `ManifestParse`, `FileTooLarge` or `Io`.
     pub fn resolve(&self) -> Result<ResolvedPart, PlateError> {
         match self {
             Self::StepFile(path) => resolve_direct(path, CadKind::Step),
@@ -308,6 +314,9 @@ impl CadInput {
 }
 
 /// Checks a part envelope against the build volume axis by axis (exported orientation is kept).
+///
+/// Fails with `InvalidDimensions` on a non-finite or negative value, or `ExceedsBuildVolume`
+/// when any axis is larger.
 pub fn check_build_volume(
     part: &str,
     envelope_mm: [f64; 3],

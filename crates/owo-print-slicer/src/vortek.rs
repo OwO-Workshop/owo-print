@@ -26,10 +26,12 @@ const MAX_FILAMENT_SLOT: u32 = 254;
 /// Highest H2C rack dock index (docks are `1..=6`).
 const H2C_MAX_RACK_INDEX: u8 = 6;
 
-/// Abrasive filament families that require a hardened steel nozzle.
+/// Abrasive filament families that require a hardened steel nozzle, as #7 lists them;
+/// `is_abrasive` also treats any other `-CF` / `-GF` material as abrasive.
 const ABRASIVE_MATERIALS: [&str; 6] = ["PA-CF", "PAHT-CF", "PETG-CF", "PLA-CF", "ABS-GF", "ASA-CF"];
 
-/// Diameter comparison tolerance in millimeters.
+/// Diameter comparison tolerance in millimeters; slicer diameters arrive as `f64` text and
+/// telemetry as `f32`, so exact equality would refuse matching nozzles.
 const DIAMETER_EPSILON_MM: f32 = 1e-3;
 
 /// Hotend flow class.
@@ -116,21 +118,22 @@ pub enum PrinterToolheadTopology {
 }
 
 impl PrinterToolheadTopology {
-    /// Builds a validated H2C topology.
+    /// Builds a validated H2C topology; fails with `InvalidTopology` as [`Self::validate`].
     pub fn h2c(left: HotendSlot, rack: Vec<HotendSlot>) -> Result<Self, SlotMapError> {
         let topology = Self::VortekMultiHotendH2C { left, rack };
         topology.validate()?;
         Ok(topology)
     }
 
-    /// Builds a validated H2D topology.
+    /// Builds a validated H2D topology; fails with `InvalidTopology` as [`Self::validate`].
     pub fn h2d(left: HotendSlot, right: HotendSlot) -> Result<Self, SlotMapError> {
         let topology = Self::DualExtruderH2D { left, right };
         topology.validate()?;
         Ok(topology)
     }
 
-    /// Builds a validated single-nozzle topology.
+    /// Builds a validated single-nozzle topology; fails with `InvalidTopology` as
+    /// [`Self::validate`].
     pub fn single(nozzle: HotendSlot) -> Result<Self, SlotMapError> {
         let topology = Self::SingleNozzle { nozzle };
         topology.validate()?;
@@ -138,6 +141,10 @@ impl PrinterToolheadTopology {
     }
 
     /// Checks index layout, diameters, and the H2C temperature cap.
+    ///
+    /// Fails with `InvalidTopology` on a non-finite or non-positive diameter, an H2C rack of
+    /// more than six, a duplicate or out-of-range dock, a hotend above 350 °C on H2C, or
+    /// indices other than left `0` then the rack (H2C), `0, 1` (H2D) or `0` (single).
     pub fn validate(&self) -> Result<(), SlotMapError> {
         let invalid = |reason: String| Err(SlotMapError::InvalidTopology { reason });
         let hotends = self.hotends();
@@ -243,7 +250,7 @@ pub struct PlateFilament {
     pub material: String,
     /// Hex RGB color, when known.
     pub color: Option<String>,
-    /// Estimated mass consumed in grams.
+    /// Estimated mass consumed in grams; `0` when the slicer did not report it.
     pub used_g: f64,
     /// Nozzle temperature in degrees Celsius.
     pub nozzle_temp_c: u16,
@@ -255,7 +262,12 @@ pub struct PlateFilament {
     pub extruder: Option<u8>,
 }
 
-/// Extracts the plate's filaments with temperatures and flow class, failing closed on missing data.
+/// Extracts the plate's filaments: material, color, grams (`0` when unreported), the nozzle
+/// temperature from the project settings at the filament's 1-based slot, diameter, flow
+/// (`volume_type` "High Flow") and the slicer's extruder (`group_id`).
+///
+/// Fails with `InvalidPlateFilament` on a missing material, temperature or diameter, or a
+/// `group_id` that is not a `u8`.
 pub fn plate_filaments(
     plate: &SlicedPlateManifest,
     settings: Option<&ProjectSettingsSummary>,
@@ -420,7 +432,8 @@ pub struct SlotMappingPlan {
     pub use_ams: bool,
 }
 
-/// Returns `true` for carbon- or glass-filled filaments.
+/// Returns `true` for carbon- or glass-filled filaments: a listed family or any `-CF` /
+/// `-GF` suffix, case-insensitive.
 fn is_abrasive(material: &str) -> bool {
     let upper = material.trim().to_ascii_uppercase();
     ABRASIVE_MATERIALS.contains(&upper.as_str()) || upper.ends_with("-CF") || upper.ends_with("-GF")
@@ -431,7 +444,10 @@ fn feed_reaches(feed: FeedSide, side: FeedSide) -> bool {
     feed == FeedSide::Both || side == FeedSide::Both || feed == side
 }
 
-/// Checks one filament (fed from `tray`) against one hotend.
+/// Checks one filament (fed from `tray`) against one hotend on `side`.
+///
+/// Fails, in this order, with `MixedNozzleDiameter`, `AbrasiveRequiresHardenedNozzle`,
+/// `TemperatureExceedsHotendLimit` or `FeedUnavailable`.
 fn check_hotend(
     filament: &PlateFilament,
     tray: &LoadedTray,
@@ -648,7 +664,7 @@ pub fn plan_filament_slots(
     let allowed = |f: &PlateFilament, h: &HotendSlot| {
         f.extruder.is_none_or(|e| on_extruder(topology, h.index, e))
     };
-    // Right rack / right nozzle before the left fixed nozzle.
+    // Right side first, keeping the left fixed nozzle for the heaviest filament.
     let preference: Vec<&HotendSlot> = hotends
         .iter()
         .filter(|h| h.index != 0)
