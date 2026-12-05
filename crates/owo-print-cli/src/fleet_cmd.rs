@@ -183,8 +183,11 @@ impl AddArgs {
     }
 }
 
-/// Parses `<ID> --flag value …`. Field values are checked against the schema later, on the
-/// whole rendered file.
+/// Parses `<ID> --flag value …`. `--ip` and `--camera-port` (1-65535) are checked here; other
+/// field values are checked against the schema later, on the whole rendered file.
+///
+/// Fails on an unknown flag, a flag without a value or given twice, or a missing required
+/// flag, never quoting the rejected value.
 fn parse_add(args: &[String]) -> Result<AddArgs, String> {
     let [id, rest @ ..] = args else {
         return Err(UNRECOGNIZED.to_owned());

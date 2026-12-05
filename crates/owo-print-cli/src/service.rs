@@ -1115,7 +1115,10 @@ fn klipper_start(
 /// `START_PRINT` macro call. Comments after `;` are ignored. Returns `(nozzle, bed)` in whole
 /// degrees, 0 when unset.
 ///
-/// Fails on an over-cap or non-numeric target, a `TARGET` for any other heater above the chamber cap, or a read error.
+/// Opens `path` without following a symlink and reads at most [`MAX_ARCHIVE_FILE_BYTES`].
+/// Fails on an over-cap or non-numeric target (the quoted line cut to 80 characters), a
+/// `TARGET` for any other heater above the chamber cap, a symlink or non-regular file, or a
+/// read error.
 /// Targets set inside printer-side macros are Klipper's own `max_temp` to enforce.
 pub(crate) fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), String> {
     let file = open_regular(path).map_err(|err| format!(".gcode unreadable: {err}"))?;
