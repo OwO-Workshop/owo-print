@@ -55,7 +55,7 @@ pub enum PrintError {
     #[error("physical safety check rejected: {0}")]
     SafetyRejected(String),
 
-    /// The profile's backend kind parses but has no implementation yet; fails closed.
+    /// The backend does not support this operation yet; fails closed.
     #[error("not implemented: {0}")]
     NotImplemented(String),
 

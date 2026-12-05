@@ -397,8 +397,7 @@ fn set_default(config: &Path, id: &str) -> Result<String, String> {
 /// Connects to one printer through its backend (strict `LanGuard` inside) and waits for the
 /// first telemetry report, bounded by `[daemon].connect_timeout_ms`, then disconnects.
 ///
-/// Fails for an unknown `id`, a backend that cannot be built, or a failed or timed-out probe
-/// (the Klipper stub always fails with `not implemented`).
+/// Fails for an unknown `id`, a backend that cannot be built, or a failed or timed-out probe.
 fn test(config: &Path, id: &str, credentials: Arc<dyn CredentialStore>) -> Result<String, String> {
     let (fleet, _) = load(config)?;
     let profile = find(&fleet, id)?;
