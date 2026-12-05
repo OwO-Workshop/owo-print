@@ -450,8 +450,22 @@ impl PrintService {
             if let Some(upload) = &action.upload {
                 let snapshot = snapshot
                     .ok_or("no verified snapshot of the staged file; nothing was uploaded")?;
+                // Validate the plate this card starts, not plate 1.
+                let plate_index = action
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        PrinterCommand::StartProjectFile(req) => Some(req.plate_index),
+                        _ => None,
+                    })
+                    .ok_or("upload has no print start; nothing was uploaded")?;
                 let sent = backend
-                    .upload_3mf(snapshot, upload.target.clone(), Box::new(|_, _| {}))
+                    .upload_3mf(
+                        snapshot,
+                        upload.target.clone(),
+                        plate_index,
+                        Box::new(|_, _| {}),
+                    )
                     .await
                     .map_err(|err| err.to_string())?;
                 if sent.sha256_hex != upload.sha256_hex {

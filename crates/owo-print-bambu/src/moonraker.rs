@@ -905,6 +905,7 @@ impl PrinterBackend for MoonrakerBackend {
         &self,
         file: std::fs::File,
         target: UploadTarget,
+        _plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         if target.remote_dir.is_some() {

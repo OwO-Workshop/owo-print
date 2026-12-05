@@ -586,6 +586,7 @@ async fn upload_streams_multipart_gcode_with_its_checksum_then_start_prints_it()
         .upload_3mf(
             std::fs::File::open(&local)?,
             target("benchy.gcode"),
+            1,
             Box::new(move |sent, total| {
                 assert!(sent <= total);
                 seen_progress.store(sent, Ordering::SeqCst);
@@ -673,6 +674,7 @@ async fn unsafe_uploads_and_starts_send_nothing() -> Result<(), PrintError> {
             .upload_3mf(
                 std::fs::File::open(&path)?,
                 target.clone(),
+                1,
                 Box::new(|_, _| {}),
             )
             .await;
@@ -721,6 +723,7 @@ async fn upload_over_a_mismatched_pin_sends_no_bytes() -> Result<(), PrintError>
         .upload_3mf(
             std::fs::File::open(&local)?,
             target("benchy.gcode"),
+            1,
             Box::new(|_, _| {}),
         )
         .await
@@ -747,6 +750,7 @@ async fn an_upload_stored_under_another_name_or_an_oversize_file_fails() -> Resu
         .upload_3mf(
             std::fs::File::open(&local)?,
             target("misfiled.gcode"),
+            1,
             Box::new(|_, _| {}),
         )
         .await;
@@ -762,6 +766,7 @@ async fn an_upload_stored_under_another_name_or_an_oversize_file_fails() -> Resu
         .upload_3mf(
             std::fs::File::open(&huge)?,
             target("huge.gcode"),
+            1,
             Box::new(|_, _| {}),
         )
         .await;
