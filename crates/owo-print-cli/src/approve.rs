@@ -44,8 +44,12 @@ impl PrintService {
     /// Applies a human decision, then dispatches an approved card to the printer.
     ///
     /// Human UI transport only. Every staging invariant is re-checked under the queue lock
-    /// before the card turns approved, and the card is single-use. Returns the updated card;
-    /// errors when the decision is refused or dispatch fails (the card's `outcome` says why).
+    /// before the card turns approved, and the card is single-use. Returns the updated card.
+    ///
+    /// Errors, leaving the card pending, on a malformed id, a missing backend, or a missing
+    /// manual plate check. Errors, closing the card, on expiry, replay, a failed re-check
+    /// (denied) or a failed dispatch (approved, `outcome` says why). A closed card's frozen
+    /// upload copy is deleted.
     ///
     /// Blocking: it runs its own Tokio runtime for dispatch, so call it from a plain thread or
     /// `spawn_blocking`; called inside a runtime it errors instead of panicking. Hashing the
@@ -106,6 +110,10 @@ impl PrintService {
     }
 
     /// Re-checks everything staging checked, against the current fleet and live telemetry.
+    ///
+    /// Runs under the queue lock. Fails with the reason when the printer left the fleet or
+    /// moved IP, a heater target, nozzle index, G-code payload, light node or AMS mapping is
+    /// out of bounds, the card's upload and start don't pair, or the frozen copy changed.
     fn revalidate(&self, record: &ApprovalRecord) -> Result<(), String> {
         let action = &record.action;
         let profile = self.printer(action.printer_id.as_str())?;
@@ -228,6 +236,10 @@ impl PrintService {
     }
 
     /// Uploads (if any), checks the uploaded digest, then sends the commands in order.
+    ///
+    /// Holds `dispatch_lock` throughout. Fails without a backend, when the upload or a command
+    /// fails (naming how many commands were sent), or when the uploaded digest differs, in
+    /// which case no command is sent.
     fn dispatch_approved(&self, record: &ApprovalRecord) -> Result<String, String> {
         let backend = Arc::clone(
             self.backends

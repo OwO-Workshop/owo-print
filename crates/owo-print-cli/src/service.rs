@@ -52,7 +52,8 @@ pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 /// Snapshots older than this are pruned before a new one is written.
 pub const SNAPSHOT_RETENTION: Duration = Duration::from_secs(600);
 
-/// Staged upload copies older than this belong to expired cards and are pruned.
+/// Staged upload copies older than this belong to expired cards and are pruned; the 60 s
+/// margin keeps a copy whose card is being approved right at its TTL.
 const UPLOAD_RETENTION: Duration = Duration::from_secs(MAX_APPROVAL_TTL_SECS + 60);
 
 /// How long a snapshot waits for the first camera frame before failing the tool call.
