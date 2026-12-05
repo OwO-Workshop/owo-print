@@ -204,3 +204,40 @@ fn klipper_starts_refuse_archives_and_bambu_only_options() -> TestResult {
     assert!(bambu.is_err_and(|e| e.contains(".gcode.3mf")));
     Ok(())
 }
+
+#[test]
+fn klipper_gcode_heater_targets_are_held_to_the_model_caps() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    let too_hot: [&[u8]; 5] = [
+        b"G28\nM104 S350 ; too hot\n",
+        b"M190 S130\n",
+        b"m109 r400\n",
+        b"SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=150\n",
+        b"PRINT_START BED=60 EXTRUDER=420\n",
+    ];
+    for (n, gcode) in too_hot.into_iter().enumerate() {
+        let name = format!("hot{n}.gcode");
+        write_file(&dir.path().join("prints").join(&name), gcode)?;
+        let refused = start(&service, &dir, &name, json!({}));
+        assert!(
+            refused.is_err(),
+            "{} was staged",
+            String::from_utf8_lossy(gcode)
+        );
+    }
+    assert_eq!(service.approvals.list()?.len(), 0);
+
+    write_file(
+        &dir.path().join("prints/ok.gcode"),
+        b"; M104 S999 in a comment is ignored\nM140 S60\nM104 S215\nG1 X1\n",
+    )?;
+    let card = start(&service, &dir, "ok.gcode", json!({}))?;
+    let summary = card["summary"].as_str().unwrap_or_default();
+    assert!(
+        summary.contains("nozzle 215") && summary.contains("bed 60"),
+        "{summary}"
+    );
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}

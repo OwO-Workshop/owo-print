@@ -6,10 +6,10 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use owo_print_core::{
@@ -30,7 +30,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config};
+use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config, lan_crypto_provider};
 use crate::transport::{encode_hex_lower, map_tls_error};
 
 /// Moonraker's default `[server] ssl_port`. The print schema has no Moonraker port field.
@@ -40,7 +40,7 @@ pub const MOONRAKER_TLS_PORT: u16 = 7130;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Largest `.gcode` uploaded; the same cap as the staged copy of a sliced archive.
-pub const MAX_GCODE_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_GCODE_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Longest remote `.gcode` name, matching the staging name rule.
 const MAX_GCODE_NAME_BYTES: usize = 128;
@@ -299,14 +299,14 @@ impl Inner {
         let name = gcode_name(name)?;
         let (file, size) = open_gcode(local)?;
         let key = self.key()?;
-        // The checksum below catches a boundary collision: Moonraker would store a cut file.
-        let boundary = format!(
-            "owo-print-{:x}-{:x}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-            std::process::id()
-        );
+        // Random, so a crafted file can't close its part early and add form fields; a chance
+        // collision still fails closed on the checksum.
+        let mut nonce = [0u8; 16];
+        lan_crypto_provider()
+            .secure_random
+            .fill(&mut nonce)
+            .map_err(|_| PrintError::ProtocolError("no randomness for the upload".to_owned()))?;
+        let boundary = format!("owo-print-{}", encode_hex_lower(&nonce));
         let preamble = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\ngcodes\r\n\
              --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\
@@ -346,7 +346,7 @@ impl Inner {
             if sent > size {
                 break;
             }
-            let bytes = chunk.get(..n).unwrap_or_default();
+            let bytes = &chunk[..n];
             hasher.update(bytes);
             timeout(IO_TIMEOUT, tls.write_all(bytes))
                 .await
@@ -402,21 +402,18 @@ fn gcode_name(name: &str) -> Result<&str, PrintError> {
     }
 }
 
-/// Opens `path` once as a regular, non-symlink file of at most [`MAX_GCODE_UPLOAD_BYTES`],
-/// checking the opened fd is the file that was stat'ed; returns it and its size.
+/// Opens `path` once (`O_NOFOLLOW`, and `O_NONBLOCK` so a FIFO can't hang dispatch) as a
+/// regular file of at most [`MAX_GCODE_UPLOAD_BYTES`]; returns it and its size.
 fn open_gcode(path: &Path) -> Result<(std::fs::File, u64), PrintError> {
     let refuse = |why: &str| PrintError::ProtocolError(format!("local .gcode {why}"));
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(refuse("path must not contain '..'"));
-    }
-    let linked = std::fs::symlink_metadata(path).map_err(|err| refuse(&err.to_string()))?;
-    if !linked.file_type().is_file() {
-        return Err(refuse("must be a regular non-symlink file"));
-    }
-    let file = std::fs::File::open(path)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| refuse(&err.to_string()))?;
     let opened = file.metadata()?;
-    if !opened.is_file() || opened.dev() != linked.dev() || opened.ino() != linked.ino() {
-        return Err(refuse("changed while opening"));
+    if !opened.is_file() {
+        return Err(refuse("must be a regular non-symlink file"));
     }
     if opened.len() > MAX_GCODE_UPLOAD_BYTES {
         return Err(refuse("is larger than 512 MiB"));
@@ -722,7 +719,7 @@ impl PrinterBackend for MoonrakerBackend {
         Err(not_implemented("camera (OwO-Workshop/owo-print#82)"))
     }
 
-    /// Paths in Moonraker's `gcodes` root, sorted.
+    /// Printable `.gcode` names at the top of Moonraker's `gcodes` root, sorted.
     async fn list_files(&self) -> Result<Vec<String>, PrintError> {
         let key = self.inner.key()?;
         let listing = self
@@ -739,7 +736,8 @@ impl PrinterBackend for MoonrakerBackend {
             .as_array()
             .ok_or_else(|| PrintError::ProtocolError("Moonraker file list is not an array".into()))?
             .iter()
-            .filter_map(|f| f["path"].as_str().map(str::to_owned))
+            .filter_map(|f| f["path"].as_str().filter(|p| gcode_name(p).is_ok()))
+            .map(str::to_owned)
             .collect();
         names.sort();
         Ok(names)

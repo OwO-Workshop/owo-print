@@ -5,7 +5,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -115,6 +115,12 @@ impl MockMoonraker {
                         )
                     } else if req.path == "/server/files/upload" {
                         let name = multipart_filename(&req.raw).unwrap_or_default();
+                        // One name the mock files elsewhere, to prove the reply is checked.
+                        let name = if name == "misfiled.gcode" {
+                            "other.gcode".to_owned()
+                        } else {
+                            name
+                        };
                         (
                             "201 Created",
                             json!({
@@ -582,6 +588,10 @@ async fn upload_streams_multipart_gcode_with_its_checksum_then_start_prints_it()
             .any(|w| w == gcode.as_slice()),
         "the file bytes travel unchanged"
     );
+    assert!(
+        upload.raw.ends_with(b"--\r\n"),
+        "the closing boundary ends the body"
+    );
     assert_eq!(
         (seen[1].method.as_str(), seen[1].path.as_str()),
         ("POST", "/printer/print/start?filename=benchy.gcode")
@@ -670,11 +680,7 @@ async fn upload_over_a_mismatched_pin_sends_no_bytes() -> Result<(), PrintError>
     let scratch = Scratch::new("pin")?;
     let local = scratch.file("frozen.gcode", b"G28\n")?;
     let err = client
-        .upload_3mf(
-            Path::new(&local),
-            target("benchy.gcode"),
-            Box::new(|_, _| {}),
-        )
+        .upload_3mf(&local, target("benchy.gcode"), Box::new(|_, _| {}))
         .await
         .err();
     assert!(
@@ -682,5 +688,38 @@ async fn upload_over_a_mismatched_pin_sends_no_bytes() -> Result<(), PrintError>
         "{err:?}"
     );
     assert!(mock.seen().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_upload_stored_under_another_name_or_an_oversize_file_fails() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(
+        &mock,
+        Some(&mock.cert_sha256_hex),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    let scratch = Scratch::new("reply")?;
+    let local = scratch.file("frozen.gcode", b"G28\n")?;
+    let misfiled = client
+        .upload_3mf(&local, target("misfiled.gcode"), Box::new(|_, _| {}))
+        .await;
+    assert!(misfiled.is_err(), "{misfiled:?}");
+
+    let before = mock.seen().len();
+    let huge = scratch.file("huge.gcode", b"")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&huge)?
+        .set_len(512 * 1024 * 1024 + 1)?;
+    let oversize = client
+        .upload_3mf(&huge, target("huge.gcode"), Box::new(|_, _| {}))
+        .await;
+    assert!(oversize.is_err(), "{oversize:?}");
+    assert_eq!(
+        mock.seen().len(),
+        before,
+        "an oversize file opens no socket"
+    );
     Ok(())
 }

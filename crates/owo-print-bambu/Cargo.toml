@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+libc.workspace = true
 owo-print-core.workspace = true
 rumqttc.workspace = true
 rustls.workspace = true

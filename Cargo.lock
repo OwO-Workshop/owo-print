@@ -493,6 +493,7 @@ name = "owo-print-bambu"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "libc",
  "owo-print-core",
  "rcgen",
  "rumqttc",
