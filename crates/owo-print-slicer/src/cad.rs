@@ -109,6 +109,8 @@ pub enum CadInput {
     StepFile(PathBuf),
     /// An `.stl` file.
     StlFile(PathBuf),
+    /// A `.3mf` model, e.g. a multi-body assembly for per-part filaments.
+    ThreeMfFile(PathBuf),
     /// A part listed in an `owo-hardware` manifest.
     ManifestPart {
         /// Manifest path; relpaths are confined to its directory.
@@ -138,6 +140,8 @@ enum CadKind {
     Step,
     /// `.stl`.
     Stl,
+    /// `.3mf`.
+    ThreeMf,
 }
 
 /// Classifies a path by its (case-insensitive) extension.
@@ -146,6 +150,7 @@ fn cad_kind(path: &Path) -> Option<CadKind> {
     match ext.as_str() {
         "step" | "stp" => Some(CadKind::Step),
         "stl" => Some(CadKind::Stl),
+        "3mf" => Some(CadKind::ThreeMf),
         _ => None,
     }
 }
@@ -273,6 +278,7 @@ impl CadInput {
         match self {
             Self::StepFile(path) => resolve_direct(path, CadKind::Step),
             Self::StlFile(path) => resolve_direct(path, CadKind::Stl),
+            Self::ThreeMfFile(path) => resolve_direct(path, CadKind::ThreeMf),
             Self::ManifestPart {
                 manifest,
                 part_number,

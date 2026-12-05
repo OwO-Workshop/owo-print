@@ -286,6 +286,13 @@ fn cad_to_plate_fails_closed_before_slicing() -> TestResult {
     not_cad["models"] = json!([manifest]);
     assert!(call(&service, not_cad).contains(".step"));
 
+    let mut bad_part = coupon_args(&dir, "a.gcode.3mf");
+    bad_part["part_filaments"] = json!(["lid=0"]);
+    assert!(call(&service, bad_part).contains("per-part filament"));
+    let mut unmatched = coupon_args(&dir, "a.gcode.3mf");
+    unmatched["part_filaments"] = json!(["lid=2"]);
+    assert!(call(&service, unmatched).contains("no .3mf build object"));
+
     let mut bad_slot = coupon_args(&dir, "a.gcode.3mf");
     bad_slot["slots"] = json!(["2=ams254:0"]);
     assert!(call(&service, bad_slot).contains("invalid override"));
@@ -374,6 +381,8 @@ fn cli_maps_flags_to_one_plan_call_and_dispatch_to_a_second() -> TestResult {
         "OWO-PAD-SHL-001",
         "--slot",
         "2=ext",
+        "--part-filament",
+        "lid=2",
         "--auto-orient",
         "--dispatch",
     ]);
@@ -392,6 +401,7 @@ fn cli_maps_flags_to_one_plan_call_and_dispatch_to_a_second() -> TestResult {
             "manifest": "/hw/owo-pad/mcad-manifest.json",
             "parts": ["OWO-PAD-COUPON-001", "OWO-PAD-SHL-001"],
             "slots": ["2=ext"],
+            "part_filaments": ["lid=2"],
             "auto_orient": true,
         })
     );

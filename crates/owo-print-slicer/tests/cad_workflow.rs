@@ -449,6 +449,71 @@ fn machine_preset_volume_bounds_the_fit_and_bad_presets_stop_the_slice() -> Test
     Ok(())
 }
 
+/// Plain `.3mf` with build objects `body` (id 1) and `lid` (id 2).
+fn assembly_3mf(path: &Path) -> TestResult {
+    use std::io::Write;
+    let model = br#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter"><resources>
+<object id="1" name="body" type="model"/><object id="2" name="lid" type="model"/>
+</resources><build><item objectid="1"/><item objectid="2"/></build></model>"#;
+    let mut zip = zip::ZipWriter::new(fs::File::create(path)?);
+    zip.start_file("3D/3dmodel.model", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(model)?;
+    zip.finish()?;
+    Ok(())
+}
+
+#[test]
+fn part_filaments_slice_a_private_annotated_copy_and_must_be_used() -> TestResult {
+    let root = TestTempDir::new("part-filaments")?;
+    let model = root.path().join("assembly.3mf");
+    assembly_3mf(&model)?;
+    let mut request = CadToPlateRequest::new(
+        vec![CadInput::ThreeMfFile(model.clone())],
+        root.path().join("plate.gcode.3mf"),
+        H2C_VOLUME_MM,
+        h2c()?,
+    );
+    request.loaded_trays = trays();
+    request.part_filaments = vec!["body=1".parse()?, "lid=2".parse()?];
+    let backend = mock_backend(Some([20.0, 20.0, 20.0]));
+    let workflow = PlateWorkflow { backend: &backend };
+    let plan = workflow.run(&request)?;
+    assert_eq!(plan.parts.len(), 1);
+
+    let recorded = backend.recorded_requests()?;
+    let staged = recorded
+        .first()
+        .and_then(|r| r.input_models.first())
+        .ok_or("no slice")?;
+    assert_ne!(
+        staged,
+        &fs::canonicalize(&model)?,
+        "the original is never sliced"
+    );
+    assert!(
+        !staged.exists(),
+        "the staged copy is removed after the slice"
+    );
+
+    request.part_filaments = vec!["lid=3".parse()?];
+    assert!(matches!(
+        workflow.run(&request),
+        Err(PlateError::PlateLayout { ref detail }) if detail.contains("filament 3")
+    ));
+    request.part_filaments = vec!["hinge=1".parse()?];
+    assert!(matches!(
+        workflow.run(&request),
+        Err(PlateError::PartFilament { .. })
+    ));
+    assert_eq!(
+        backend.recorded_requests()?.len(),
+        2,
+        "unmatched names never slice"
+    );
+    Ok(())
+}
+
 #[test]
 fn missing_envelope_fails_closed_and_bbox_is_used_when_known() -> TestResult {
     let root = TestTempDir::new("bbox")?;
