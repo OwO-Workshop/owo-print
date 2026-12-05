@@ -69,13 +69,18 @@ mod tests {
     use super::*;
     use crate::domain::{CameraFrameFormat, GcodeState, LightMode, SpeedProfile};
 
+    /// In-memory backend proving the trait is dyn-compatible; it fakes every call.
     struct SimPrinterBackend {
+        /// Set by `connect`, cleared by `disconnect`; `send_command` fails while unset.
         connected: AtomicBool,
+        /// Telemetry `connect` publishes for `telemetry_receiver`.
         telemetry_tx: watch::Sender<Option<PrinterTelemetry>>,
+        /// Every command sent while connected, in order.
         commands: Mutex<Vec<PrinterCommand>>,
     }
 
     impl SimPrinterBackend {
+        /// Disconnected backend with no telemetry and no commands.
         fn new() -> Self {
             let (telemetry_tx, _rx) = watch::channel(None);
             Self {
