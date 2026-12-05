@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalRecord, ApprovalStatus, CAMERA_UNAVAILABLE_BANNER,
-    LanGuard, PrintError, PrinterCommand, PrinterModel, StagedUpload, TempCaps,
+    LanGuard, PrintError, PrinterCommand, PrinterModel, StagedAction, StagedUpload, TempCaps,
 };
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde_json::{Value, json};
@@ -226,16 +226,9 @@ impl PrintService {
                 | PrinterCommand::SetSpeedProfile(_) => {}
             }
         }
-        // Read from the commands as well as the flag, so a tampered stored card can't skip it.
-        let needs_frame = action.camera_required
-            || action.commands.iter().any(|c| {
-                matches!(
-                    c,
-                    PrinterCommand::Resume | PrinterCommand::StartProjectFile(_)
-                )
-            });
+        // Read from the commands, not the stored flag, so a tampered card can't skip it.
         if self.fleet.safety.require_live_bed_frame
-            && needs_frame
+            && needs_live_bed_frame(action)
             && action.camera_snapshot.is_none()
         {
             return Err(
@@ -414,4 +407,15 @@ impl PrintService {
             "can_agent_self_approve": false,
         })
     }
+}
+
+/// Start and resume put a print on the plate, so `[safety].require_live_bed_frame` covers
+/// them; a plate-clear card is the human's own attestation and keeps the manual check.
+pub(crate) fn needs_live_bed_frame(action: &StagedAction) -> bool {
+    action.commands.iter().any(|c| {
+        matches!(
+            c,
+            PrinterCommand::Resume | PrinterCommand::StartProjectFile(_)
+        )
+    })
 }
