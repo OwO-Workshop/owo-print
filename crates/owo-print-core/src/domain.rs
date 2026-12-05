@@ -187,13 +187,18 @@ pub struct NozzleState {
 
 /// Trimmed, non-blank Vortek holder label kept in an `Unknown` variant; private so `""`,
 /// which could not deserialize back, cannot be built.
+///
+/// ```compile_fail
+/// let blank = owo_print_core::HolderLabel(String::new());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HolderLabel(String);
 
 impl HolderLabel {
-    /// Trims `raw`; `None` when nothing is left.
+    /// Trims `raw`; `None` when nothing is left. Crate-only: outside code goes through
+    /// `parse`, which keeps known labels out of `Unknown` so they read back the same.
     #[must_use]
-    pub fn new(raw: &str) -> Option<Self> {
+    pub(crate) fn new(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         (!trimmed.is_empty()).then(|| Self(trimmed.to_owned()))
     }

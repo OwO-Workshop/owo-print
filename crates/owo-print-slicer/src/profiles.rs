@@ -56,8 +56,8 @@ pub struct CheckedPresets {
     pub settings_files: Vec<PathBuf>,
     /// Copies of the filament files, in order.
     pub filament_files: Vec<PathBuf>,
-    /// Holds the copies.
-    _staging: StagingDir,
+    /// Holds the copies; `None` when there are no presets.
+    _staging: Option<StagingDir>,
 }
 
 impl std::fmt::Debug for CheckedPresets {
@@ -139,6 +139,14 @@ pub fn check_presets(
     settings: &[PathBuf],
     filaments: &[PathBuf],
 ) -> Result<CheckedPresets, PlateError> {
+    if settings.is_empty() && filaments.is_empty() {
+        return Ok(CheckedPresets {
+            build_volume_mm: None,
+            settings_files: Vec::new(),
+            filament_files: Vec::new(),
+            _staging: None,
+        });
+    }
     let staging = StagingDir::create(None)?;
     let stage = |path: &Path, dest: PathBuf| -> Result<(Preset, PathBuf), PlateError> {
         let bytes = read_capped_file(path, MAX_PRESET_BYTES)?;
@@ -188,7 +196,7 @@ pub fn check_presets(
         build_volume_mm: volume,
         settings_files,
         filament_files,
-        _staging: staging,
+        _staging: Some(staging),
     })
 }
 
