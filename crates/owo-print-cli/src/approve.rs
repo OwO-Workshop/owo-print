@@ -417,11 +417,11 @@ impl PrintService {
         Ok(snapshot)
     }
 
-    /// Uploads `snapshot` (the approval's verified copy of the card's upload), checks the
-    /// uploaded digest, then sends the commands in order.
+    /// Uploads `snapshot` (the approval's verified copy of the card's upload) for the plate
+    /// the card starts, checks the uploaded digest, then sends the commands in order.
     ///
     /// Holds `dispatch_lock` throughout. Fails without a backend, when a card with an upload
-    /// has no snapshot, when the upload or a command fails (naming how many commands were
+    /// has no snapshot or no print start, when the upload or a command fails (naming how many commands were
     /// sent), or when the uploaded digest differs, in which case no command is sent.
     fn dispatch_approved(
         &self,

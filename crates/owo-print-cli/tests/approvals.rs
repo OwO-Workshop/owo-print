@@ -122,7 +122,7 @@ fn approving_a_start_uploads_the_frozen_copy_then_starts_once() -> TestResult {
 fn approving_a_plate_2_card_uploads_for_plate_2() -> TestResult {
     let dir = TestDir::new()?;
     let (service, sim) = service_with_sim(&dir)?;
-    // No plate 1 in this file: checking plate 1 at upload would refuse the approved card.
+    // No plate 1 in this file, so the backend must be handed plate 2 to validate.
     let source = write_file(
         &dir.path().join("prints/plate2.gcode.3mf"),
         &sliced_archive_for_plate(2, 220)?,
