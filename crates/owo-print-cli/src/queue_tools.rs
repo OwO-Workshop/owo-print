@@ -21,6 +21,7 @@ use crate::ipc::ToolCallResult;
 use crate::queue_store::QueueStore;
 use crate::service::{PrintService, PrinterArgs, action, artifact_name, copy_hashed, parse};
 
+/// Tool whose human-approved card unlocks a plate; lives in core so plate-lock errors name it.
 pub use owo_print_core::PLATE_CLEAR_TOOL;
 
 /// `owo_print_queue_add` arguments.

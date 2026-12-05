@@ -313,7 +313,8 @@ impl PrintQueue {
     }
 
     /// Whether a print may start on `printer`: a `Ready` plate, or `card` is the armed queue
-    /// start card. `None` is an ad-hoc start, which needs `Ready`.
+    /// start card on a plate locked but not yet started. `None` is an ad-hoc start, which needs
+    /// `Ready`. Fails with the plate-lock error naming [`PLATE_CLEAR_TOOL`].
     pub fn may_start(&self, printer: &PrinterId, card: Option<&str>) -> Result<(), PrintError> {
         let plate = self.plate(printer);
         let armed = matches!(plate, PlateReadiness::Printing { started: false, .. })
