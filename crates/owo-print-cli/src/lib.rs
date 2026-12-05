@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `owo-printd` Service RPC v1 daemon and `owo-print mcp` stdio bridge for OwO Print.
+
+pub mod catalog;
+pub mod descriptor;
+pub mod ipc;
+pub mod mcp;
+pub mod paths;
+pub mod secure_fs;
+pub mod service;

@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The 16 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
+//!
+//! Read tools are `read_only: true, destructive: false`. Physical tools are
+//! `read_only: false, destructive: false`: calling one only stages a Micro-Approval Card, and
+//! `owo-control`'s `is_hard_denied` drops `destructive` tools for unknown services.
+
+use serde_json::{Value, json};
+
+use crate::ipc::ServiceToolDef;
+
+/// Upper bound for untrusted path arguments.
+pub const MAX_PATH_ARG_BYTES: usize = 1024;
+
+/// Upper bound for the number of slice input/profile files.
+pub const MAX_SLICE_FILES: usize = 16;
+
+fn printer_id() -> Value {
+    json!({ "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" })
+}
+
+fn path() -> Value {
+    json!({ "type": "string", "minLength": 1, "maxLength": MAX_PATH_ARG_BYTES })
+}
+
+fn paths(min: usize) -> Value {
+    json!({ "type": "array", "items": path(), "minItems": min, "maxItems": MAX_SLICE_FILES })
+}
+
+fn schema(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn printer_only() -> Value {
+    schema(json!({ "printer_id": printer_id() }), &["printer_id"])
+}
+
+fn tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> ServiceToolDef {
+    ServiceToolDef {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        input_schema,
+        read_only,
+        destructive: false,
+    }
+}
+
+/// Every tool in wire order: 8 read tools, then 8 physical (approval-staging) tools.
+#[must_use]
+pub fn tools() -> Vec<ServiceToolDef> {
+    let temp = json!({ "type": "number", "minimum": 0, "maximum": 350 });
+    vec![
+        tool(
+            "owo_print_list_printers",
+            "List configured LAN printers (id, name, model, serial, LAN IP, connection state). Never returns access codes.",
+            schema(json!({}), &[]),
+            true,
+        ),
+        tool(
+            "owo_print_get_status",
+            "Live telemetry snapshot: nozzle/bed/chamber temps, progress, layer, ETA, fans, speed profile, HMS alerts.",
+            printer_only(),
+            true,
+        ),
+        tool(
+            "owo_print_get_ams_vortek",
+            "AMS/AMS HT tray inventory, external spool, and H2C Vortek hotend rack state.",
+            printer_only(),
+            true,
+        ),
+        tool(
+            "owo_print_get_camera_snapshot",
+            "Capture one local bed camera frame to a 0600 file; returns path, SHA-256, and UTC timestamp.",
+            printer_only(),
+            true,
+        ),
+        tool(
+            "owo_print_list_files",
+            "List printable .3mf / .gcode.3mf files on printer storage over LAN FTPS.",
+            printer_only(),
+            true,
+        ),
+        tool(
+            "owo_print_slice_model",
+            "Slice local models with the local OrcaSlicer/BambuStudio CLI into a .gcode.3mf; returns plates, filament use, and time estimate.",
+            schema(
+                json!({
+                    "input_models": paths(1),
+                    "output_path": path(),
+                    "settings_files": paths(0),
+                    "filament_files": paths(0),
+                }),
+                &["input_models", "output_path"],
+            ),
+            true,
+        ),
+        tool(
+            "owo_print_inspect_3mf",
+            "Safely parse a local .3mf / .gcode.3mf: plates, temps, filament/Vortek mapping, print time, thumbnail metadata.",
+            schema(json!({ "path": path() }), &["path"]),
+            true,
+        ),
+        tool(
+            "owo_print_get_approval",
+            "Poll a staged physical-safety Micro-Approval Card. Agents can never approve it themselves.",
+            schema(
+                json!({ "approval_id": { "type": "string", "pattern": "^apr_[0-9a-f]{32}$" } }),
+                &["approval_id"],
+            ),
+            true,
+        ),
+        tool(
+            "owo_print_upload_and_start_print",
+            "Validate a local .gcode.3mf and stage a pre-print Micro-Approval Card; uploads and starts only after a human approves.",
+            schema(
+                json!({
+                    "printer_id": printer_id(),
+                    "file_path": path(),
+                    "plate_index": { "type": "integer", "minimum": 1, "maximum": 64 },
+                    "use_ams": { "type": "boolean" },
+                    "ams_mapping": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ams_id": { "type": "integer", "minimum": 0, "maximum": 255 },
+                                "slot_id": { "type": "integer", "minimum": 0, "maximum": 255 },
+                            },
+                            "required": ["ams_id", "slot_id"],
+                            "additionalProperties": false,
+                        },
+                    },
+                    "bed_leveling": { "type": "boolean" },
+                    "timelapse": { "type": "boolean" },
+                }),
+                &["printer_id", "file_path"],
+            ),
+            false,
+        ),
+        tool(
+            "owo_print_pause_print",
+            "Stage a Micro-Approval Card to pause the active print.",
+            printer_only(),
+            false,
+        ),
+        tool(
+            "owo_print_resume_print",
+            "Stage a Micro-Approval Card to resume a paused print.",
+            printer_only(),
+            false,
+        ),
+        tool(
+            "owo_print_stop_print",
+            "Stage a danger-flagged Micro-Approval Card to abort the active print.",
+            printer_only(),
+            false,
+        ),
+        tool(
+            "owo_print_set_temps",
+            "Validate nozzle/bed/chamber targets against the printer's limits, then stage a Micro-Approval Card.",
+            schema(
+                json!({
+                    "printer_id": printer_id(),
+                    "nozzle_c": temp,
+                    "nozzle_index": { "type": "integer", "minimum": 0, "maximum": 1 },
+                    "bed_c": temp,
+                    "chamber_c": temp,
+                }),
+                &["printer_id"],
+            ),
+            false,
+        ),
+        tool(
+            "owo_print_set_chamber_light",
+            "Stage a Micro-Approval Card to turn the chamber light on or off.",
+            schema(
+                json!({
+                    "printer_id": printer_id(),
+                    "mode": { "type": "string", "enum": ["on", "off"] },
+                }),
+                &["printer_id", "mode"],
+            ),
+            false,
+        ),
+        tool(
+            "owo_print_set_speed_profile",
+            "Stage a Micro-Approval Card to change the print speed profile.",
+            schema(
+                json!({
+                    "printer_id": printer_id(),
+                    "profile": { "type": "string", "enum": ["silent", "standard", "sport", "ludicrous"] },
+                }),
+                &["printer_id", "profile"],
+            ),
+            false,
+        ),
+        tool(
+            "owo_print_send_gcode",
+            "Validate G-code lines against the hard blocklist and heater limits, then stage a danger-flagged Micro-Approval Card showing the exact payload.",
+            schema(
+                json!({
+                    "printer_id": printer_id(),
+                    "lines": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": owo_print_core::MAX_GCODE_LINES,
+                        "items": { "type": "string", "minLength": 1, "maxLength": owo_print_core::MAX_GCODE_LINE_BYTES },
+                    },
+                }),
+                &["printer_id", "lines"],
+            ),
+            false,
+        ),
+    ]
+}
