@@ -246,7 +246,9 @@ impl PrintService {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
                 let telemetry = self.telemetry(profile)?;
                 self.observe_plate(&profile.id, &telemetry.gcode_state);
-                to_json(&telemetry)
+                let mut status = to_json(&telemetry)?;
+                status["telemetry_age_ms"] = json!(telemetry_age_ms(Some(&telemetry)));
+                Ok(status)
             }
             "owo_print_get_ams_vortek" => {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
@@ -363,7 +365,7 @@ impl PrintService {
     ///
     /// Connect plus wait are bounded by `[daemon].connect_timeout_ms`; the call stamps the
     /// printer as used so the idle reaper can later disconnect it.
-    fn telemetry(&self, profile: &PrinterProfile) -> Result<PrinterTelemetry, String> {
+    pub(crate) fn telemetry(&self, profile: &PrinterProfile) -> Result<PrinterTelemetry, String> {
         let backend = Arc::clone(self.backend(profile)?);
         self.last_used
             .lock()
@@ -584,6 +586,7 @@ impl PrintService {
             "danger": record.action.danger,
             "camera_status": record.action.camera_status(),
             "requires_manual_plate_check": record.action.needs_manual_plate_check(),
+            "telemetry_age_ms": telemetry_age_ms(record.action.current_telemetry.as_ref()),
             "outcome": record.outcome,
             "staged_at": utc_rfc3339(record.staged_at_unix_ms),
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
@@ -1196,6 +1199,13 @@ pub(crate) fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, String> 
         arguments
     };
     serde_json::from_value(arguments).map_err(|err| format!("invalid arguments: {err}"))
+}
+
+/// Milliseconds since `telemetry` was received; `None` when absent or unstamped.
+pub(crate) fn telemetry_age_ms(telemetry: Option<&PrinterTelemetry>) -> Option<u64> {
+    telemetry
+        .and_then(PrinterTelemetry::age)
+        .and_then(|age| u64::try_from(age.as_millis()).ok())
 }
 
 /// Serializes a tool result to JSON.

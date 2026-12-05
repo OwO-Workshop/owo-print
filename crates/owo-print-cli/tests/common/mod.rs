@@ -205,7 +205,7 @@ impl PrinterBackend for SimBackend {
 
 /// Running print on one hardened-steel nozzle at 215/220 C, bed at 55 C.
 pub fn h2c_telemetry() -> PrinterTelemetry {
-    PrinterTelemetry {
+    let mut telemetry = PrinterTelemetry {
         gcode_state: GcodeState::Running,
         bed_temp_c: Some(55.0),
         nozzles: vec![NozzleState {
@@ -217,7 +217,9 @@ pub fn h2c_telemetry() -> PrinterTelemetry {
             is_active: true,
         }],
         ..PrinterTelemetry::default()
-    }
+    };
+    telemetry.stamp_received();
+    telemetry
 }
 
 /// Service over [`fleet`] with a [`SimBackend`] on `h2c-desk` serving a minimal JPEG.

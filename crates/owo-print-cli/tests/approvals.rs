@@ -9,6 +9,7 @@ mod common;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use common::{
     BoxResult, SimBackend, TestDir, TestResult, fleet, service_with_sim, sliced_archive, write_file,
@@ -19,7 +20,7 @@ use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{BACKEND_NOT_CONNECTED, PrintService};
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalStatus, CAMERA_UNAVAILABLE_BANNER, InMemoryApprovalQueue,
-    PrinterCommand, PrinterId, StagedAction,
+    MAX_TELEMETRY_AGE, PrinterCommand, PrinterId, StagedAction,
 };
 use serde_json::{Value, json};
 
@@ -512,6 +513,81 @@ fn resume_without_a_backend_is_staged_camera_unavailable() -> TestResult {
         status(&service, &ApprovalId::parse(id)?)?,
         ApprovalStatus::Pending,
         "a missing backend must leave the card for a retry"
+    );
+    Ok(())
+}
+
+/// Live telemetry on `sim` as last received `age` ago, or unstamped for `None`.
+fn age_live_telemetry(sim: &SimBackend, age: Option<Duration>) -> BoxResult<()> {
+    let mut telemetry = common::h2c_telemetry();
+    telemetry.received_at = match age {
+        Some(age) => Some(Instant::now().checked_sub(age).ok_or("clock too young")?),
+        None => None,
+    };
+    sim.telemetry.send_replace(Some(telemetry));
+    Ok(())
+}
+
+#[test]
+fn stale_or_unstamped_live_telemetry_denies_at_approve() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    for age in [Some(MAX_TELEMETRY_AGE + Duration::from_secs(1)), None] {
+        let id = stage(
+            &service,
+            "owo_print_send_gcode",
+            json!({ "printer_id": "h2c-desk", "lines": ["G28"] }),
+        )?;
+        age_live_telemetry(&sim, age)?;
+        let err = service
+            .resolve_approval(id.as_str(), ApprovalDecision::Approve, false)
+            .err()
+            .ok_or("approved on stale telemetry")?;
+        assert!(err.contains("telemetry"), "{err}");
+        assert_eq!(status(&service, &id)?, ApprovalStatus::Denied);
+    }
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
+fn stop_still_dispatches_on_stale_telemetry() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    let id = stage(
+        &service,
+        "owo_print_stop_print",
+        json!({ "printer_id": "h2c-desk" }),
+    )?;
+    age_live_telemetry(&sim, Some(MAX_TELEMETRY_AGE * 2))?;
+    let card = service.resolve_approval(id.as_str(), ApprovalDecision::Approve, false)?;
+    assert_eq!(card["status"], json!("approved"));
+    assert_eq!(sim.mutations(), 1);
+    Ok(())
+}
+
+#[test]
+fn cards_and_get_approval_show_the_staged_telemetry_age() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+    let id = stage(
+        &service,
+        "owo_print_send_gcode",
+        json!({ "printer_id": "h2c-desk", "lines": ["G28"] }),
+    )?;
+    let card = service.approval_card(id.as_str())?;
+    assert!(
+        card["telemetry_age_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms < 5_000),
+        "{card}"
+    );
+    let mcp = ok_json(&service.call("owo_print_get_approval", json!({ "approval_id": id })))?;
+    assert!(
+        mcp["telemetry_age_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms < 5_000),
+        "{mcp}"
     );
     Ok(())
 }

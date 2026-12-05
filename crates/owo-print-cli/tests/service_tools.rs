@@ -587,6 +587,12 @@ fn live_read_tools_use_the_backend_registry_and_fail_typed_without_one() -> Test
         ok_json(&service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" })))?;
     assert_eq!(status["gcode_state"], json!("running"));
     assert_eq!(status["bed_temp_c"], json!(55.0));
+    assert!(
+        status["telemetry_age_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms < 5_000),
+        "{status}"
+    );
     let ams = ok_json(&service.call(
         "owo_print_get_ams_vortek",
         json!({ "printer_id": "h2c-desk" }),

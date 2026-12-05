@@ -795,6 +795,8 @@ fn full_h2c_telemetry_and_domain_serde_roundtrip() -> Result<(), Box<dyn std::er
         }],
         wifi_signal_dbm: Some(-52),
         sequence_id: Some("1001".to_owned()),
+        received_at: None,
+        received_at_unix_ms: None,
     };
 
     let toml_text = toml::to_string(&telemetry)?;
@@ -937,5 +939,31 @@ fn macos_keychain_store_smoke_roundtrip() -> Result<(), PrintError> {
 
     store.delete_access_code(serial)?;
     assert!(store.get_access_code(serial)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn telemetry_age_is_none_until_stamped_then_elapsed() -> Result<(), serde_json::Error> {
+    use std::time::{Duration, Instant};
+
+    let mut telemetry = PrinterTelemetry::default();
+    assert_eq!(telemetry.age(), None);
+    telemetry.received_at = Instant::now().checked_sub(Duration::from_secs(5));
+    assert!(
+        telemetry
+            .age()
+            .is_some_and(|age| age >= Duration::from_secs(5))
+    );
+    assert!(owo_print_core::MAX_TELEMETRY_AGE >= Duration::from_secs(5));
+
+    // A card reloaded from disk keeps only the wall-clock stamp.
+    telemetry.stamp_received();
+    let reloaded: PrinterTelemetry = serde_json::from_value(serde_json::to_value(&telemetry)?)?;
+    assert_eq!(reloaded.received_at, None);
+    assert!(
+        reloaded
+            .age()
+            .is_some_and(|age| age < Duration::from_secs(5))
+    );
     Ok(())
 }

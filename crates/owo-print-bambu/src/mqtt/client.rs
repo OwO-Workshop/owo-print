@@ -536,7 +536,8 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
                     }
                     let prev = ctx.telemetry_tx.borrow().clone();
                     match apply_report_patch(prev.as_ref(), &publish.payload) {
-                        Ok(ReportOutcome::TelemetryUpdated(updated)) => {
+                        Ok(ReportOutcome::TelemetryUpdated(mut updated)) => {
+                            updated.stamp_received();
                             ctx.telemetry_tx.send_replace(Some(*updated));
                         }
                         Ok(ReportOutcome::CommandAck { .. } | ReportOutcome::Ignored) => {}
@@ -554,6 +555,8 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
                 }
                 Ok(_) => {}
                 Err(err) => {
+                    // Pre-drop telemetry must not be served or re-stamped by a post-reconnect delta.
+                    ctx.telemetry_tx.send_replace(None);
                     if let Some(mismatch) = ctx.verifier.last_mismatch() {
                         ctx.error_tx
                             .send_replace(Some(MqttSessionError::TlsPinMismatch {

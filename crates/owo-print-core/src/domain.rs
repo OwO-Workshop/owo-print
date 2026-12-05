@@ -2,6 +2,8 @@
 
 //! Pure-Rust domain types for 3D printers, telemetry, Vortek/AMS state, commands, and camera frames.
 
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::PrintError;
@@ -508,6 +510,39 @@ pub struct PrinterTelemetry {
     pub hms_alerts: Vec<HmsAlert>,
     pub wifi_signal_dbm: Option<i32>,
     pub sequence_id: Option<String>,
+    /// Monotonic time the last report was merged; `None` until a backend stamps it. Not
+    /// serialized: an `Instant` means nothing outside this process.
+    #[serde(skip)]
+    pub received_at: Option<Instant>,
+    /// Wall-clock twin of `received_at`, so a card reloaded from disk still shows its age.
+    #[serde(default)]
+    pub received_at_unix_ms: Option<u64>,
+}
+
+/// Oldest telemetry an approval may act on. Bambu printers report about every second while
+/// connected, so 30 s of silence means a dead or reconnecting session.
+pub const MAX_TELEMETRY_AGE: Duration = Duration::from_secs(30);
+
+impl PrinterTelemetry {
+    /// Stamps both received-at clocks with now.
+    pub fn stamp_received(&mut self) {
+        self.received_at = Some(Instant::now());
+        self.received_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok());
+    }
+
+    /// Time since the last merged report, for display: monotonic when stamped in this
+    /// process, else from the wall-clock stamp; `None` when unstamped. Safety checks read
+    /// `received_at` directly.
+    #[must_use]
+    pub fn age(&self) -> Option<Duration> {
+        self.received_at.map(|at| at.elapsed()).or_else(|| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+            Some(now.saturating_sub(Duration::from_millis(self.received_at_unix_ms?)))
+        })
+    }
 }
 
 /// Explicit `(ams_id, slot_id)` tuple used by Bambu's `ams_mapping2` payload.

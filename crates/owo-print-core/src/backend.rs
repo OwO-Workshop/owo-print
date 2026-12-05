@@ -84,11 +84,12 @@ mod tests {
     impl PrinterBackend for SimPrinterBackend {
         async fn connect(&self) -> Result<(), PrintError> {
             self.connected.store(true, Ordering::SeqCst);
-            let snapshot = PrinterTelemetry {
+            let mut snapshot = PrinterTelemetry {
                 gcode_state: GcodeState::Idle,
                 bed_temp_c: Some(24.5),
                 ..PrinterTelemetry::default()
             };
+            snapshot.stamp_received();
             self.telemetry_tx.send_replace(Some(snapshot));
             Ok(())
         }
