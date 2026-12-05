@@ -130,6 +130,7 @@ fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
         "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"/var/../etc/audit.jsonl\"",
         "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"~/.ssh/authorized_keys\"",
         "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"~/a\\nb.jsonl\"",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"~//etc/audit.jsonl\"",
     ] {
         assert!(parse_print_tier(bad).is_err(), "{bad:?} must fail closed");
     }
@@ -473,7 +474,7 @@ fn audit_refuses_an_existing_log_that_is_not_private() -> TestResult {
 /// One audit JSONL line stamped `age_days` ago.
 fn aged_entry(age_days: u64, tool: &str) -> Result<String, Box<dyn std::error::Error>> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let ts = now.as_secs() - age_days * 86_400;
+    let ts = now.as_secs().saturating_sub(age_days * 86_400);
     Ok(format!("{{\"ts\":{ts},\"tool\":\"{tool}\"}}\n"))
 }
 
@@ -539,6 +540,19 @@ fn audit_refuses_a_symlinked_log_path_dir() -> TestResult {
         0,
         "symlinked dir must not be written through"
     );
+
+    symlink(&real, dir.path().join("up"))?;
+    write_policy(
+        &paths,
+        "schema_version = 1\ndefault_action = \"read-only\"\n[audit]\nlog_path = \"~/up/sub/mcp.jsonl\"\n",
+        0o600,
+    )?;
+    run(&bridge(&paths), &[denied_call()])?;
+    assert_eq!(
+        fs::read_dir(&real)?.count(),
+        0,
+        "symlinked ancestor must not be written through"
+    );
     Ok(())
 }
 
@@ -547,15 +561,13 @@ fn audit_prunes_entries_older_than_retention_days() -> TestResult {
     let dir = TestDir::new()?;
     let paths = Paths::rooted_at(dir.path());
     let audit = paths.audit_log();
-    let mut rotated = audit.as_os_str().to_owned();
-    rotated.push(".1");
-    let rotated = std::path::PathBuf::from(rotated);
+    let rotated = std::path::PathBuf::from(format!("{}.1", audit.display()));
     write_private(
         &rotated,
         &format!(
             "{}{}",
             aged_entry(40, "old_rotated")?,
-            aged_entry(2, "fresh_rotated")?
+            aged_entry(35, "mid_rotated")?
         ),
     )?;
     write_private(
@@ -573,19 +585,38 @@ fn audit_prunes_entries_older_than_retention_days() -> TestResult {
     )?;
 
     run(&bridge(&paths), &[denied_call()])?;
-    let live = fs::read_to_string(&audit)?;
-    let old = fs::read_to_string(&rotated)?;
+    let kept = fs::read_to_string(&rotated)?;
     assert!(
-        !live.contains("old_live") && !old.contains("old_rotated"),
-        "{live}{old}"
+        !audit.exists(),
+        "an expired live log rotates instead of being rewritten"
     );
-    assert!(live.contains("fresh_live") && old.contains("fresh_rotated"));
-    assert!(
-        live.contains("owo_print_pause_print"),
-        "new entry still appended"
-    );
-    assert_eq!(fs::metadata(&audit)?.mode() & 0o777, 0o600);
+    for gone in ["old_rotated", "mid_rotated", "old_live"] {
+        assert!(!kept.contains(gone), "{gone} must be pruned: {kept}");
+    }
+    assert!(kept.contains("fresh_live") && kept.contains("owo_print_pause_print"));
     assert_eq!(fs::metadata(&rotated)?.mode() & 0o777, 0o600);
+
+    run(&bridge(&paths), &[denied_call()])?;
+    assert!(fs::read_to_string(&audit)?.contains("owo_print_pause_print"));
+    Ok(())
+}
+
+#[test]
+fn audit_line_is_written_even_when_retention_cannot_prune() -> TestResult {
+    let dir = TestDir::new()?;
+    let paths = Paths::rooted_at(dir.path());
+    let audit = paths.audit_log();
+    let rotated = std::path::PathBuf::from(format!("{}.1", audit.display()));
+    write_private(&rotated, &aged_entry(40, "old_rotated")?)?;
+    fs::set_permissions(&rotated, fs::Permissions::from_mode(0o644))?;
+    write_policy(&paths, &policy("read-only"), 0o600)?;
+
+    run(&bridge(&paths), &[denied_call()])?;
+    assert!(fs::read_to_string(&audit)?.contains("owo_print_pause_print"));
+    assert!(
+        fs::read_to_string(&rotated)?.contains("old_rotated"),
+        "0644 .1 left untouched"
+    );
     Ok(())
 }
 

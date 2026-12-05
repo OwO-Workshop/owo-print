@@ -6,7 +6,7 @@
 //! zero tools. Every `tools/call` appends a redacted line (no argument bodies) to the audit log.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -86,9 +86,8 @@ const DEFAULT_AUDIT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Schema default for `audit.retention_days`.
 const DEFAULT_AUDIT_RETENTION_DAYS: u32 = 14;
 
-/// Read cap when pruning: the schema's largest `max_file_bytes`, so a log written under a
-/// bigger cap than the current policy's can still be pruned.
-const MAX_AUDIT_READ_BYTES: u64 = 52_428_800;
+/// Schema maximum for `audit.max_file_bytes`; also the read cap when pruning `<path>.1`.
+const MAX_AUDIT_FILE_BYTES: u64 = 52_428_800;
 
 /// Serde default for booleans the schema defaults to `true`.
 fn yes() -> bool {
@@ -184,7 +183,8 @@ struct PrintPolicy {
 }
 
 /// `[audit]`. `redact_arguments` parses so a valid shared policy is accepted, but argument
-/// bodies are always redacted.
+/// bodies are always redacted. A `log_path` outside `valid_log_path` fails the policy closed
+/// even where the schema would accept it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
@@ -210,7 +210,8 @@ struct AuditPolicy {
 fn valid_log_path(raw: &str) -> bool {
     let rest = raw.strip_prefix("~/");
     let path = Path::new(rest.unwrap_or(raw));
-    (rest.is_some() || path.is_absolute())
+    // `~//abs` would join past home, so a `~/` remainder must be relative.
+    path.is_absolute() != rest.is_some()
         && raw.len() <= 512
         && path.extension().is_some_and(|ext| ext == "jsonl")
         && !path.components().any(|c| c == Component::ParentDir)
@@ -250,7 +251,7 @@ pub fn parse_policy(raw: &str) -> Result<Policy, String> {
     let audit = match file.audit {
         None => AuditSettings::default(),
         Some(a) => {
-            if !(65_536..=52_428_800).contains(&a.max_file_bytes) {
+            if !(65_536..=MAX_AUDIT_FILE_BYTES).contains(&a.max_file_bytes) {
                 return Err(
                     "mcp-policy.toml audit.max_file_bytes must be 65536..=52428800".to_owned(),
                 );
@@ -463,22 +464,43 @@ impl McpBridge {
             return;
         }
         let path = match settings.log_path.as_deref() {
-            None => self.audit_path.clone(),
-            Some(raw) => raw
-                .strip_prefix("~/")
-                .map_or_else(|| PathBuf::from(raw), |rest| self.home.join(rest)),
+            None => Ok(self.audit_path.clone()),
+            Some(raw) => match raw.strip_prefix("~/") {
+                Some(rest) => refuse_symlinked_ancestors(&self.home, Path::new(rest)),
+                None => refuse_symlinked_ancestors(Path::new("/"), Path::new(raw)),
+            },
         };
-        if let Err(err) = append_audit(&path, settings, tool, decision, arg_bytes) {
+        if let Err(err) =
+            path.and_then(|path| append_audit(&path, settings, tool, decision, arg_bytes))
+        {
             eprintln!("owo-print mcp: audit write failed: {err}");
         }
     }
 }
 
+/// `root.join(rest)` once no existing dir between `root` and the file is a symlink; the leaf
+/// dir and file get their own checks in `append_audit`.
+fn refuse_symlinked_ancestors(root: &Path, rest: &Path) -> io::Result<PathBuf> {
+    for dir in rest.ancestors().skip(1).map(|a| root.join(a)) {
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{}: audit log_path may not pass through a symlink",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(root.join(rest))
+}
+
 /// Writes one redacted JSONL line, creating the private parent dir if needed.
 ///
-/// First prunes entries older than `retention_days` from the log and `<path>.1`, then rotates
-/// the log to `<path>.1` when the line would push it past `max_file_bytes`, replacing any
-/// older rotation. Fails on any I/O or ownership/mode check error.
+/// Rotates the log to `<path>.1` first when the line would push it past `max_file_bytes`,
+/// replacing any older rotation. Fails on any I/O or ownership/mode check error. Retention
+/// then runs best effort, so a prune failure never costs the audit line; it only runs on
+/// audited calls, so a quiet log keeps old entries until the next one.
 fn append_audit(
     path: &Path,
     settings: &AuditSettings,
@@ -495,9 +517,7 @@ fn append_audit(
         .map_or(0, |d| d.as_secs());
     let mut rotated = path.as_os_str().to_owned();
     rotated.push(".1");
-    let cutoff = ts.saturating_sub(u64::from(settings.retention_days) * 86_400);
-    prune_expired(path, cutoff)?;
-    prune_expired(Path::new(&rotated), cutoff)?;
+    let rotated = PathBuf::from(rotated);
     let mut line = serde_json::to_vec(&json!({
         "ts": ts,
         "pid": std::process::id(),
@@ -511,35 +531,64 @@ fn append_audit(
     let mut file = open_audit(path)?;
     if file.metadata()?.len() + line.len() as u64 > settings.max_file_bytes {
         drop(file);
-        fs::rename(path, rotated)?;
+        fs::rename(path, &rotated)?;
         file = open_audit(path)?;
     }
-    file.write_all(&line)
+    file.write_all(&line)?;
+    drop(file);
+    let cutoff = ts.saturating_sub(u64::from(settings.retention_days) * 86_400);
+    if let Err(err) = prune_expired(path, &rotated, cutoff) {
+        eprintln!("owo-print mcp: audit retention prune failed: {err}");
+    }
+    Ok(())
 }
 
-/// Drops the leading entries whose `ts` is before `cutoff`; entries are appended in time
-/// order, so the first fresh or unparseable line ends the prune and foreign lines survive.
-///
-/// shortcut: reads the whole log on every audited call; fine at the 5 MiB default, upgrade to
-/// a first-line check if large `max_file_bytes` logs make calls slow.
-fn prune_expired(path: &Path, cutoff: u64) -> io::Result<()> {
-    let Some(raw) = read_private_file(path, MAX_AUDIT_READ_BYTES)? else {
-        return Ok(());
-    };
-    let expired: usize = raw
-        .split_inclusive('\n')
-        .take_while(|line| {
-            serde_json::from_str::<Value>(line)
-                .ok()
-                .and_then(|entry| entry.get("ts").and_then(Value::as_u64))
-                .is_some_and(|ts| ts < cutoff)
-        })
-        .map(str::len)
-        .sum();
-    if expired == 0 {
+/// Drops entries older than `cutoff` without ever rewriting the live log, which other OwO
+/// products append to: an expired live log is rotated to `<path>.1` (any older rotation holds
+/// only older, so expired, entries), then the expired head of `<path>.1` is cut.
+fn prune_expired(path: &Path, rotated: &Path, cutoff: u64) -> io::Result<()> {
+    if first_entry_expired(path, cutoff)? {
+        fs::rename(path, rotated)?;
+    }
+    if !first_entry_expired(rotated, cutoff)? {
         return Ok(());
     }
-    write_atomic_private(path, &raw.as_bytes()[expired..])
+    let Some(raw) = read_private_file(rotated, MAX_AUDIT_FILE_BYTES)? else {
+        return Ok(());
+    };
+    // Entries are in time order, so the first fresh or unparseable line ends the cut and
+    // foreign lines survive.
+    let expired: usize = raw
+        .split_inclusive('\n')
+        .take_while(|line| entry_expired(line, cutoff))
+        .map(str::len)
+        .sum();
+    write_atomic_private(rotated, &raw.as_bytes()[expired..])
+}
+
+/// Whether the first line of `path` (if any) is an entry with `ts` before `cutoff`. Reads at
+/// most 4 KiB; ownership and mode are checked by whatever reads or appends the file next.
+fn first_entry_expired(path: &Path, cutoff: u64) -> io::Result<bool> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let mut first = String::new();
+    BufReader::new(file.take(4096)).read_line(&mut first)?;
+    Ok(entry_expired(&first, cutoff))
+}
+
+/// Whether `line` is a JSON entry whose `ts` is before `cutoff`.
+fn entry_expired(line: &str, cutoff: u64) -> bool {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|entry| entry.get("ts").and_then(Value::as_u64))
+        .is_some_and(|ts| ts < cutoff)
 }
 
 /// Opens the log for append (`O_NOFOLLOW`), refusing a foreign-owned or non-`0600` file.
