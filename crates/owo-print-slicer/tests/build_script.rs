@@ -296,12 +296,16 @@ fn a_timeout_kills_the_whole_process_group() -> TestResult {
     assert_group_reaped(&ws.out())
 }
 
-/// Set only in the copy of this test binary that the SIGINT test re-executes and signals.
+/// Set only in the copy of this test binary that a SIGINT test re-executes and signals.
 const SIGINT_CHILD_VAR: &str = "OWO_BUILD_SCRIPT_SIGINT_OUT";
 
-#[test]
-fn sigint_reaches_the_script_group_and_then_ends_the_runner() -> TestResult {
+/// Re-runs test `name` in a child copy of this binary, where it runs `script` through the
+/// runner with a 60 s timeout; once the grandchild is up, SIGINTs that copy and asserts it
+/// dies of SIGINT within `within` and leaves no process of the script's group behind.
+fn sigint_case(name: &str, script: &str, within: Duration) -> TestResult {
     if let Some(out) = std::env::var_os(SIGINT_CHILD_VAR) {
+        // SAFETY: plain integers; undoes a SIG_IGN inherited from whoever runs cargo test.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
         let out = PathBuf::from(out);
         let result = Build123dRunner::new(&out.with_file_name("python3"))?
             .with_timeout(Duration::from_secs(60))
@@ -310,13 +314,10 @@ fn sigint_reaches_the_script_group_and_then_ends_the_runner() -> TestResult {
     }
 
     let ws = Workspace::new("sigint")?;
-    ws.script("spawn.py", SPAWNS_GRANDCHILDREN)?;
+    ws.script("spawn.py", script)?;
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args([
-        "--exact",
-        "sigint_reaches_the_script_group_and_then_ends_the_runner",
-        "--nocapture",
-    ]);
+    cmd.args(["--exact", name, "--nocapture"])
+        .stdout(std::process::Stdio::null());
     cmd.env(SIGINT_CHILD_VAR, ws.out());
     let mut child = cmd.spawn()?;
     let child_pid = libc::pid_t::try_from(child.id())?;
@@ -330,11 +331,32 @@ fn sigint_reaches_the_script_group_and_then_ends_the_runner() -> TestResult {
         }
         thread::sleep(Duration::from_millis(50));
     }
+    let signalled = Instant::now();
     // SAFETY: SIGINT to the test-binary copy spawned above, which is not yet reaped.
     assert_eq!(unsafe { libc::kill(child_pid, libc::SIGINT) }, 0);
 
     let status = child.wait()?;
+    let elapsed = signalled.elapsed();
     assert_group_reaped(&ws.out())?;
     assert_eq!(status.signal(), Some(libc::SIGINT), "{status}");
+    assert!(elapsed < within, "took {elapsed:?} to end after SIGINT");
     Ok(())
+}
+
+#[test]
+fn sigint_reaches_the_script_group_and_then_ends_the_runner() -> TestResult {
+    sigint_case(
+        "sigint_reaches_the_script_group_and_then_ends_the_runner",
+        SPAWNS_GRANDCHILDREN,
+        Duration::from_secs(15),
+    )
+}
+
+#[test]
+fn a_script_ignoring_sigint_is_killed_after_the_grace() -> TestResult {
+    sigint_case(
+        "a_script_ignoring_sigint_is_killed_after_the_grace",
+        &format!("trap '' INT\n{SPAWNS_GRANDCHILDREN}"),
+        Duration::from_secs(15),
+    )
 }

@@ -33,6 +33,9 @@ pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 15;
 /// Maximum captured stdout/stderr tail byte count per subprocess invocation (64 KiB).
 pub const MAX_STDIO_CAPTURE_BYTES: usize = 64 * 1024;
 
+/// How long a group may run on after a forwarded signal before it is `SIGKILL`ed.
+const SIGNAL_GRACE: Duration = Duration::from_secs(2);
+
 /// Polling cadence while waiting for a child slicer process to finish or time out.
 const CHILD_WAIT_POLL_INTERVAL_MS: u64 = 20;
 
@@ -602,10 +605,11 @@ impl CliSlicerBackend {
 /// in `cwd` when given; keeps the last `MAX_STDIO_CAPTURE_BYTES` of each stream and kills
 /// and reaps the child at `timeout`.
 ///
-/// The child leads its own process group: at `timeout` the whole group is `SIGKILL`ed,
-/// also when a grandchild still holds the output pipes after the child exits (`Timeout`).
-/// A SIGINT/SIGTERM to this process is forwarded to the group; once the group is killed
-/// and reaped, the signal is re-raised so this process still ends the way it would have.
+/// The child leads its own process group: at `timeout` the group is `SIGKILL`ed, also
+/// when a grandchild still holds the output pipes after the child exits (`Timeout`); one
+/// that left the group (`setsid`) survives. SIGINT/SIGTERM/SIGHUP/SIGQUIT to this process
+/// are forwarded to the group, which gets `SIGNAL_GRACE` before `SIGKILL`; once no group is
+/// left, the signal is re-raised so this process still ends the way it would have.
 pub(crate) fn run_bounded(
     program: &Path,
     argv: &[OsString],
@@ -613,7 +617,7 @@ pub(crate) fn run_bounded(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<CommandCapture, SlicerError> {
-    let deadline =
+    let mut deadline =
         Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| SlicerError::InvalidArgument {
@@ -680,9 +684,14 @@ pub(crate) fn run_bounded(
                 break exit_status;
             }
             None => {
+                if caught_signal() {
+                    deadline = Instant::now()
+                        .checked_add(SIGNAL_GRACE)
+                        .map_or(deadline, |grace| deadline.min(grace));
+                }
                 if Instant::now() >= deadline {
                     child_guard.kill_and_reap();
-                    // Snapshot captured stderr tail without blocking on leaked grandchild pipe FDs.
+                    // Snapshot the stderr tail without blocking on grandchild pipe FDs still closing.
                     return Err(timed_out());
                 }
                 thread::sleep(poll_sleep);
