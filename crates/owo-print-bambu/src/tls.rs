@@ -29,7 +29,12 @@ pub struct TlsPinMismatchRecord {
 /// A verifier refusal, carrying the pin mismatch (if that was the cause) inside the
 /// handshake's own error.
 #[derive(Debug)]
-struct VerifierFailure(String, Option<TlsPinMismatchRecord>);
+struct VerifierFailure(
+    /// Human-readable refusal, the error's `Display`.
+    String,
+    /// The pin mismatch behind the refusal; `None` for any other cause.
+    Option<TlsPinMismatchRecord>,
+);
 
 impl fmt::Display for VerifierFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -151,6 +156,8 @@ impl PinnedLanCertVerifier {
         *guard = None;
     }
 
+    /// Stores `expected`/`actual` as [`Self::last_mismatch`] and returns the same record, for
+    /// the refusing handshake's own error to carry.
     fn record_mismatch(&self, expected: &[u8; 32], actual: &[u8; 32]) -> TlsPinMismatchRecord {
         let record = TlsPinMismatchRecord {
             expected: encode_hex_32(expected),
