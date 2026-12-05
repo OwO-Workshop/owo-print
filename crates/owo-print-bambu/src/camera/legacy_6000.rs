@@ -21,7 +21,7 @@ use crate::camera::{
     BAMBU_CAMERA_USERNAME, BambuCameraConfig, CAMERA_SHUTDOWN_TIMEOUT_SECS, current_timestamp_ms,
 };
 use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config};
-use crate::transport::map_tls_error;
+use crate::transport::map_handshake_error;
 
 /// Exact byte length of the `:6000` binary authentication packet.
 pub const LEGACY_AUTH_PACKET_LEN: usize = 80;
@@ -265,7 +265,7 @@ pub(crate) async fn start_legacy_6000_stream(
     let mut tls = timeout(config.io_timeout, connector.connect(server_name, tcp))
         .await
         .map_err(|_| PrintError::ProtocolError("legacy camera TLS handshake timed out".to_owned()))?
-        .map_err(|err| map_tls_error(&verifier, "legacy camera TLS handshake failed", err))?;
+        .map_err(|err| map_handshake_error("legacy camera TLS handshake failed", &err))?;
 
     let auth_packet = build_legacy_auth_packet(BAMBU_CAMERA_USERNAME, &access_code)?;
     drop(access_code);

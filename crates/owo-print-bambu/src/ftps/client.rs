@@ -34,7 +34,9 @@ use crate::ftps::{
     FTPS_MAX_LIST_ENTRIES, FTPS_UPLOAD_CHUNK_BYTES,
 };
 use crate::tls::{PinnedLanCertVerifier, lan_crypto_provider, parse_sha256_hex};
-use crate::transport::{encode_hex_lower, load_access_code, map_tls_error, read_bounded_utf8_line};
+use crate::transport::{
+    encode_hex_lower, load_access_code, map_handshake_error, read_bounded_utf8_line,
+};
 
 /// Capacity of the shared `rustls` `ClientSessionMemoryCache` across control & PASV data sockets.
 const FTPS_SESSION_CACHE_CAPACITY: usize = 32;
@@ -316,7 +318,7 @@ impl BambuFtpsUploader {
         )
         .await
         .map_err(|_| PrintError::ProtocolError("FTPS control TLS handshake timed out".to_owned()))?
-        .map_err(|err| map_tls_error(&verifier, "FTPS control TLS handshake failed", err))?;
+        .map_err(|err| map_handshake_error("FTPS control TLS handshake failed", &err))?;
 
         if let Some(fp) = verifier.captured_fingerprint_hex() {
             let mut guard = self
@@ -374,7 +376,6 @@ impl BambuFtpsUploader {
             ctrl,
             connector,
             server_name,
-            verifier,
         })
     }
 
@@ -423,8 +424,7 @@ impl BambuFtpsUploader {
         match data_tls_res {
             Ok(Ok(stream)) => Ok(stream),
             Ok(Err(err)) => {
-                let mapped =
-                    map_tls_error(&session.verifier, "FTPS data TLS handshake failed", err);
+                let mapped = map_handshake_error("FTPS data TLS handshake failed", &err);
                 if matches!(mapped, PrintError::TlsPinMismatch { .. }) {
                     return Err(mapped);
                 }
@@ -475,8 +475,6 @@ struct ControlSession {
     connector: TlsConnector,
     /// Server name reused verbatim so the data handshake resumes.
     server_name: ServerName<'static>,
-    /// Verifier whose recorded mismatch turns a failed handshake into `TlsPinMismatch`.
-    verifier: Arc<PinnedLanCertVerifier>,
 }
 
 /// Keeps the `.3mf` / `.gcode.3mf` entries of an `NLST` listing: last path segment only, no
