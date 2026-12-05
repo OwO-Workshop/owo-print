@@ -23,9 +23,9 @@ use owo_print_bambu::BambuLanBackend;
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
     CredentialStore, FleetConfig, GcodeFilter, LightMode, MAX_APPROVAL_TTL_SECS,
-    MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId, PrinterModel, PrinterProfile,
-    PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps,
-    UploadTarget, system_unix_ms,
+    MAX_CONFIG_TOML_BYTES, PrintQueue, PrinterBackend, PrinterCommand, PrinterId, PrinterModel,
+    PrinterProfile, PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload,
+    TempCaps, UploadTarget, system_unix_ms,
 };
 use owo_print_slicer::{
     MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, inspect_3mf,
@@ -124,7 +124,7 @@ pub struct PrintService {
     pub slices_dir: PathBuf,
     /// Private `0700` dir holding the frozen copy each staged upload will send.
     pub upload_dir: PathBuf,
-    /// `queue.json`, whose plate gate `owo_print_get_status` advances.
+    /// `queue.json`, whose plate gate the plate watch and `owo_print_get_status` advance.
     pub queue_file: PathBuf,
     /// Largest camera frame written to disk; bigger frames fail the call.
     pub max_snapshot_bytes: usize,
@@ -188,9 +188,15 @@ impl PrintService {
         skipped
     }
 
-    /// Disconnects every printer whose last live call is at least `idle` old and returns how
-    /// many it disconnected. A failed disconnect is logged and the printer still counts as idle.
+    /// Disconnects every printer whose last live call is at least `idle` old, except those
+    /// with a `Printing` plate, and returns how many it disconnected. A failed disconnect is
+    /// logged and the printer still counts as idle.
     pub fn disconnect_idle(&self, idle: Duration) -> Result<usize, String> {
+        // Explicit rather than relying on the watch's stamps, which a 1-4 s idle timeout outruns.
+        let printing = self.printing_plates().unwrap_or_else(|err| {
+            eprintln!("owo-printd: idle reaper ignores the plate gate: {err}");
+            Vec::new()
+        });
         let stale: Vec<PrinterId> = {
             let mut used = self
                 .last_used
@@ -198,7 +204,7 @@ impl PrintService {
                 .map_err(|_| "last-use lock poisoned".to_owned())?;
             let stale = used
                 .iter()
-                .filter(|(_, at)| at.elapsed() >= idle)
+                .filter(|(id, at)| at.elapsed() >= idle && !printing.contains(id))
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
             for id in &stale {
@@ -283,7 +289,13 @@ impl PrintService {
                 to_json(&without_thumbnail_bytes(manifest))
             }
             "owo_print_get_approval" => self.get_approval(&parse::<ApprovalArgs>(arguments)?),
-            "owo_print_upload_and_start_print" => self.upload_and_start(parse(arguments)?),
+            "owo_print_upload_and_start_print" => {
+                let args: StartArgs = parse(arguments)?;
+                let profile = self.printer(&args.printer_id)?;
+                // Ad-hoc starts need a ready plate; queued jobs start via owo_print_queue_start_next.
+                self.plate_gate(&profile.id, |q, p| q.may_start(p, None))?;
+                self.upload_and_start(args)
+            }
             "owo_print_pause_print" | "owo_print_resume_print" | "owo_print_stop_print" => {
                 self.job_control(name, arguments)
             }
@@ -601,7 +613,8 @@ impl PrintService {
     /// with a bed snapshot.
     ///
     /// The copy is deleted when validation rejects it; the source file is never touched.
-    fn upload_and_start(&self, args: StartArgs) -> ToolResult {
+    /// Checks no plate gate; callers do.
+    pub(crate) fn upload_and_start(&self, args: StartArgs) -> ToolResult {
         let profile = self.printer(&args.printer_id)?;
         let source = self.input_file("file_path", &args.file_path)?;
         let file_name = source
@@ -820,6 +833,9 @@ impl PrintService {
             other => return Err(format!("unknown tool: {other}")),
         };
         let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
+        if matches!(cmd, PrinterCommand::Resume) {
+            self.plate_gate(&profile.id, PrintQueue::may_resume)?;
+        }
         let summary = format!("{verb} the active print on {}", profile.id);
         self.stage(action(tool, profile, vec![cmd], summary, danger), snapshot)
     }
@@ -1121,7 +1137,7 @@ struct SlotArg {
 /// `owo_print_upload_and_start_print` arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StartArgs {
+pub(crate) struct StartArgs {
     /// Fleet profile id.
     printer_id: String,
     /// Absolute `.gcode.3mf` path inside the home root.

@@ -132,7 +132,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
         ),
         tool(
             "owo_print_upload_and_start_print",
-            "Validate a local .gcode.3mf and stage a pre-print Micro-Approval Card; uploads and starts only after a human approves.",
+            "Validate a local .gcode.3mf and stage a pre-print Micro-Approval Card; uploads and starts only after a human approves. Refused while the printer's build plate is locked by the queue.",
             schema(
                 json!({
                     "printer_id": printer_id(),
@@ -167,7 +167,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
         ),
         tool(
             "owo_print_resume_print",
-            "Stage a Micro-Approval Card to resume a paused print.",
+            "Stage a Micro-Approval Card to resume a paused print. Refused once the job has ended and the plate awaits a plate-clear card.",
             printer_only(),
             false,
         ),

@@ -17,6 +17,11 @@ use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
 use owo_print_core::MacOsKeychainStore;
 
+/// Gap between plate-watch sweeps of printers with a `Printing` plate.
+// shortcut: a job that prepares, runs and ends inside one gap is never seen started, so its
+// plate stays `Printing` until a human clears it; subscribe to telemetry changes if that bites.
+const PLATE_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Longest gap between idle-reaper sweeps.
 const MAX_IDLE_SWEEP: Duration = Duration::from_secs(30);
 
@@ -75,6 +80,15 @@ fn run() -> Result<(), String> {
             }
         });
     }
+    let watcher = Arc::clone(&service);
+    thread::spawn(move || {
+        loop {
+            thread::sleep(PLATE_WATCH_INTERVAL);
+            if let Err(err) = watcher.watch_plates() {
+                eprintln!("owo-printd: plate watch: {err}");
+            }
+        }
+    });
     let gate = ConnectionGate::new(MAX_CONNECTIONS);
     loop {
         if let Err(err) = serve_next(&listener, &service, &gate, CONNECTION_IO_TIMEOUT) {
