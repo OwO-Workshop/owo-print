@@ -153,7 +153,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
         ),
         tool(
             "owo_print_upload_and_start_print",
-            "Validate a local .gcode.3mf (a plain .gcode on a klipper-moonraker printer) and stage a pre-print Micro-Approval Card; uploads and starts only after a human approves. Refused while the printer's build plate is locked by the queue.",
+            "Validate a local .gcode.3mf (a plain .gcode on a klipper-moonraker printer) and stage a pre-print Micro-Approval Card; uploads and starts only after a human approves. Refused while the printer's build plate is locked by the queue; once approved, the print locks the plate until a human approves owo_print_queue_confirm_plate_cleared.",
             schema(
                 json!({
                     "printer_id": printer_id(),

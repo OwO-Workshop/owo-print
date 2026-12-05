@@ -73,9 +73,10 @@ fn run() -> Result<(), String> {
     if !idle.is_zero() {
         let reaper = Arc::clone(&service);
         thread::spawn(move || {
+            let mut last = None;
             loop {
                 thread::sleep(idle.min(MAX_IDLE_SWEEP));
-                if let Err(err) = reaper.disconnect_idle(idle) {
+                if let Some(err) = new_error(&mut last, reaper.disconnect_idle(idle).err()) {
                     eprintln!("owo-printd: idle reaper: {err}");
                 }
             }

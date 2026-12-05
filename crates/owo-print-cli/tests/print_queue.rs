@@ -651,6 +651,14 @@ fn a_corrupt_queue_file_blocks_adhoc_starts_and_names_the_file_and_the_fix() -> 
     let start = adhoc_start(&service, &dir, "two.gcode.3mf");
     assert!(start.is_err_and(|e| named(&e)), "fail closed");
     assert!(service.watch_plates().is_err_and(|e| named(&e)));
+    // Without the plate states, the reaper can't tell a printing printer: it drops nobody.
+    service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" }));
+    assert!(
+        service
+            .disconnect_idle(Duration::ZERO)
+            .is_err_and(|e| named(&e))
+    );
+    assert_eq!(sim.disconnects.load(Ordering::SeqCst), 0);
     assert_eq!(sim.mutations(), 0);
     Ok(())
 }

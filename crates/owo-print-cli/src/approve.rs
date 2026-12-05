@@ -366,17 +366,18 @@ impl PrintService {
                 .ok_or_else(|| BACKEND_NOT_CONNECTED.to_owned())?,
         );
         let action = record.action.clone();
-        // The connect below may revive an idle-disconnected printer; unstamped, it would never
-        // be reaped again.
-        self.mark_used(&action.printer_id)?;
+        let printer = action.printer_id.clone();
         // One dispatch at a time, so two approved uploads of the same file name can't
         // interleave between one card's upload and its start.
         let _one_dispatch = self
             .dispatch_lock
             .lock()
             .map_err(|_| "dispatch lock poisoned".to_owned())?;
+        // The connect below may revive an idle-disconnected printer; unstamped, it would never
+        // be reaped again. Stamped again after, since a long upload can outlast the idle timeout.
+        self.mark_used(&printer)?;
         // The shared runtime keeps the MQTT event loop alive past this call.
-        crate::service::runtime()?.block_on(async move {
+        let dispatched = crate::service::runtime()?.block_on(async move {
             backend.connect().await.map_err(|err| err.to_string())?;
             if let Some(upload) = &action.upload {
                 let sent = backend
@@ -406,7 +407,9 @@ impl PrintService {
                 action.commands.len(),
                 action.printer_id
             ))
-        })
+        });
+        self.mark_used(&printer)?;
+        dispatched
     }
 
     /// The card's copy sits directly in `uploads/`; card files on disk can be tampered with,

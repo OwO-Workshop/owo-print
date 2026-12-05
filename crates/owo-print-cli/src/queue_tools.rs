@@ -189,12 +189,15 @@ impl PrintService {
     /// Feeds one telemetry `gcode_state` to the plate gate in `queue.json`; returns whether
     /// the telemetry was fresh enough to feed.
     ///
-    /// Telemetry with no age or older than [`MAX_TELEMETRY_AGE`] (e.g. cached while MQTT
-    /// reconnects) is skipped, so the plate keeps its state. Never fails or blocks the
-    /// telemetry read: errors are logged, a busy lock skips this sample (the watch takes the
-    /// next one), and without a queue file nothing is created.
+    /// Telemetry without a monotonic stamp or older than [`MAX_TELEMETRY_AGE`] (e.g. cached
+    /// while MQTT reconnects) is skipped, so the plate keeps its state. Never fails or blocks
+    /// the telemetry read: errors are logged, a busy lock skips this sample (the watch takes
+    /// the next one), and without a queue file nothing is created.
     pub(crate) fn observe_plate(&self, id: &PrinterId, telemetry: &PrinterTelemetry) -> bool {
-        if telemetry.age().is_none_or(|age| age > MAX_TELEMETRY_AGE) {
+        if telemetry
+            .received_at
+            .is_none_or(|at| at.elapsed() > MAX_TELEMETRY_AGE)
+        {
             return false;
         }
         if !self.queue_file.exists() {

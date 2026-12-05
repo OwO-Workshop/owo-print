@@ -189,12 +189,12 @@ impl PrintService {
     /// Disconnects every printer whose last live call is at least `idle` old, except those
     /// with a `Printing` plate, and returns how many it disconnected. A failed disconnect is
     /// logged and the printer still counts as idle.
+    ///
+    /// Fails, disconnecting nothing, when `queue.json` is unreadable: a printing printer
+    /// can't be told apart then.
     pub fn disconnect_idle(&self, idle: Duration) -> Result<usize, String> {
         // Explicit rather than relying on the watch's stamps, which a 1-4 s idle timeout outruns.
-        let printing = self.printing_plates().unwrap_or_else(|err| {
-            eprintln!("owo-printd: idle reaper ignores the plate gate: {err}");
-            Vec::new()
-        });
+        let printing = self.printing_plates()?;
         let stale: Vec<PrinterId> = {
             let mut used = self
                 .last_used
