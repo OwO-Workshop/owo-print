@@ -428,10 +428,10 @@ exit 0
     .with_staging_root(root.path().to_path_buf());
     let req = SliceRequest::new(vec![model.clone()], output_path.clone());
 
-    assert!(
-        backend.slice(&req).is_err(),
-        "planted destination must fail the slice"
-    );
+    match backend.slice(&req) {
+        Err(SlicerError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        other => return Err(format!("expected Io(AlreadyExists), got {other:?}").into()),
+    }
     assert!(fs::symlink_metadata(&output_path)?.file_type().is_symlink());
     assert_eq!(fs::read_link(&output_path)?, victim);
     assert_eq!(fs::read_to_string(&victim)?, "keep me");

@@ -1180,6 +1180,9 @@ impl Drop for TempFileGuard {
 ///
 /// `link(2)` is atomic and fails with `EEXIST` on any existing entry, symlinks included, so
 /// anything planted at `destination` during the slice is never replaced; `rename(2)` would.
+///
+/// shortcut: filesystems without hard links (exFAT, SMB) fail closed here; if a caller ever
+/// needs one, add a `create_new` + copy + fsync fallback, never `rename`.
 fn move_staged_output_atomically(staged: &Path, destination: &Path) -> Result<(), SlicerError> {
     fs::set_permissions(staged, Permissions::from_mode(MODE_FILE_OWNER_ONLY))?;
     // Flush staged file data to disk before placing it (policies/security.md §6).
