@@ -1064,7 +1064,7 @@ fn normalized_parent(path: &Path) -> &Path {
     }
 }
 
-/// Validates that an output path names a non-symlink file inside an existing non-symlink parent directory.
+/// Validates that an output path names a not-yet-existing file inside an existing non-symlink parent directory.
 fn validate_output_destination(path: &Path) -> Result<(), SlicerError> {
     validate_safe_arg_path(path, "output_path")?;
     if path.file_name().is_none() {
@@ -1074,19 +1074,11 @@ fn validate_output_destination(path: &Path) -> Result<(), SlicerError> {
         });
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(SlicerError::InvalidPath {
-                    path: path.to_path_buf(),
-                    reason: "output_path must not be a symlink".to_owned(),
-                });
-            }
-            if !meta.is_file() {
-                return Err(SlicerError::InvalidPath {
-                    path: path.to_path_buf(),
-                    reason: "output_path exists and is not a regular file".to_owned(),
-                });
-            }
+        Ok(_) => {
+            return Err(SlicerError::InvalidPath {
+                path: path.to_path_buf(),
+                reason: "output_path already exists; slices never overwrite".to_owned(),
+            });
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
@@ -1171,37 +1163,29 @@ impl Drop for StagingDir {
     }
 }
 
-/// RAII cleanup guard removing an uncommitted atomic sibling temp file on error or early return.
+/// RAII cleanup guard removing an atomic sibling temp file once it is linked or abandoned.
 struct TempFileGuard {
-    /// Path to unlink on drop unless disarmed after `rename(2)` succeeds.
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
+    /// Path to unlink on drop.
+    path: PathBuf,
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(ref p) = self.path {
-            let _ = fs::remove_file(p);
-        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
-/// Sets `0600` permissions, fsyncs `staged`, and atomically renames it to `destination` (with same-FS copy fallback on `EXDEV`).
+/// Sets `0600` permissions, fsyncs `staged`, and places it at `destination` with `link(2)`
+/// (with a sibling-copy fallback on `EXDEV`).
+///
+/// `link(2)` is atomic and fails with `EEXIST` on any existing entry, symlinks included, so
+/// anything planted at `destination` during the slice is never replaced; `rename(2)` would.
 fn move_staged_output_atomically(staged: &Path, destination: &Path) -> Result<(), SlicerError> {
     fs::set_permissions(staged, Permissions::from_mode(MODE_FILE_OWNER_ONLY))?;
-    // Flush staged file data to disk before atomic rename(2) (policies/security.md §6).
+    // Flush staged file data to disk before placing it (policies/security.md §6).
     File::open(staged)?.sync_all()?;
 
-    match fs::rename(staged, destination) {
+    match fs::hard_link(staged, destination) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
             let parent = normalized_parent(destination);
@@ -1220,15 +1204,16 @@ fn move_staged_output_atomically(staged: &Path, destination: &Path) -> Result<()
                     Err(open_err) if open_err.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(open_err) => return Err(SlicerError::Io(open_err)),
                 };
-                let mut guard = TempFileGuard::new(sibling_tmp.clone());
+                let _guard = TempFileGuard {
+                    path: sibling_tmp.clone(),
+                };
 
                 let mut src_file = File::open(staged)?;
                 io::copy(&mut src_file, &mut dst_file)?;
                 dst_file.sync_all()?;
                 drop(dst_file);
 
-                fs::rename(&sibling_tmp, destination)?;
-                guard.disarm();
+                fs::hard_link(&sibling_tmp, destination)?;
                 return Ok(());
             }
 
