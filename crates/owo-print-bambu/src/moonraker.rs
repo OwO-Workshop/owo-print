@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use owo_print_core::{
-    CameraFrameStream, CredentialStore, GcodeState, LanGuard, LanSocketAddr, NozzleState,
-    PrintError, PrinterBackend, PrinterBackendKind, PrinterCommand, PrinterProfile,
-    PrinterTelemetry, ProgressCallback, UploadTarget, UploadedProjectFile,
+    AccessCode, CameraFrameStream, CredentialStore, GcodeState, LanGuard, LanSocketAddr,
+    MAX_GCODE_LINE_BYTES, NozzleState, PrintError, PrinterBackend, PrinterBackendKind,
+    PrinterCommand, PrinterProfile, PrinterTelemetry, ProgressCallback, UploadTarget,
+    UploadedProjectFile,
 };
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
@@ -25,7 +26,6 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
-use zeroize::Zeroizing;
 
 use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config};
 use crate::transport::map_tls_error;
@@ -34,13 +34,14 @@ use crate::transport::map_tls_error;
 pub const MOONRAKER_TLS_PORT: u16 = 7130;
 
 /// Largest Moonraker response accepted, headers included.
-pub const MOONRAKER_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// Longest G-code line sent through `SendGcodeLine`.
-pub const MOONRAKER_MAX_GCODE_BYTES: usize = 1024;
-
-/// Bound on connect, handshake, and the whole request/response exchange.
+/// Bound on connect, handshake and sending a request, and on a telemetry poll's answer.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a command may run before Moonraker answers: it replies only once Klipper has
+/// finished the script, and homing or heat-and-wait takes minutes.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How often the background task refreshes telemetry while connected.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -51,8 +52,9 @@ const QUERY_PATH: &str =
 
 /// A Klipper printer on the LAN, reached only through Moonraker over pinned TLS.
 ///
-/// The optional Moonraker API key is read from the `CredentialStore` per request and sent as
-/// `X-Api-Key`; with none stored, requests carry no key (Moonraker `trusted_clients`).
+/// The optional Moonraker API key is read from the `CredentialStore` (once per connect for the
+/// poller, once per command) and sent as `X-Api-Key`; with none stored, requests carry no key
+/// (Moonraker `trusted_clients`).
 pub struct MoonrakerBackend {
     inner: Arc<Inner>,
     /// Background telemetry poller while connected.
@@ -82,7 +84,7 @@ impl fmt::Debug for MoonrakerBackend {
 
 impl MoonrakerBackend {
     /// A backend for Moonraker at `addr`, pinned to `pin_sha256_hex` or TOFU when `None`.
-    /// Opens no connection.
+    /// Opens no connection. Fails with `ConfigError` for a malformed pin.
     pub fn new(
         addr: LanSocketAddr,
         account: String,
@@ -129,55 +131,84 @@ impl MoonrakerBackend {
         )
     }
 
+    /// Whether this backend can carry `cmd` today; staging refuses the rest so no card is
+    /// approved only to fail at dispatch.
+    #[must_use]
+    pub fn supports(cmd: &PrinterCommand) -> bool {
+        matches!(
+            cmd,
+            PrinterCommand::PushAll
+                | PrinterCommand::Pause
+                | PrinterCommand::Resume
+                | PrinterCommand::Stop
+                | PrinterCommand::SetBedTemp { .. }
+                | PrinterCommand::SetNozzleTemp { .. }
+                | PrinterCommand::SendGcodeLine { .. }
+        )
+    }
+
     fn poller(&self) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
         self.poller.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Inner {
+    /// The stored API key, if any.
+    fn key(&self) -> Result<Option<AccessCode>, PrintError> {
+        self.credentials.get_access_code(&self.account)
+    }
+
     /// Queries the printer objects and publishes the mapped, freshly stamped snapshot.
-    async fn poll(&self) -> Result<(), PrintError> {
-        let result = self.request("GET", QUERY_PATH, None).await?;
+    async fn poll(&self, key: Option<&AccessCode>) -> Result<(), PrintError> {
+        let result = self
+            .request(key, "GET", QUERY_PATH, None, IO_TIMEOUT)
+            .await?;
         let mut telemetry = map_moonraker_status(&result["status"]);
         telemetry.stamp_received();
         self.telemetry.send_replace(Some(telemetry));
         Ok(())
     }
 
-    /// Runs one Klipper G-code script through `/printer/gcode/script`.
-    async fn script(&self, script: &str) -> Result<(), PrintError> {
-        let body = json!({ "script": script });
-        self.request("POST", "/printer/gcode/script", Some(&body))
+    /// POSTs one command, with a fresh key lookup and the long command wait.
+    async fn post(&self, path: &str, body: Option<&Value>) -> Result<(), PrintError> {
+        let key = self.key()?;
+        self.request(key.as_ref(), "POST", path, body, COMMAND_TIMEOUT)
             .await
             .map(|_| ())
     }
 
+    /// Runs one Klipper G-code script through `/printer/gcode/script`.
+    async fn script(&self, script: &str) -> Result<(), PrintError> {
+        self.post("/printer/gcode/script", Some(&json!({ "script": script })))
+            .await
+    }
+
     /// One HTTPS request on a fresh `Connection: close` session; returns the JSON `result`.
+    /// Connect, handshake and send are bounded by `IO_TIMEOUT`, the answer by `wait`.
     async fn request(
         &self,
+        key: Option<&AccessCode>,
         method: &str,
         path: &str,
         body: Option<&Value>,
+        wait: Duration,
     ) -> Result<Value, PrintError> {
         let body = body.map(Value::to_string).unwrap_or_default();
-        let key = self.credentials.get_access_code(&self.account)?;
-        let mut head = Zeroizing::new(format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
+        let content_type = if body.is_empty() {
+            ""
+        } else {
+            "Content-Type: application/json\r\n"
+        };
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n{content_type}",
             self.addr,
             body.len()
-        ));
-        if !body.is_empty() {
-            head.push_str("Content-Type: application/json\r\n");
-        }
-        if let Some(key) = &key {
-            head.push_str("X-Api-Key: ");
-            head.push_str(key.expose_secret());
-            head.push_str("\r\n");
-        }
-        head.push_str("\r\n");
-        head.push_str(&body);
+        );
+        let timed_out = |what: &str| {
+            PrintError::ProtocolError(format!("Moonraker {what} at {} timed out", self.addr))
+        };
 
-        let exchange = async {
+        let send = async {
             let tcp = TcpStream::connect(self.addr.to_socket_addr()).await?;
             let name = ServerName::IpAddress(IpAddr::V4(self.addr.ip().addr()).into());
             let mut tls = TlsConnector::from(Arc::clone(&self.tls))
@@ -185,11 +216,28 @@ impl Inner {
                 .await
                 .map_err(|err| map_tls_error(&self.verifier, "Moonraker TLS handshake", err))?;
             tls.write_all(head.as_bytes()).await?;
+            // The key goes straight from the zeroizing AccessCode to the TLS writer, never into
+            // a growable buffer whose freed copies would keep it.
+            if let Some(key) = key {
+                tls.write_all(b"X-Api-Key: ").await?;
+                tls.write_all(key.expose_secret().as_bytes()).await?;
+                tls.write_all(b"\r\n").await?;
+            }
+            tls.write_all(b"\r\n").await?;
+            tls.write_all(body.as_bytes()).await?;
             tls.flush().await?;
-            read_response(&mut tls).await
+            Ok::<_, PrintError>(tls)
         };
-        timeout(IO_TIMEOUT, exchange).await.map_err(|_| {
-            PrintError::ProtocolError(format!("Moonraker request to {} timed out", self.addr))
+        let mut tls = timeout(IO_TIMEOUT, send)
+            .await
+            .map_err(|_| timed_out("connect or send"))??;
+        timeout(wait, read_response(&mut tls)).await.map_err(|_| {
+            PrintError::ProtocolError(format!(
+                "{method} {path} was sent to Moonraker at {} but got no answer within {} s; \
+                 its outcome is unknown, check the printer before retrying",
+                self.addr,
+                wait.as_secs()
+            ))
         })?
     }
 }
@@ -210,9 +258,9 @@ async fn read_response<S: tokio::io::AsyncRead + Unpin>(
                 "Moonraker closed the connection before a full response".to_owned(),
             ));
         }
-        if buf.len() + n > MOONRAKER_MAX_RESPONSE_BYTES {
+        if buf.len() + n > MAX_RESPONSE_BYTES {
             return Err(PrintError::ProtocolError(format!(
-                "Moonraker response exceeds {MOONRAKER_MAX_RESPONSE_BYTES} bytes"
+                "Moonraker response exceeds {MAX_RESPONSE_BYTES} bytes"
             )));
         }
         buf.extend_from_slice(&chunk[..n]);
@@ -243,8 +291,11 @@ fn parse_response(buf: &[u8]) -> Result<Option<Value>, PrintError> {
             return Err(bad("chunked bodies are not accepted"));
         }
         if name.eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("bad Content-Length"));
+            }
             let parsed = value
-                .trim()
                 .parse::<usize>()
                 .map_err(|_| bad("bad Content-Length"))?;
             if length.replace(parsed).is_some_and(|prev| prev != parsed) {
@@ -274,7 +325,7 @@ fn parse_response(buf: &[u8]) -> Result<Option<Value>, PrintError> {
 /// `virtual_sdcard`) to `PrinterTelemetry`. Unstamped; missing fields stay `None`, and a
 /// missing or unrecognised state reads `Unknown`, which the safety gates treat as busy.
 #[must_use]
-pub fn map_moonraker_status(status: &Value) -> PrinterTelemetry {
+fn map_moonraker_status(status: &Value) -> PrinterTelemetry {
     let text = |v: &Value| v.as_str().map(str::to_owned);
     let temp = |v: &Value| v.as_f64().map(|t| t as f32);
     let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
@@ -334,7 +385,7 @@ fn gcode_line<'a>(
     if line.trim().is_empty() {
         return refuse("must not be empty");
     }
-    if line.len() > MOONRAKER_MAX_GCODE_BYTES {
+    if line.len() > MAX_GCODE_LINE_BYTES {
         return refuse("is too long");
     }
     if line.chars().any(char::is_control) {
@@ -367,14 +418,27 @@ impl PrinterBackend for MoonrakerBackend {
         if self.poller().as_ref().is_some_and(|h| !h.is_finished()) {
             return Ok(());
         }
-        self.inner.poll().await?;
+        let key = self.inner.key()?;
+        self.inner.poll(key.as_ref()).await?;
         let inner = Arc::clone(&self.inner);
         let handle = tokio::spawn(async move {
+            let mut failing = false;
             loop {
                 tokio::time::sleep(POLL_INTERVAL).await;
                 // A failed poll keeps the last snapshot: its received_at ages past
                 // MAX_TELEMETRY_AGE, so approvals fail closed until polls succeed again.
-                let _ = inner.poll().await;
+                // Logged once per outage rather than every 2 s.
+                match inner.poll(key.as_ref()).await {
+                    Ok(()) if failing => {
+                        failing = false;
+                        eprintln!("owo-print: Moonraker at {} answering again", inner.addr);
+                    }
+                    Err(err) if !failing => {
+                        failing = true;
+                        eprintln!("owo-print: Moonraker poll at {} failed: {err}", inner.addr);
+                    }
+                    _ => {}
+                }
             }
         });
         if let Some(old) = self.poller().replace(handle) {
@@ -397,14 +461,11 @@ impl PrinterBackend for MoonrakerBackend {
     }
 
     async fn send_command(&self, cmd: PrinterCommand) -> Result<(), PrintError> {
-        let post = |path: &'static str| async move {
-            self.inner.request("POST", path, None).await.map(|_| ())
-        };
         match cmd {
-            PrinterCommand::PushAll => self.inner.poll().await,
-            PrinterCommand::Pause => post("/printer/print/pause").await,
-            PrinterCommand::Resume => post("/printer/print/resume").await,
-            PrinterCommand::Stop => post("/printer/print/cancel").await,
+            PrinterCommand::PushAll => self.inner.poll(self.inner.key()?.as_ref()).await,
+            PrinterCommand::Pause => self.inner.post("/printer/print/pause", None).await,
+            PrinterCommand::Resume => self.inner.post("/printer/print/resume", None).await,
+            PrinterCommand::Stop => self.inner.post("/printer/print/cancel", None).await,
             PrinterCommand::SetBedTemp { target_c } => {
                 self.inner
                     .script(&format!(
@@ -456,6 +517,10 @@ impl PrinterBackend for MoonrakerBackend {
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
         Err(not_implemented("camera (OwO-Workshop/owo-print#82)"))
     }
+
+    async fn list_files(&self) -> Result<Vec<String>, PrintError> {
+        Err(not_implemented("file listing (OwO-Workshop/owo-print#81)"))
+    }
 }
 
 impl Drop for MoonrakerBackend {
@@ -499,6 +564,7 @@ mod tests {
             response("HTTP/1.1 200 OK\r\nContent-Length: 2", "{}"),
             response("HTTP/1.1 200 OK\r\nContent-Length: 3", "nop"),
             response("ICY 200 OK\r\nContent-Length: 2", "{}"),
+            response("HTTP/1.1 200 OK\r\nContent-Length: +2", "{}"),
         ] {
             assert!(
                 parse_response(&raw).is_err(),
@@ -506,6 +572,18 @@ mod tests {
                 String::from_utf8_lossy(&raw)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn read_response_stops_at_the_size_cap() {
+        let mut big = b"HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n".to_vec();
+        big.resize(MAX_RESPONSE_BYTES + 10, b'a');
+        let err = read_response(&mut big.as_slice()).await.err();
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.to_string().contains("exceeds")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -549,6 +627,6 @@ mod tests {
         assert!(gcode_line("G28", true, Some(&running)).is_ok());
         assert!(gcode_line("G28\nG1 X0", true, None).is_err());
         assert!(gcode_line("M117 \u{0}", true, None).is_err());
-        assert!(gcode_line(&"G".repeat(MOONRAKER_MAX_GCODE_BYTES + 1), true, None).is_err());
+        assert!(gcode_line(&"G".repeat(MAX_GCODE_LINE_BYTES + 1), true, None).is_err());
     }
 }

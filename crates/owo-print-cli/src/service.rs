@@ -876,6 +876,21 @@ impl PrintService {
     /// `[safety].require_live_bed_frame` (the start's frozen copy is deleted); otherwise the card is marked camera-unavailable
     /// and the human must confirm a manual build plate check before approving.
     pub(crate) fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
+        let profile = self.printer(action.printer_id.as_str())?;
+        if profile.backend == PrinterBackendKind::KlipperMoonraker
+            && (action.upload.is_some() || !action.commands.iter().all(MoonrakerBackend::supports))
+        {
+            if let Some(upload) = &action.upload
+                && let Err(rm) = fs::remove_file(&upload.local_path)
+            {
+                eprintln!("owo-printd: could not remove refused upload copy: {rm}");
+            }
+            return Err(format!(
+                "{} is not supported on klipper-moonraker printers yet \
+                 (OwO-Workshop/owo-print#81); nothing was staged",
+                action.tool
+            ));
+        }
         if with_snapshot {
             action.camera_required = true;
             let profile = self.printer(action.printer_id.as_str())?;

@@ -300,6 +300,23 @@ fn invalid_or_insecure_existing_file_is_refused_without_echoing_it() -> TestResu
 }
 
 #[test]
+fn klipper_api_key_goes_to_the_credential_store_only() -> TestResult {
+    let fx = Fixture::new()?;
+    let mut klipper = ADD_H2C.to_vec();
+    klipper[1] = "klipper-bench";
+    klipper[3] = "192.168.1.60";
+    klipper[5] = "KLIP0001";
+    klipper[7] = "klipper";
+    klipper.extend(["--backend", "klipper-moonraker", "--access-code"]);
+    fx.run(&klipper)?;
+    assert_eq!(fx.prompts.get(), 1);
+    assert!(!fx.read()?.contains(SECRET));
+    let stored = fx.store.get_access_code("KLIP0001")?;
+    assert_eq!(stored.as_ref().map(AccessCode::expose_secret), Some(SECRET));
+    Ok(())
+}
+
+#[test]
 fn test_subcommand_fails_closed_for_a_missing_access_code() -> TestResult {
     let fx = Fixture::new()?;
     fx.run(&ADD_H2C)?;
@@ -346,10 +363,6 @@ fn help_lock_contention_and_keychain_collisions_fail_closed() -> TestResult {
         "would overwrite shelf's Keychain item"
     );
 
-    let mut klipper = ADD_H2C.to_vec();
-    klipper[7] = "klipper";
-    klipper.extend(["--backend", "klipper-moonraker", "--access-code"]);
-    assert!(fx.run(&klipper).is_err(), "klipper takes no Access Code");
     assert_eq!(fx.prompts.get(), 0);
     Ok(())
 }

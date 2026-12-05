@@ -709,6 +709,14 @@ fn registry_builds_one_lazy_backend_per_printer_including_klipper() -> TestResul
         .ok_or("empty G-code must fail")?;
     assert!(err.to_string().contains("gcode_line"), "{err}");
 
+    // Commands Moonraker can't carry yet are refused at staging, so no card can only fail later.
+    let refused = err_text(&service.call(
+        "owo_print_set_chamber_light",
+        json!({ "printer_id": "klipper-bench", "mode": "on" }),
+    ));
+    assert!(refused.contains("klipper-moonraker"), "{refused}");
+    assert!(service.approvals.list()?.is_empty());
+
     let listed = serde_json::to_string(&ok_json(
         &service.call("owo_print_list_printers", json!({})),
     )?)?;

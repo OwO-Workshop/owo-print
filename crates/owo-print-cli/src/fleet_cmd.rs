@@ -31,8 +31,9 @@ usage:
   owo-print fleet test <ID>
 
 MODEL: bambu-h2c | bambu-h2d | bambu-x1c | bambu-p1s | bambu-a1 | klipper | custom
---access-code takes no value: the code is read from a hidden prompt (or one line of stdin)
-and stored in the macOS Keychain, never in print.toml.
+--access-code takes no value: the code (for klipper-moonraker, the Moonraker API key) is
+read from a hidden prompt (or one line of stdin) and stored in the macOS Keychain, never in
+print.toml.
 Restart owo-printd after a change; it reads print.toml only at startup.
 ";
 
@@ -233,9 +234,6 @@ fn parse_add(args: &[String]) -> Result<AddArgs, String> {
          metadata, IPv6 and hostnames are refused)"
             .to_owned()
     })?;
-    if args.access_code && args.get("backend") != Some("bambu-lan") {
-        return Err("--access-code applies only to bambu-lan printers".to_owned());
-    }
     Ok(args)
 }
 
