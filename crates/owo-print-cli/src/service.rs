@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::approval_store::FileApprovalQueue;
+use crate::camera::CameraWorkers;
 use crate::catalog::{self, MAX_PATH_ARG_BYTES, MAX_SLICE_FILES};
 use crate::descriptor::SERVICE_NAME;
 use crate::ipc::{
@@ -104,7 +105,7 @@ pub struct PrintService {
     /// Set when `print.toml` failed to load; reported by `health` as degraded.
     pub config_error: Option<String>,
     /// One backend per printer. MQTT connects lazily on the first telemetry read or approved
-    /// dispatch; FTPS and the camera open per call.
+    /// dispatch; FTPS opens per call; the camera runs in [`Self::cameras`].
     pub backends: BTreeMap<PrinterId, Arc<dyn PrinterBackend>>,
     /// Last live call per printer; read by [`Self::disconnect_idle`].
     last_used: Mutex<BTreeMap<PrinterId, Instant>>,
@@ -126,6 +127,8 @@ pub struct PrintService {
     pub queue_file: PathBuf,
     /// Largest camera frame written to disk; bigger frames fail the call.
     pub max_snapshot_bytes: usize,
+    /// Per-printer camera workers every snapshot reads from.
+    cameras: CameraWorkers,
     /// Held for the length of a slice so only one slicer process runs at a time.
     slice_lock: Mutex<()>,
     /// Held while an approved card dispatches, so dispatches never interleave.
@@ -146,6 +149,7 @@ impl PrintService {
             )),
             max_snapshot_bytes: usize::try_from(fleet.daemon.camera_frame_max_bytes)
                 .unwrap_or(usize::MAX),
+            cameras: CameraWorkers::default(),
             fleet,
             config_error: None,
             backends: BTreeMap::new(),
@@ -471,28 +475,16 @@ impl PrintService {
         }
     }
 
-    /// Writes one bounded camera frame atomically as `0600` in the `0700` snapshot dir,
-    /// pruning snapshots older than [`SNAPSHOT_RETENTION`] first.
+    /// Writes the printer's latest camera frame (from its [`CameraWorkers`] worker) atomically
+    /// as `0600` in the `0700` snapshot dir, pruning snapshots older than
+    /// [`SNAPSHOT_RETENTION`] first.
     fn capture_snapshot(
         &self,
         profile: &PrinterProfile,
     ) -> Result<(CameraSnapshotRef, Value), String> {
         let backend = Arc::clone(self.backend(profile)?);
-        let frame = runtime()?.block_on(async move {
-            let first = async {
-                let mut stream = backend
-                    .start_camera_stream()
-                    .await
-                    .map_err(|err| err.to_string())?;
-                match stream.recv().await {
-                    Some(frame) => frame.map_err(|err| err.to_string()),
-                    None => Err("camera stream closed before the first frame".to_owned()),
-                }
-            };
-            tokio::time::timeout(SNAPSHOT_TIMEOUT, first)
-                .await
-                .map_err(|_| "timed out waiting for a camera frame".to_owned())?
-        })?;
+        let open = move || async move { backend.start_camera_stream().await };
+        let frame = runtime()?.block_on(self.cameras.frame(&profile.id, open, SNAPSHOT_TIMEOUT))?;
         if frame.bytes.len() > self.max_snapshot_bytes {
             return Err(format!(
                 "camera frame of {} bytes exceeds the {} byte snapshot cap",

@@ -4,6 +4,7 @@
 
 pub mod approval_store;
 pub mod approve;
+pub mod camera;
 pub mod catalog;
 pub mod daemon;
 pub mod descriptor;

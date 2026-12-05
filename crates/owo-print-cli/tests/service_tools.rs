@@ -735,6 +735,25 @@ fn camera_snapshot_is_atomic_0600_unique_and_prunes_stale_frames() -> TestResult
 }
 
 #[test]
+fn offline_camera_failure_is_cached_so_repeat_snapshots_return_at_once() -> TestResult {
+    let dir = TestDir::new()?;
+    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    let offline = Arc::new(SimBackend::new(Some(h2c_telemetry()), Vec::new()));
+    service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, offline);
+    let args = json!({ "printer_id": "h2c-desk" });
+    let first = err_text(&service.call("owo_print_get_camera_snapshot", args.clone()));
+    assert!(first.contains("camera offline"), "{first}");
+    let again = err_text(&service.call("owo_print_get_camera_snapshot", args));
+    assert!(
+        again.contains("retry in"),
+        "served from the failure cache: {again}"
+    );
+    Ok(())
+}
+
+#[test]
 fn fleet_loader_fails_closed_for_bad_mode_and_public_ips() -> TestResult {
     let dir = TestDir::new()?;
     let path = dir.path().join("print.toml");
