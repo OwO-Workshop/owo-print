@@ -213,11 +213,13 @@ impl VortekHolderState {
         }
     }
 
-    /// Parses a Vortek holder state string case-insensitively.
+    /// Parses a Vortek holder state string case-insensitively, keeping unrecognized labels
+    /// trimmed in `Unknown`. Returns `None` for a blank label, which could not deserialize back.
     #[must_use]
-    pub fn parse(raw: &str) -> Self {
+    pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        match trimmed.to_ascii_lowercase().as_str() {
+        Some(match trimmed.to_ascii_lowercase().as_str() {
+            "" => return None,
             "idle" => Self::Idle,
             "centering_hotend" => Self::CenteringHotend,
             "unlocking_hotend" => Self::UnlockingHotend,
@@ -225,7 +227,7 @@ impl VortekHolderState {
             "picking_hotend" => Self::PickingHotend,
             "locking_hotend" => Self::LockingHotend,
             _ => Self::Unknown(trimmed.to_owned()),
-        }
+        })
     }
 }
 
@@ -244,12 +246,8 @@ impl<'de> Deserialize<'de> for VortekHolderState {
         D: Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        if raw.trim().is_empty() {
-            return Err(serde::de::Error::custom(
-                "vortek holder state must not be empty",
-            ));
-        }
-        Ok(Self::parse(&raw))
+        Self::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom("vortek holder state must not be empty"))
     }
 }
 
@@ -275,16 +273,18 @@ impl VortekHolderPosition {
         }
     }
 
-    /// Parses a Vortek holder position string case-insensitively.
+    /// Parses a Vortek holder position string case-insensitively, keeping unrecognized labels
+    /// trimmed in `Unknown`. Returns `None` for a blank label, which could not deserialize back.
     #[must_use]
-    pub fn parse(raw: &str) -> Self {
+    pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        match trimmed.to_ascii_lowercase().as_str() {
+        Some(match trimmed.to_ascii_lowercase().as_str() {
+            "" => return None,
             "position_a" => Self::PositionA,
             "position_b" => Self::PositionB,
             "centre" | "center" => Self::Centre,
             _ => Self::Unknown(trimmed.to_owned()),
-        }
+        })
     }
 }
 
@@ -303,12 +303,8 @@ impl<'de> Deserialize<'de> for VortekHolderPosition {
         D: Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        if raw.trim().is_empty() {
-            return Err(serde::de::Error::custom(
-                "vortek holder position must not be empty",
-            ));
-        }
-        Ok(Self::parse(&raw))
+        Self::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom("vortek holder position must not be empty"))
     }
 }
 
