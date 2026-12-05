@@ -96,9 +96,13 @@ impl CameraWorkers {
     /// The latest JPEG frame for `printer`, starting its worker with `open` when none runs.
     ///
     /// Returns a ring frame younger than [`FRAME_FRESH`] at once, and the cached error while a
-    /// failure's backoff or its retry runs, so only the caller that starts a retry waits; others
-    /// wait up to `wait` for the next frame or failure.
-    /// Must be called inside a tokio runtime, which the worker is spawned on.
+    /// failure's backoff or its retry runs, so only the caller that starts a retry waits; other
+    /// callers wait up to `wait` for the next frame or failure. Records the request time, which
+    /// keeps a running worker from going idle. Must be called inside a tokio runtime, which the
+    /// worker is spawned on.
+    ///
+    /// Fails with the worker's error (the open error, a non-JPEG frame, a stalled stream), a
+    /// stream that ended before a new frame, a timeout after `wait`, or a poisoned slot lock.
     pub async fn frame<F, Fut>(
         &self,
         printer: &PrinterId,
@@ -281,13 +285,16 @@ mod tests {
 
     use super::*;
 
+    /// Lets a test return any error with `?`.
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// Generous caller wait; tests that pass never come near it.
     const WAIT: Duration = Duration::from_secs(5);
 
     /// Where a test open parks its stream's sender so the test can feed or watch it.
     type SenderSlot = Arc<Mutex<Option<mpsc::Sender<Result<CameraFrame, PrintError>>>>>;
 
+    /// A 2-thread runtime like the daemon's, so spawned workers run while the test blocks.
     fn rt() -> Result<tokio::runtime::Runtime, std::io::Error> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -295,6 +302,7 @@ mod tests {
             .build()
     }
 
+    /// A minimal 5-byte JPEG (`FF D8 n FF D9`) whose middle byte tells frames apart.
     fn jpeg(n: u8) -> CameraFrame {
         CameraFrame {
             format: CameraFrameFormat::Jpeg,
@@ -305,6 +313,7 @@ mod tests {
         }
     }
 
+    /// The printer id every test uses.
     fn id() -> Result<PrinterId, PrintError> {
         Ok(PrinterId::parse("h2c-desk")?)
     }

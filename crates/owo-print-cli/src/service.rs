@@ -480,7 +480,10 @@ impl PrintService {
 
     /// Writes the printer's latest camera frame (from its [`CameraWorkers`] worker) atomically
     /// as `0600` in the `0700` snapshot dir, pruning snapshots older than
-    /// [`SNAPSHOT_RETENTION`] first.
+    /// [`SNAPSHOT_RETENTION`] first. Returns the card's snapshot ref and the tool's JSON.
+    ///
+    /// Fails with no backend for the printer, the worker's error (cached during backoff), no
+    /// frame within [`SNAPSHOT_TIMEOUT`], a frame over `max_snapshot_bytes`, or a write error.
     fn capture_snapshot(
         &self,
         profile: &PrinterProfile,
