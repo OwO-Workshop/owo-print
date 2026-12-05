@@ -489,10 +489,19 @@ fn stale_temp_cards_are_pruned_and_nothing_else_is_touched() -> TestResult {
 fn cards_from_trailing_separator_and_unknown_vortek_labels_read_back() -> TestResult {
     let home = TestDir::new()?;
     let queue = FileApprovalQueue::new(store_dir(&home), 180);
-    for (raw_state, raw_pos) in [
-        ("Picking hotend-", "Position A_"),
-        ("Calibrating rack_", "Park left-"),
-        ("idle", "centre"),
+    for (raw_state, raw_pos, state, pos) in [
+        (
+            "Picking hotend-",
+            "Position A_",
+            VortekHolderState::PickingHotend,
+            VortekHolderPosition::PositionA,
+        ),
+        (
+            "Calibrating rack_",
+            "Park left-",
+            VortekHolderState::Unknown("calibrating_rack".to_owned()),
+            VortekHolderPosition::Unknown("park_left".to_owned()),
+        ),
     ] {
         let payload = serde_json::to_vec(&json!({
             "print": { "vortek": { "holder_state": raw_state, "holder_position": raw_pos } }
@@ -501,8 +510,8 @@ fn cards_from_trailing_separator_and_unknown_vortek_labels_read_back() -> TestRe
             return Err("expected TelemetryUpdated".into());
         };
         let staged_vortek = tel.vortek.clone().ok_or("vortek state missing")?;
-        assert!(!staged_vortek.holder_state.as_str().ends_with('_'));
-        assert!(!staged_vortek.holder_position.as_str().ends_with('_'));
+        assert_eq!(staged_vortek.holder_state, state);
+        assert_eq!(staged_vortek.holder_position, pos);
         let mut staged = action()?;
         staged.current_telemetry = Some(*tel);
         let id = queue.stage(staged)?.id;
@@ -515,6 +524,6 @@ fn cards_from_trailing_separator_and_unknown_vortek_labels_read_back() -> TestRe
             .ok_or("vortek state lost")?;
         assert_eq!(read_back, staged_vortek);
     }
-    assert_eq!(queue.list()?.len(), 3);
+    assert_eq!(queue.list()?.len(), 2);
     Ok(())
 }
