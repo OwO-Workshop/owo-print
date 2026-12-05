@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Physical-safety validators (`safety`) and the PRINT-07 approval staging seam (`approval`).
+//! Physical-safety validators (`safety`) and the Micro-Approval Card queue (`approval`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

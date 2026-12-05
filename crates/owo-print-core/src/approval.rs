@@ -125,8 +125,7 @@ pub struct CameraSnapshotRef {
 /// Immutable copy of a validated `.gcode.3mf` to upload over FTPS once approved.
 ///
 /// `local_path` is a private `0600` copy made at staging time, never the agent-supplied path.
-/// PRINT-07 must re-hash it against `sha256_hex` / `size_bytes` before dispatch and refuse
-/// on any mismatch.
+/// Approval re-hashes it against `sha256_hex` / `size_bytes` and refuses on any mismatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedUpload {
     /// Private copy to upload; never the agent-supplied path.

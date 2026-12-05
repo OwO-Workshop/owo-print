@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rust domain primitives, fail-closed LAN firewall guards, Keychain credentials,
-//! configuration schemas, physical-safety validators, the approval staging seam, and backend
+//! configuration schemas, physical-safety validators, the Micro-Approval Card queue, and backend
 //! traits for OwO Print.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
