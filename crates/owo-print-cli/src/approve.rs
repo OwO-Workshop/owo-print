@@ -366,6 +366,9 @@ impl PrintService {
                 .ok_or_else(|| BACKEND_NOT_CONNECTED.to_owned())?,
         );
         let action = record.action.clone();
+        // The connect below may revive an idle-disconnected printer; unstamped, it would never
+        // be reaped again.
+        self.mark_used(&action.printer_id)?;
         // One dispatch at a time, so two approved uploads of the same file name can't
         // interleave between one card's upload and its start.
         let _one_dispatch = self
