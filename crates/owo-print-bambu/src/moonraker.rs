@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `MoonrakerBackend`: LAN-only Klipper printer behind Moonraker's HTTPS API (`ssl_port`,
-//! default `:7130`). TLS only, pinned by `PinnedLanCertVerifier`; plain HTTP is never spoken,
-//! because the security policy requires TLS for every printer connection.
+//! default `:7130`): telemetry, commands, `.gcode` upload, print start and file listing. TLS
+//! only, pinned by `PinnedLanCertVerifier`; plain HTTP is never spoken, because the security
+//! policy requires TLS for every printer connection.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -202,6 +203,9 @@ impl Inner {
 
     /// One HTTPS request on a fresh `Connection: close` session; returns the JSON `result`.
     /// Connect, handshake and send are bounded by `IO_TIMEOUT`, the answer by `wait`.
+    ///
+    /// Fails with `TlsPinMismatch` on a changed certificate, and with `ProtocolError` on a
+    /// timeout, a non-2xx answer, or a body without `result`.
     async fn request(
         &self,
         key: Option<&AccessCode>,
@@ -261,7 +265,8 @@ impl Inner {
         Ok(tls)
     }
 
-    /// Waits up to `wait` for the full JSON answer to a request already sent.
+    /// Waits up to `wait` for the full JSON answer to a request already sent; past `wait` it
+    /// fails with a `ProtocolError` saying the outcome is unknown, since the request went out.
     async fn answer(
         &self,
         tls: &mut TlsStream<TcpStream>,
