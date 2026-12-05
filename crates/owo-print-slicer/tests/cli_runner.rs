@@ -384,6 +384,75 @@ exit 0
 }
 
 #[test]
+fn cli_runner_never_replaces_an_output_planted_mid_slice() -> TestResult {
+    let root = TestTempDir::new("excl")?;
+    let fixture_3mf = root.path().join("fixture.gcode.3mf");
+    fs::write(&fixture_3mf, build_valid_3mf_bytes()?)?;
+    let model = root.path().join("cube.stl");
+    fs::write(&model, "solid cube\nendsolid cube\n")?;
+    let victim = root.path().join("victim.txt");
+    fs::write(&victim, "keep me")?;
+    let output_path = root.path().join("out.gcode.3mf");
+    let ran_marker = root.path().join("slicer-ran");
+
+    // Plants a symlink at the destination after validation, as a racing local process would.
+    let bin = root.path().join("bin/OrcaSlicer");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+: > "{marker}"
+outdir=""
+export_name=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --outputdir) outdir="$2"; shift 2 ;;
+    --export-3mf) export_name="$2"; shift 2 ;;
+    --) break ;;
+    *) shift ;;
+  esac
+done
+/bin/cp "{fixture}" "$outdir/$export_name"
+/bin/ln -s "{victim}" "{output}"
+exit 0
+"#,
+        marker = ran_marker.display(),
+        fixture = fixture_3mf.display(),
+        victim = victim.display(),
+        output = output_path.display(),
+    );
+    write_executable_script(&bin, &script)?;
+    let backend = CliSlicerBackend::new(SlicerBinary {
+        kind: SlicerKind::OrcaSlicer,
+        path: fs::canonicalize(&bin)?,
+    })
+    .with_staging_root(root.path().to_path_buf());
+    let req = SliceRequest::new(vec![model.clone()], output_path.clone());
+
+    match backend.slice(&req) {
+        Err(SlicerError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        other => return Err(format!("expected Io(AlreadyExists), got {other:?}").into()),
+    }
+    assert!(fs::symlink_metadata(&output_path)?.file_type().is_symlink());
+    assert_eq!(fs::read_link(&output_path)?, victim);
+    assert_eq!(fs::read_to_string(&victim)?, "keep me");
+
+    // An output that already exists is refused before the slicer runs.
+    fs::remove_file(&output_path)?;
+    fs::write(&output_path, "earlier slice")?;
+    fs::remove_file(&ran_marker)?;
+    assert!(
+        backend.slice(&req).is_err(),
+        "existing output must be refused"
+    );
+    assert!(
+        !ran_marker.exists(),
+        "slicer must not run for an existing output"
+    );
+    assert_eq!(fs::read_to_string(&output_path)?, "earlier slice");
+    Ok(())
+}
+
+#[test]
 fn cli_runner_classifies_aqua_session_abort_and_nonzero_exit() -> TestResult {
     let root = TestTempDir::new("aqua")?;
     let model = root.path().join("cube.stl");

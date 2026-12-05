@@ -454,8 +454,6 @@ impl PrintService {
             }
             Err(TryLockError::Poisoned(_)) => return Err("slice lock poisoned".to_owned()),
         };
-        // shortcut: the slicer's final rename could replace a file raced into our private
-        // 0700 slices dir by the same user; only owo-printd writes there.
         let output = slicer.slice(&request).map_err(|err| err.to_string())?;
         Ok(json!({
             "output_path": output.output_path,
