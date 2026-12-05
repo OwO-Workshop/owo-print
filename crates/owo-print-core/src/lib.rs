@@ -2,7 +2,7 @@
 
 //! Pure-Rust domain primitives, fail-closed LAN firewall guards, Keychain credentials,
 //! configuration schemas, physical-safety validators, the Micro-Approval Card queue, and backend
-//! traits for OwO Print.
+//! traits, and the local print queue with its build-plate gate for OwO Print.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -15,6 +15,7 @@ pub mod error;
 pub mod lan_guard;
 pub mod lan_ip;
 pub mod printer_id;
+pub mod queue;
 pub mod safety;
 
 pub use approval::{
@@ -47,6 +48,7 @@ pub use error::PrintError;
 pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};
 pub use lan_ip::{LanIpError, LanIpValidator, LanPrinterIp};
 pub use printer_id::{PrinterId, PrinterIdError};
+pub use queue::{JobEnd, JobId, MAX_QUEUED_JOBS, PlateReadiness, PrintQueue, QueuedJob};
 pub use safety::{
     GCODE_HARD_BLOCKLIST, GcodeFilter, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES, TempCaps,
 };

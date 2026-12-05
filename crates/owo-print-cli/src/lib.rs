@@ -10,5 +10,8 @@ pub mod descriptor;
 pub mod ipc;
 pub mod mcp;
 pub mod paths;
+pub mod queue_cmd;
+pub mod queue_store;
+pub mod queue_tools;
 pub mod secure_fs;
 pub mod service;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `owo-printd` Service RPC v1 handler: dispatches the 16 `owo_print_*` tools.
+//! `owo-printd` Service RPC v1 handler: dispatches the 22 `owo_print_*` tools.
 //!
 //! Read tools run directly. Physical tools validate their input and then only call
 //! [`ApprovalQueue::stage`]; nothing reachable from a tool call ever calls
@@ -122,6 +122,8 @@ pub struct PrintService {
     pub slices_dir: PathBuf,
     /// Private `0700` dir holding the frozen copy each staged upload will send.
     pub upload_dir: PathBuf,
+    /// `queue.json`, whose plate gate `owo_print_get_status` advances.
+    pub queue_file: PathBuf,
     /// Largest camera frame written to disk; bigger frames fail the call.
     pub max_snapshot_bytes: usize,
     /// Held for the length of a slice so only one slicer process runs at a time.
@@ -154,6 +156,7 @@ impl PrintService {
             snapshot_dir: paths.snapshot_dir(),
             slices_dir: paths.slices_dir(),
             upload_dir: paths.upload_dir(),
+            queue_file: paths.queue_file(),
             slice_lock: Mutex::new(()),
             dispatch_lock: Mutex::new(()),
             started: Instant::now(),
@@ -236,7 +239,9 @@ impl PrintService {
             }
             "owo_print_get_status" => {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
-                to_json(&self.telemetry(profile)?)
+                let telemetry = self.telemetry(profile)?;
+                self.observe_plate(&profile.id, &telemetry.gcode_state);
+                to_json(&telemetry)
             }
             "owo_print_get_ams_vortek" => {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
@@ -298,6 +303,7 @@ impl PrintService {
                 let cmd = PrinterCommand::SetSpeedProfile(args.profile);
                 self.stage(action(name, profile, vec![cmd], summary, false), false)
             }
+            name if name.starts_with("owo_print_queue_") => self.queue_tool(name, arguments),
             "owo_print_send_gcode" => {
                 let args: GcodeArgs = parse(arguments)?;
                 let profile = self.printer(&args.printer_id)?;
@@ -408,7 +414,7 @@ impl PrintService {
 
     /// Validates an input file: syntactically safe, a regular non-symlink file, and
     /// canonically inside [`Self::home`]. Returns the canonical path.
-    fn input_file(&self, field: &str, raw: &str) -> Result<PathBuf, String> {
+    pub(crate) fn input_file(&self, field: &str, raw: &str) -> Result<PathBuf, String> {
         let path = local_path(field, raw)?;
         let meta = fs::symlink_metadata(&path).map_err(|err| format!("{field}: {err}"))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -824,7 +830,7 @@ impl PrintService {
     ///
     /// A required snapshot that fails still stages the card, marked camera-unavailable, so
     /// the human must confirm a manual build plate check before approving.
-    fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
+    pub(crate) fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
         if with_snapshot {
             action.camera_required = true;
             let profile = self.printer(action.printer_id.as_str())?;
@@ -876,7 +882,7 @@ pub fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 }
 
 /// A card for `profile` with no upload, snapshot, or telemetry yet.
-fn action(
+pub(crate) fn action(
     tool: &str,
     profile: &PrinterProfile,
     commands: Vec<PrinterCommand>,
@@ -899,7 +905,7 @@ fn action(
 }
 
 /// Requires a `.gcode.3mf` name of `[A-Za-z0-9._-]`, not hidden, at most 128 bytes.
-fn artifact_name(field: &str, name: &str) -> Result<(), String> {
+pub(crate) fn artifact_name(field: &str, name: &str) -> Result<(), String> {
     let ok = name.len() <= MAX_ARTIFACT_NAME_BYTES
         && name.len() > ".gcode.3mf".len()
         && name.ends_with(".gcode.3mf")
@@ -1054,9 +1060,9 @@ struct NoArgs {}
 /// Arguments naming just a printer.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PrinterArgs {
+pub(crate) struct PrinterArgs {
     /// Fleet profile id.
-    printer_id: String,
+    pub(crate) printer_id: String,
 }
 
 /// `owo_print_inspect_3mf` arguments.
@@ -1178,7 +1184,7 @@ struct GcodeArgs {
 }
 
 /// Deserializes tool arguments, treating a JSON `null` as `{}`.
-fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
+pub(crate) fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
     let arguments = if arguments.is_null() {
         json!({})
     } else {

@@ -3,13 +3,20 @@
 use std::env;
 use std::io;
 use std::process::ExitCode;
+use std::time::Duration;
 
+use owo_print_cli::ipc::RpcClient;
 use owo_print_cli::mcp::McpBridge;
 use owo_print_cli::paths::Paths;
+use owo_print_cli::queue_cmd;
+use owo_print_cli::queue_tools::tool_result;
 use owo_print_core::{LanIpValidator, PrinterId};
 
 /// Crate version, printed by `--version`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Bound on connecting to `owo-printd` and staging one card (snapshot plus `.3mf` hashing).
+const STAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Usage text for `--help` and a bare `owo-print`.
 const HELP_TEXT: &str = "\
@@ -26,6 +33,7 @@ COMMANDS:
   validate-ip <IPV4>         Validate a pinned RFC 1918 / link-local LAN printer IP
   validate-id <PRINTER_ID>   Validate a canonical printer profile ID
   mcp                        Serve owo_print_* MCP over stdio (bridges to owo-printd)
+  queue <COMMAND>            Local print queue and build-plate gate via owo-printd
 ";
 
 /// Result of a one-shot subcommand, kept as text so tests can assert on it without a process.
@@ -88,11 +96,41 @@ fn run_mcp() -> ExitCode {
     }
 }
 
-fn main() -> ExitCode {
-    if env::args().skip(1).eq(["mcp"]) {
-        return run_mcp();
+/// Runs `owo-print queue …` against the `owo-printd` socket.
+fn run_queue(args: &[String]) -> ExitCode {
+    let out = Paths::from_env()
+        .map_err(|err| err.to_string())
+        .and_then(|paths| {
+            let socket = paths.socket();
+            queue_cmd::run(args, &mut |tool, tool_args| {
+                let mut client = RpcClient::connect(&socket, STAGE_TIMEOUT)
+                    .map_err(|err| format!("owo-printd unreachable ({err}); is it running?"))?;
+                let result = client
+                    .call_tool(tool, tool_args)
+                    .map_err(|err| err.to_string())?;
+                tool_result(result)
+            })
+        });
+    match out {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
-    match run_args(env::args()) {
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    match args.get(1..).unwrap_or(&[]) {
+        [cmd] if cmd == "mcp" => return run_mcp(),
+        [cmd, rest @ ..] if cmd == "queue" => return run_queue(rest),
+        _ => {}
+    }
+    match run_args(&args) {
         CommandOutput::Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS

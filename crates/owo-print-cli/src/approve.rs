@@ -18,6 +18,7 @@ use owo_print_core::{
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde_json::{Value, json};
 
+use crate::queue_tools::PLATE_CLEAR_TOOL;
 use crate::service::{
     BACKEND_NOT_CONNECTED, PrintService, copy_hashed, utc_rfc3339, without_thumbnail_bytes,
 };
@@ -70,7 +71,9 @@ impl PrintService {
                 .approvals
                 .get(&id)
                 .map_err(|err| err.to_string())?
+                .filter(|r| r.action.tool != PLATE_CLEAR_TOOL)
                 .map(|r| r.action.printer_id);
+            // A plate-clear card sends nothing, so an offline printer may still be cleared.
             if let Some(printer_id) = printer_id
                 && !self.backends.contains_key(&printer_id)
             {
@@ -90,7 +93,12 @@ impl PrintService {
             }
         };
         let dispatched = if record.status == ApprovalStatus::Approved {
-            let result = self.dispatch_approved(&record);
+            // A plate-clear card unlocks the queue's plate gate and sends nothing to the printer.
+            let result = if record.action.tool == PLATE_CLEAR_TOOL {
+                self.clear_plate(&record)
+            } else {
+                self.dispatch_approved(&record)
+            };
             let outcome = match &result {
                 Ok(done) => done.clone(),
                 Err(err) => format!("dispatch failed: {err}"),
@@ -126,6 +134,12 @@ impl PrintService {
         LanGuard::strict()
             .validate_ip(IpAddr::V4(profile.lan_ip.addr()))
             .map_err(|err| err.to_string())?;
+        if action.tool == PLATE_CLEAR_TOOL {
+            return match (action.commands.is_empty(), &action.upload) {
+                (true, None) => Ok(()),
+                _ => Err("a plate-clear card may not carry printer commands".to_owned()),
+            };
+        }
 
         let caps = TempCaps::for_model(&profile.model);
         let max_nozzle_index = u8::from(matches!(

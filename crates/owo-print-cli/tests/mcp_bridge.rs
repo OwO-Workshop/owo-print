@@ -155,14 +155,14 @@ fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
         ))
     );
     assert_eq!(tools_for_tier(PolicyTier::Off).len(), 0);
-    assert_eq!(tools_for_tier(PolicyTier::ReadOnly).len(), 8);
+    assert_eq!(tools_for_tier(PolicyTier::ReadOnly).len(), 9);
     assert!(
         tools_for_tier(PolicyTier::ReadOnly)
             .iter()
             .all(|t| t.read_only)
     );
-    assert_eq!(tools_for_tier(PolicyTier::PromptUser).len(), 16);
-    assert_eq!(tools_for_tier(PolicyTier::Allow).len(), 16);
+    assert_eq!(tools_for_tier(PolicyTier::PromptUser).len(), 22);
+    assert_eq!(tools_for_tier(PolicyTier::Allow).len(), 22);
 }
 
 #[test]
@@ -177,9 +177,9 @@ fn tools_list_is_empty_for_missing_malformed_0644_or_symlinked_policy() -> TestR
     write_policy(&paths, &policy("allow"), 0o644)?;
     assert_eq!(tool_count(&bridge)?, 0, "0644 policy");
     write_policy(&paths, &policy("allow"), 0o600)?;
-    assert_eq!(tool_count(&bridge)?, 16);
+    assert_eq!(tool_count(&bridge)?, 22);
     write_policy(&paths, &policy("read-only"), 0o600)?;
-    assert_eq!(tool_count(&bridge)?, 8);
+    assert_eq!(tool_count(&bridge)?, 9);
     write_policy(&paths, &policy("off"), 0o600)?;
     assert_eq!(tool_count(&bridge)?, 0);
 

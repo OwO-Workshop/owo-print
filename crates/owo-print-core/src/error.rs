@@ -63,6 +63,10 @@ pub enum PrintError {
     #[error("printer protocol error: {0}")]
     ProtocolError(String),
 
+    /// Print queue operation refused: bad job, unknown id, full queue, or a locked plate.
+    #[error("print queue: {0}")]
+    Queue(String),
+
     /// Underlying file or socket I/O failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
