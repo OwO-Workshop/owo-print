@@ -124,6 +124,18 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Returns `Ok(None)` when another holder has it. Fails when the dir or file is refused
 /// (symlink, foreign owner, group/world bits) or `flock` fails for any reason but `EINTR`.
 pub fn try_lock_exclusive(path: &Path) -> io::Result<Option<File>> {
+    flock_private(path, libc::LOCK_EX | libc::LOCK_NB)
+}
+
+/// Blocks for an exclusive `flock` on `path`; otherwise as [`try_lock_exclusive`].
+pub fn lock_exclusive(path: &Path) -> io::Result<File> {
+    flock_private(path, libc::LOCK_EX)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "blocking flock would block"))
+}
+
+/// Opens and checks the private lock file at `path`, then `flock`s it with `op`, retrying on
+/// `EINTR`; `Ok(None)` only when `op` has `LOCK_NB` and another holder has it.
+fn flock_private(path: &Path, op: libc::c_int) -> io::Result<Option<File>> {
     let dir = path
         .parent()
         .ok_or_else(|| denied(path, "has no parent directory"))?;
@@ -142,7 +154,7 @@ pub fn try_lock_exclusive(path: &Path) -> io::Result<Option<File>> {
     }
     loop {
         // SAFETY: `file` owns a valid open fd for the whole call; `flock` reads no memory.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
         if rc == 0 {
             return Ok(Some(file));
         }

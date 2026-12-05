@@ -7,7 +7,7 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -170,6 +170,40 @@ fn concurrent_writers_serialize_under_flock() -> TestResult {
     let q = QueueStore::new(path.to_path_buf()).load()?;
     assert_eq!(q.jobs().len(), 64, "every enqueue landed exactly once");
     q.validate()?;
+    Ok(())
+}
+
+#[test]
+fn store_refuses_a_loose_mode_lock_file() -> TestResult {
+    let dir = TestDir::new()?;
+    let path = dir.path().join("print/queue.json");
+    let store = QueueStore::new(path.clone());
+    store.load()?;
+    let lock = dir.path().join("print/queue.json.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644))?;
+    let err = store.load().err().ok_or("0644 lock file accepted")?;
+    assert!(err.contains("must be a 0600 regular file"), "{err}");
+    assert!(store.update(|_| Ok(())).is_err());
+    assert!(!path.exists(), "nothing written through a refused lock");
+    Ok(())
+}
+
+#[test]
+fn store_refuses_a_symlinked_lock_file() -> TestResult {
+    let dir = TestDir::new()?;
+    let path = dir.path().join("print/queue.json");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.path().join("print"))?;
+    let victim = dir.path().join("victim");
+    fs::write(&victim, b"keep")?;
+    std::os::unix::fs::symlink(&victim, dir.path().join("print/queue.json.lock"))?;
+    let store = QueueStore::new(path.clone());
+    let err = store.load().err().ok_or("symlinked lock file accepted")?;
+    assert!(err.contains("symbolic links"), "{err}");
+    assert!(store.update(|_| Ok(())).is_err());
+    assert_eq!(fs::read(&victim)?, b"keep");
+    assert!(!path.exists());
     Ok(())
 }
 
