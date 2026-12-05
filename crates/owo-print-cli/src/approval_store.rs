@@ -2,7 +2,7 @@
 
 //! File-backed [`ApprovalQueue`]: one `0600` `apr_*.json` card per approval in a `0700` dir,
 //! every operation under `flock(LOCK_EX)` on `.approvals.lock`, so cards survive a daemon
-//! restart and `owo-printd` and the `owo ui print` transport share one queue.
+//! restart and every process on the same home sees one queue.
 //!
 //! Same layout and limits as `owo-control`'s `owo ui approve` store, in a separate dir: its
 //! cards use a closed action enum that print cards don't fit.
@@ -52,6 +52,7 @@ impl std::fmt::Debug for FileApprovalQueue {
 
 /// Held for one queue operation; closing the fd on drop releases the `flock`.
 struct QueueLock {
+    /// The locked `.approvals.lock` fd; never read, only held.
     _file: File,
 }
 
@@ -77,6 +78,8 @@ impl FileApprovalQueue {
     ///
     /// Each call opens its own fd, so threads of one process exclude each other as well as
     /// other processes (BSD `flock` locks per open file description).
+    ///
+    /// Fails with [`PrintError::Io`] when the dir or lock file is refused or `flock` fails.
     fn lock(&self) -> Result<QueueLock, PrintError> {
         ensure_private_dir(&self.dir)?;
         let path = self.dir.join(LOCK_FILE);
@@ -109,6 +112,9 @@ impl FileApprovalQueue {
     }
 
     /// Reads one card (`0600`, no symlink, size-capped); its stored id must match `id`.
+    ///
+    /// Returns `Ok(None)` when no card file exists; fails with [`PrintError::Io`] on a refused,
+    /// unparsable, or mismatched card.
     fn read(&self, id: &ApprovalId) -> Result<Option<ApprovalRecord>, PrintError> {
         let path = self.card_path(id);
         let Some(raw) = read_private_file(&path, MAX_CARD_BYTES)? else {
@@ -126,6 +132,9 @@ impl FileApprovalQueue {
     }
 
     /// Atomically writes `record` (`0600` temp file, `fsync`, `rename`).
+    ///
+    /// Fails with [`PrintError::Io`] when the dir is refused or the write fails; a failure
+    /// before the rename leaves the old card intact.
     fn write(&self, record: &ApprovalRecord) -> Result<(), PrintError> {
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|err| PrintError::ProtocolError(format!("approval card encode: {err}")))?;
