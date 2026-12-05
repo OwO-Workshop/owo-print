@@ -6,7 +6,7 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use owo_print_core::{PrintError, PrintQueue};
 
@@ -56,6 +56,14 @@ impl QueueStore {
     /// [`QueueLock::load`].
     pub fn load(&self) -> Result<PrintQueue, String> {
         self.lock()?.load()
+    }
+
+    /// Reads the queue without the lock, creating nothing; fails as [`QueueLock::load`].
+    ///
+    /// Saves are atomic renames, so this sees one whole queue. For callers that must not wait
+    /// on the queue lock, e.g. approval re-checks that already hold the card store's lock.
+    pub fn peek(&self) -> Result<PrintQueue, String> {
+        read_queue(&self.path)
     }
 
     /// Loads, applies `f`, and saves when the queue changed, all under one lock.
@@ -108,15 +116,7 @@ impl QueueLock {
     /// Fails on a symlink, a foreign owner, group/world mode bits, a file over 1 MiB, bad JSON
     /// or unknown keys, or a queue `PrintQueue::validate` refuses.
     pub fn load(&self) -> Result<PrintQueue, String> {
-        let Some(raw) = read_private_file(&self.path, MAX_QUEUE_FILE_BYTES)
-            .map_err(|err| format!("queue file: {err}"))?
-        else {
-            return Ok(PrintQueue::default());
-        };
-        let queue: PrintQueue =
-            serde_json::from_str(&raw).map_err(|err| format!("queue file is corrupt: {err}"))?;
-        queue.validate().map_err(|err| err.to_string())?;
-        Ok(queue)
+        read_queue(&self.path)
     }
 
     /// Atomically replaces the queue file (`0600` temp file, `fsync`, rename); fails on any of
@@ -139,4 +139,17 @@ impl QueueLock {
         }
         Ok(out)
     }
+}
+
+/// Reads and validates `path`; a missing file is an empty queue. Fails as [`QueueLock::load`].
+fn read_queue(path: &Path) -> Result<PrintQueue, String> {
+    let Some(raw) = read_private_file(path, MAX_QUEUE_FILE_BYTES)
+        .map_err(|err| format!("queue file: {err}"))?
+    else {
+        return Ok(PrintQueue::default());
+    };
+    let queue: PrintQueue =
+        serde_json::from_str(&raw).map_err(|err| format!("queue file is corrupt: {err}"))?;
+    queue.validate().map_err(|err| err.to_string())?;
+    Ok(queue)
 }

@@ -2,7 +2,7 @@
 
 //! The local print queue: `queue.json` persistence (`0600`, `flock`, restart-safe plate gate),
 //! the `owo_print_queue_*` tools, the human-only plate-clear card, the `owo-print queue` CLI
-//! mapping, and plate observation on `owo_print_get_status`.
+//! mapping, the daemon-side plate watch, and the plate lock on ad-hoc starts and resumes.
 
 mod common;
 
@@ -10,7 +10,9 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
+use std::time::Duration;
 
 use common::{
     BoxResult, SimBackend, TestDir, TestResult, h2c_telemetry, service_with_sim, sliced_archive,
@@ -34,7 +36,7 @@ fn h2c() -> BoxResult<PrinterId> {
     Ok(PrinterId::parse("h2c-desk")?)
 }
 
-/// Sim-backed service plus two sliced archives under the home root.
+/// Sim-backed service with an idle `h2c-desk`, plus two sliced archives under the home root.
 fn setup(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
     write_file(
         &dir.path().join("prints/one.gcode.3mf"),
@@ -44,7 +46,9 @@ fn setup(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
         &dir.path().join("prints/two.gcode.3mf"),
         &sliced_archive(220)?,
     )?;
-    service_with_sim(dir)
+    let (service, sim) = service_with_sim(dir)?;
+    set_state(&sim, GcodeState::Idle);
+    Ok((service, sim))
 }
 
 /// Runs `owo-print queue <args>` with `service` standing in for the daemon socket.
@@ -190,6 +194,7 @@ fn only_a_human_approved_plate_clear_card_unlocks_the_next_job() -> TestResult {
 
     let again = queue(&service, &["start", "--printer", "h2c-desk"]);
     assert!(again.is_err_and(|e| e.contains("printing")));
+    set_state(&sim, GcodeState::Running);
 
     // While the job is seen running, no plate-clear card can even be staged.
     let mid = queue(&service, &["confirm-clear", "--printer", "h2c-desk"]);
@@ -364,5 +369,153 @@ fn an_offline_printer_can_still_have_its_plate_cleared() -> TestResult {
         q.plate(&PrinterId::parse("p1s-shelf")?),
         PlateReadiness::Ready
     );
+    Ok(())
+}
+
+/// Stages an ad-hoc `owo_print_upload_and_start_print` of `<home>/prints/<name>` on `h2c-desk`.
+fn adhoc_start(service: &PrintService, dir: &TestDir, name: &str) -> Result<Value, String> {
+    let file = dir.path().join("prints").join(name).display().to_string();
+    tool_result(service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "file_path": file }),
+    ))
+}
+
+/// Stages an `owo_print_resume_print` card on `h2c-desk`.
+fn resume(service: &PrintService) -> Result<Value, String> {
+    tool_result(service.call(
+        "owo_print_resume_print",
+        json!({ "printer_id": "h2c-desk" }),
+    ))
+}
+
+#[test]
+fn the_plate_watch_records_a_finish_nobody_polled_and_keeps_the_link_up() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    assert_eq!(
+        service.watch_plates()?,
+        0,
+        "no printing plate, nothing to watch"
+    );
+    assert_eq!(sim.connects.load(Ordering::SeqCst), 0);
+    add(&service, &dir, "one.gcode.3mf")?;
+    // A busy printer is never offered a queued job: the watch would count that print as it.
+    set_state(&sim, GcodeState::Running);
+    let busy = queue(&service, &["start", "--printer", "h2c-desk"]);
+    assert!(busy.is_err_and(|e| e.contains("busy")));
+    set_state(&sim, GcodeState::Idle);
+    queue(&service, &["start", "--printer", "h2c-desk"])?;
+    set_state(&sim, GcodeState::Running);
+
+    assert_eq!(service.watch_plates()?, 1);
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::Printing { started: true, .. }
+    ));
+    assert_eq!(
+        service.disconnect_idle(Duration::ZERO)?,
+        0,
+        "a printing plate keeps its MQTT link"
+    );
+    set_state(&sim, GcodeState::Finish);
+    service.watch_plates()?;
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::AwaitingPlateClear {
+            reason: JobEnd::Finished,
+            ..
+        }
+    ));
+    assert_eq!(
+        service.watch_plates()?,
+        0,
+        "an ended job is no longer watched"
+    );
+    assert_eq!(service.disconnect_idle(Duration::ZERO)?, 1);
+    assert_eq!(sim.disconnects.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn adhoc_start_and_resume_respect_a_locked_plate() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    add(&service, &dir, "one.gcode.3mf")?;
+    queue(&service, &["start", "--printer", "h2c-desk"])?;
+
+    let busy = adhoc_start(&service, &dir, "two.gcode.3mf");
+    assert!(busy.is_err_and(|e| e.contains("owo_print_queue_confirm_plate_cleared")));
+    // A paused queued job may still be resumed.
+    assert_eq!(resume(&service)?["status"], "prompt_user_required");
+
+    set_state(&sim, GcodeState::Running);
+    service.watch_plates()?;
+    set_state(&sim, GcodeState::Failed);
+    service.watch_plates()?;
+    let ended = resume(&service);
+    assert!(ended.is_err_and(|e| e.contains("owo_print_queue_confirm_plate_cleared")));
+    let dirty = adhoc_start(&service, &dir, "two.gcode.3mf");
+    assert!(dirty.is_err_and(|e| e.contains("locked (awaiting_plate_clear)")));
+    assert_eq!(sim.mutations(), 0);
+    assert_eq!(
+        fs::read_dir(&service.upload_dir)?.count(),
+        1,
+        "a refused start leaves no frozen copy (only the queue job's)"
+    );
+    Ok(())
+}
+
+#[test]
+fn approval_rechecks_the_plate_lock() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    // Staged on a ready plate, then a queued job takes the plate before a human approves.
+    let adhoc = adhoc_start(&service, &dir, "two.gcode.3mf")?;
+    let paused = resume(&service)?;
+    add(&service, &dir, "one.gcode.3mf")?;
+    let queued = queue(&service, &["start", "--printer", "h2c-desk"])?;
+    let refused = service.resolve_approval(&approval_id(&adhoc)?, ApprovalDecision::Approve, false);
+    assert!(refused.is_err_and(|e| e.contains("locked (printing)")));
+    assert_eq!(sim.mutations(), 0);
+    assert_eq!(
+        service.approval_card(&approval_id(&adhoc)?)?["status"],
+        "pending",
+        "a plate refusal sends nothing and leaves the card pending"
+    );
+
+    service.resolve_approval(&approval_id(&queued)?, ApprovalDecision::Approve, false)?;
+    assert_eq!(
+        sim.uploads.load(Ordering::SeqCst),
+        1,
+        "the queue's own card starts"
+    );
+
+    set_state(&sim, GcodeState::Running);
+    service.watch_plates()?;
+    set_state(&sim, GcodeState::Finish);
+    service.watch_plates()?;
+    let late = service.resolve_approval(&approval_id(&paused)?, ApprovalDecision::Approve, false);
+    assert!(late.is_err_and(|e| e.contains("awaiting_plate_clear")));
+    assert_eq!(sim.mutations(), 2, "upload + start only");
+    Ok(())
+}
+
+#[test]
+fn a_queue_start_card_from_an_older_plate_state_cannot_start() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    add(&service, &dir, "one.gcode.3mf")?;
+    add(&service, &dir, "two.gcode.3mf")?;
+    let first = queue(&service, &["start", "--printer", "h2c-desk"])?;
+    // Never started, so the plate may be cleared while job-1's card is still pending.
+    let clear = queue(&service, &["confirm-clear", "--printer", "h2c-desk"])?;
+    service.resolve_approval(&approval_id(&clear)?, ApprovalDecision::Approve, false)?;
+    let second = queue(&service, &["start", "--printer", "h2c-desk"])?;
+    let stale = service.resolve_approval(&approval_id(&first)?, ApprovalDecision::Approve, false);
+    assert!(stale.is_err_and(|e| e.contains("locked (printing)")));
+    assert_eq!(sim.mutations(), 0);
+    service.resolve_approval(&approval_id(&second)?, ApprovalDecision::Approve, false)?;
+    assert_eq!(sim.uploads.load(Ordering::SeqCst), 1);
     Ok(())
 }

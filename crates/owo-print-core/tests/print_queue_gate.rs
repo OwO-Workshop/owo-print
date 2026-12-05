@@ -307,3 +307,76 @@ fn a_tampered_next_job_id_cannot_overflow() -> TestResult {
     assert!(matches!(added, Err(PrintError::Queue(_))));
     Ok(())
 }
+
+#[test]
+fn only_a_ready_plate_or_the_armed_queue_card_may_start_a_print() -> TestResult {
+    let p = h2c()?;
+    let mut q = PrintQueue::default();
+    q.may_start(&p, None)?;
+    q.may_start(&p, Some("apr_adhoc"))?;
+    let job = add(&mut q, &p, "first")?;
+    // The plate must be locked by a queue start before its card can be armed.
+    assert!(q.arm_start(&p, "apr_q").is_err());
+    q.begin(&p, job)?;
+    q.arm_start(&p, "apr_q")?;
+    q.may_start(&p, Some("apr_q"))?;
+    let adhoc = q.may_start(&p, Some("apr_adhoc"));
+    assert!(adhoc.is_err_and(|e| {
+        e.to_string()
+            .contains("owo_print_queue_confirm_plate_cleared")
+    }));
+    assert!(q.may_start(&p, None).is_err());
+
+    // Once the job runs, the armed card is spent; nothing more may start on this plate.
+    assert!(q.observe(&p, &GcodeState::Running, 1_100));
+    assert!(q.may_start(&p, Some("apr_q")).is_err());
+    assert!(q.arm_start(&p, "apr_q2").is_err());
+    assert!(q.observe(&p, &GcodeState::Finish, 1_200));
+    assert!(q.may_start(&p, None).is_err());
+    clear(&mut q, &p)?;
+    q.may_start(&p, None)?;
+    Ok(())
+}
+
+#[test]
+fn a_cleared_plate_disarms_an_unused_queue_start_card() -> TestResult {
+    let p = h2c()?;
+    let mut q = PrintQueue::default();
+    let job = add(&mut q, &p, "first")?;
+    add(&mut q, &p, "second")?;
+    q.begin(&p, job)?;
+    q.arm_start(&p, "apr_q")?;
+    // The card was denied or expired; a human clears the plate and the next job locks it.
+    clear(&mut q, &p)?;
+    let next = q.next_runnable(&p).map(|j| j.id).ok_or("no next job")?;
+    q.begin(&p, next)?;
+    assert!(q.may_start(&p, Some("apr_q")).is_err(), "stale card");
+    Ok(())
+}
+
+#[test]
+fn resume_is_refused_only_once_the_job_has_ended() -> TestResult {
+    let p = h2c()?;
+    let mut q = PrintQueue::default();
+    q.may_resume(&p)?;
+    add(&mut q, &p, "first")?;
+    let job = q.next_runnable(&p).map(|j| j.id).ok_or("no job")?;
+    q.begin(&p, job)?;
+    assert!(q.observe(&p, &GcodeState::Pause, 1_100));
+    q.may_resume(&p)?;
+    assert!(q.observe(&p, &GcodeState::Failed, 1_200));
+    let refused = q.may_resume(&p);
+    assert!(refused.is_err_and(|e| {
+        e.to_string()
+            .contains("owo_print_queue_confirm_plate_cleared")
+    }));
+    Ok(())
+}
+
+#[test]
+fn a_queue_file_without_start_cards_still_loads() -> TestResult {
+    let raw = r#"{"next_job_id": 1, "jobs": [], "plates": {}, "clear_cards": {}}"#;
+    let q: PrintQueue = serde_json::from_str(raw)?;
+    q.validate()?;
+    Ok(())
+}

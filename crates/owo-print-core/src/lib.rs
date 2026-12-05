@@ -48,7 +48,9 @@ pub use error::PrintError;
 pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};
 pub use lan_ip::{LanIpError, LanIpValidator, LanPrinterIp};
 pub use printer_id::{PrinterId, PrinterIdError};
-pub use queue::{JobEnd, JobId, MAX_QUEUED_JOBS, PlateReadiness, PrintQueue, QueuedJob};
+pub use queue::{
+    JobEnd, JobId, MAX_QUEUED_JOBS, PLATE_CLEAR_TOOL, PlateReadiness, PrintQueue, QueuedJob,
+};
 pub use safety::{
     GCODE_HARD_BLOCKLIST, GcodeFilter, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES, TempCaps,
 };

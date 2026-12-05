@@ -133,6 +133,10 @@ pub struct PrintQueue {
     /// so a card staged against an older state can never unlock a newer one.
     #[serde(default)]
     clear_cards: BTreeMap<PrinterId, String>,
+    /// The one upload+start card per printer that a queue start staged for its locked
+    /// (`Printing`, not yet started) plate. Any plate change disarms it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    start_cards: BTreeMap<PrinterId, String>,
 }
 
 impl Default for PrintQueue {
@@ -142,9 +146,13 @@ impl Default for PrintQueue {
             jobs: Vec::new(),
             plates: BTreeMap::new(),
             clear_cards: BTreeMap::new(),
+            start_cards: BTreeMap::new(),
         }
     }
 }
+
+/// Tool whose human-approved card unlocks a plate; named in every plate-lock error.
+pub const PLATE_CLEAR_TOOL: &str = "owo_print_queue_confirm_plate_cleared";
 
 /// `PrintError::Queue` from a message.
 fn err(msg: impl Into<String>) -> PrintError {
@@ -241,7 +249,7 @@ impl PrintQueue {
             )));
         }
         let job = self.remove(id)?;
-        self.clear_cards.remove(printer);
+        self.disarm(printer);
         self.plates.insert(
             printer.clone(),
             PlateReadiness::Printing {
@@ -285,8 +293,51 @@ impl PrintQueue {
             _ => return false,
         };
         self.plates.insert(printer.clone(), next);
-        self.clear_cards.remove(printer);
+        self.disarm(printer);
         true
+    }
+
+    /// Arms `card_id` as the upload+start card for the job a queue start just locked
+    /// `printer`'s plate for. Refused unless the plate is `Printing` and not yet started.
+    pub fn arm_start(&mut self, printer: &PrinterId, card_id: &str) -> Result<(), PrintError> {
+        match self.plate(printer) {
+            PlateReadiness::Printing { started: false, .. } => {
+                self.start_cards.insert(printer.clone(), card_id.to_owned());
+                Ok(())
+            }
+            plate => Err(err(format!(
+                "cannot arm a start card on '{printer}' (plate: {})",
+                plate.label()
+            ))),
+        }
+    }
+
+    /// Whether a print may start on `printer`: a `Ready` plate, or `card` is the armed queue
+    /// start card. `None` is an ad-hoc start, which needs `Ready`.
+    pub fn may_start(&self, printer: &PrinterId, card: Option<&str>) -> Result<(), PrintError> {
+        let plate = self.plate(printer);
+        let armed = matches!(plate, PlateReadiness::Printing { started: false, .. })
+            && card.is_some()
+            && self.start_cards.get(printer).map(String::as_str) == card;
+        if plate == PlateReadiness::Ready || armed {
+            return Ok(());
+        }
+        Err(locked(printer, &plate))
+    }
+
+    /// Whether a paused print on `printer` may resume: refused once the job has ended
+    /// (`AwaitingPlateClear`), since the plate may no longer hold it.
+    pub fn may_resume(&self, printer: &PrinterId) -> Result<(), PrintError> {
+        match self.plate(printer) {
+            plate @ PlateReadiness::AwaitingPlateClear { .. } => Err(locked(printer, &plate)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Drops both armed cards for `printer`; called on every plate change.
+    fn disarm(&mut self, printer: &PrinterId) {
+        self.clear_cards.remove(printer);
+        self.start_cards.remove(printer);
     }
 
     /// Arms `card_id` as the only plate-clear card that may unlock `printer`, replacing any
@@ -326,7 +377,7 @@ impl PrintQueue {
                 "plate-clear card {card_id} is stale for '{printer}' (the plate changed or a newer card was staged)"
             )));
         }
-        self.clear_cards.remove(printer);
+        self.disarm(printer);
         Ok(self.plates.remove(printer).unwrap_or_default())
     }
 
@@ -376,6 +427,14 @@ impl PlateReadiness {
             Self::AwaitingPlateClear { .. } => "awaiting_plate_clear",
         }
     }
+}
+
+/// The plate-lock error, pointing at the human plate-clear card.
+fn locked(printer: &PrinterId, plate: &PlateReadiness) -> PrintError {
+    err(format!(
+        "the build plate on '{printer}' is locked ({}); once the job has ended, stage {PLATE_CLEAR_TOOL} and have a human approve it",
+        plate.label()
+    ))
 }
 
 /// Title `1..=64` chars without control characters, absolute path, 64-hex digest.

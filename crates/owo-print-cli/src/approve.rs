@@ -19,6 +19,7 @@ use owo_print_core::{
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde_json::{Value, json};
 
+use crate::queue_store::{QueueLock, QueueStore};
 use crate::queue_tools::PLATE_CLEAR_TOOL;
 use crate::service::{
     BACKEND_NOT_CONNECTED, PrintService, copy_hashed, telemetry_age_ms, utc_rfc3339,
@@ -56,7 +57,9 @@ impl PrintService {
     ///
     /// Blocking: it runs its own Tokio runtime for dispatch, so call it from a plain thread or
     /// `spawn_blocking`; called inside a runtime it errors instead of panicking. Hashing the
-    /// staged `.3mf` holds the queue lock, so other queue calls wait for it.
+    /// staged `.3mf` holds the card store's lock, so other card calls wait for it. A start or
+    /// resume card also holds the `queue.json` lock until it is resolved, and is refused (left
+    /// pending) while the plate gate forbids it.
     pub fn resolve_approval(
         &self,
         id: &str,
@@ -64,6 +67,7 @@ impl PrintService {
         manual_plate_checked: bool,
     ) -> Result<Value, String> {
         let id = ApprovalId::parse(id).map_err(|err| err.to_string())?;
+        let mut plate_lock = None;
         if decision == ApprovalDecision::Approve {
             if tokio::runtime::Handle::try_current().is_ok() {
                 return Err("resolve_approval blocks; call it outside an async runtime".to_owned());
@@ -90,12 +94,14 @@ impl PrintService {
                     self.telemetry(self.printer(action.printer_id.as_str())?)?;
                 }
             }
+            plate_lock = self.check_plate(&id)?;
         }
         let revalidate =
             |record: &ApprovalRecord| self.revalidate(record).map_err(PrintError::SafetyRejected);
         let resolved = self
             .approvals
             .resolve(&id, decision, manual_plate_checked, &revalidate);
+        drop(plate_lock);
         let record = match resolved {
             Ok(record) => record,
             Err(err) => {
@@ -126,6 +132,36 @@ impl PrintService {
         self.discard_upload_if_closed(&id);
         dispatched?;
         self.approval_card(id.as_str())
+    }
+
+    /// Re-checks the plate gate for a start or resume card, since the plate may have been
+    /// locked or the job ended after staging; other cards need no lock and get `None`.
+    ///
+    /// Returns the queue lock, to hold until the card is resolved: the queue lock comes before
+    /// the card store's lock, as in `owo_print_queue_start_next`, so a queue start cannot slip
+    /// in between. A refusal leaves the card pending.
+    fn check_plate(&self, id: &ApprovalId) -> Result<Option<QueueLock>, String> {
+        let Some(record) = self.approvals.get(id).map_err(|err| err.to_string())? else {
+            return Ok(None);
+        };
+        let has = |want: fn(&PrinterCommand) -> bool| record.action.commands.iter().any(want);
+        let starts = has(|c| matches!(c, PrinterCommand::StartProjectFile(_)));
+        let resumes = has(|c| matches!(c, PrinterCommand::Resume));
+        if !starts && !resumes {
+            return Ok(None);
+        }
+        let lock = QueueStore::new(self.queue_file.clone()).lock()?;
+        let queue = lock.load()?;
+        let printer = &record.action.printer_id;
+        if starts {
+            queue
+                .may_start(printer, Some(id.as_str()))
+                .map_err(|err| err.to_string())?;
+        }
+        if resumes {
+            queue.may_resume(printer).map_err(|err| err.to_string())?;
+        }
+        Ok(Some(lock))
     }
 
     /// Re-checks everything staging checked, against the current fleet and live telemetry.
@@ -167,7 +203,6 @@ impl PrintService {
                 _ => Err("a plate-clear card may not carry printer commands".to_owned()),
             };
         }
-
         let caps = TempCaps::for_model(&profile.model);
         let max_nozzle_index = u8::from(matches!(
             profile.model,

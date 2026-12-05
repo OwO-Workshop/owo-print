@@ -2,16 +2,16 @@
 
 //! The six `owo_print_queue_*` tools: the local print queue and its build-plate gate.
 //!
-//! The queue never talks to a printer. `start_next` locks the plate and stages the head job's
-//! ordinary upload+start Micro-Approval Card; `confirm_plate_cleared` only stages a card with a
-//! live bed frame. The plate returns to `Ready` solely when a human approves that card
+//! The queue tools never send a printer anything; the plate watch only reads telemetry.
+//! `start_next` locks the plate and stages the head job's ordinary upload+start Micro-Approval
+//! Card; `confirm_plate_cleared` only stages a card with a live bed frame. The plate returns to `Ready` solely when a human approves that card
 //! ([`PrintService::clear_plate`]), so no agent can unlock the next job.
 
 use std::io;
 
 use owo_print_core::{
-    ApprovalDecision, ApprovalId, ApprovalRecord, GcodeState, JobId, PlateReadiness, PrinterId,
-    PrinterProfile, system_unix_ms,
+    ApprovalDecision, ApprovalId, ApprovalRecord, GcodeState, JobId, PlateReadiness, PrintError,
+    PrintQueue, PrinterId, PrinterProfile, system_unix_ms,
 };
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde::Deserialize;
@@ -21,8 +21,7 @@ use crate::ipc::ToolCallResult;
 use crate::queue_store::QueueStore;
 use crate::service::{PrintService, PrinterArgs, action, artifact_name, copy_hashed, parse};
 
-/// Tool whose approved card unlocks a plate.
-pub const PLATE_CLEAR_TOOL: &str = "owo_print_queue_confirm_plate_cleared";
+pub use owo_print_core::PLATE_CLEAR_TOOL;
 
 /// `owo_print_queue_add` arguments.
 #[derive(Deserialize)]
@@ -144,12 +143,54 @@ impl PrintService {
         ))
     }
 
+    /// Daemon-side plate watch: reads live telemetry (connecting if needed) for every printer
+    /// whose plate is `Printing` and feeds it to the gate, so a finish is recorded even when
+    /// nobody polls. Returns how many printers it read.
+    ///
+    /// Fails only when `queue.json` is unreadable; a printer that is offline, has no backend
+    /// or left the fleet is logged and skipped.
+    pub fn watch_plates(&self) -> Result<usize, String> {
+        let mut read = 0;
+        // shortcut: printers are read one after another and each failure logs every sweep; add
+        // per-printer backoff (as the camera worker has) if offline printing printers get common.
+        for id in self.printing_plates()? {
+            match self.printer(id.as_str()).and_then(|p| self.telemetry(p)) {
+                Ok(t) => {
+                    self.observe_plate(&id, &t.gcode_state);
+                    read += 1;
+                }
+                Err(err) => eprintln!("owo-printd: plate watch for '{id}': {err}"),
+            }
+        }
+        Ok(read)
+    }
+
+    /// Printers whose plate is `Printing`, from a lockless read of `queue.json`.
+    pub(crate) fn printing_plates(&self) -> Result<Vec<PrinterId>, String> {
+        let queue = QueueStore::new(self.queue_file.clone()).peek()?;
+        Ok(queue
+            .plates()
+            .iter()
+            .filter(|(_, plate)| matches!(plate, PlateReadiness::Printing { .. }))
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    /// Staging-time plate-gate `check` for `printer` on a lockless read of `queue.json`; approval
+    /// re-checks it under the queue lock. A missing queue file means every plate is `Ready`.
+    pub(crate) fn plate_gate(
+        &self,
+        printer: &PrinterId,
+        check: impl FnOnce(&PrintQueue, &PrinterId) -> Result<(), PrintError>,
+    ) -> Result<(), String> {
+        let queue = QueueStore::new(self.queue_file.clone()).peek()?;
+        check(&queue, printer).map_err(|err| err.to_string())
+    }
+
     /// Feeds one telemetry `gcode_state` to the plate gate in `queue.json`.
     ///
     /// Never fails or blocks the telemetry read: errors are logged, a busy lock skips this
-    /// sample, and without a queue file nothing is created.
-    // shortcut: runs only when owo_print_get_status reads telemetry, so an unpolled finish stays
-    // `Printing` until a human clears it; #42 replaces this with a daemon-side watch.
+    /// sample (the watch takes the next one), and without a queue file nothing is created.
     pub(crate) fn observe_plate(&self, id: &PrinterId, state: &GcodeState) {
         if !self.queue_file.exists() {
             return;
@@ -233,12 +274,25 @@ impl PrintService {
         )
     }
 
-    /// Locks the plate for the head job, stages its upload+start card, then checks the card's
-    /// frozen copy against the queued digest.
+    /// Locks the plate for the head job, stages its upload+start card, checks the card's
+    /// frozen copy against the queued digest, then arms the card as the one that may start on
+    /// the locked plate.
     ///
     /// A staging error, or a copy that differs from what was queued (the card is then denied),
     /// restores the queue. Anything else leaves the plate locked: fail closed.
     fn queue_start_next(&self, store: &QueueStore, printer: &PrinterId) -> Result<Value, String> {
+        // Never offer a job while the printer is busy: the watch would count that print as this job.
+        if let Some(t) = self.latest_telemetry(printer)
+            && matches!(
+                t.gcode_state,
+                GcodeState::Prepare | GcodeState::Running | GcodeState::Pause
+            )
+        {
+            return Err(format!(
+                "'{printer}' is busy ({:?}); wait for the current print to end",
+                t.gcode_state
+            ));
+        }
         let lock = store.lock()?;
         let before = lock.load()?;
         let Some(job) = before.next_runnable(printer).cloned() else {
@@ -259,15 +313,12 @@ impl PrintService {
             Ok(()) => why,
             Err(err) => format!("{why}; plate stays locked ({err})"),
         };
-        let staged = self.call(
-            "owo_print_upload_and_start_print",
-            json!({ "printer_id": printer, "file_path": job.file_path }),
-        );
-        if staged.is_error {
-            let text: String = staged.content.into_iter().map(|c| c.text).collect();
-            return Err(restore(format!("staging {} failed: {text}", job.id)));
-        }
-        let mut card = tool_result(staged)?;
+        let staged = parse(json!({ "printer_id": printer, "file_path": job.file_path }))
+            .and_then(|args| self.upload_and_start(args));
+        let mut card = match staged {
+            Ok(card) => card,
+            Err(text) => return Err(restore(format!("staging {} failed: {text}", job.id))),
+        };
         let id = card["approval_id"]
             .as_str()
             .ok_or("staged card has no approval_id")?
@@ -286,6 +337,13 @@ impl PrintService {
                 job.id
             )));
         }
+        // Still under the queue lock, so an approval (which takes it first) cannot see the card
+        // before it is armed.
+        locked
+            .arm_start(printer, &id)
+            .map_err(|err| format!("arming {id}: {err}"))?;
+        lock.save(&locked)
+            .map_err(|err| format!("arming {id}: {err}"))?;
         if let Value::Object(fields) = &mut card {
             fields.insert("job_id".to_owned(), json!(job.id.to_string()));
         }
