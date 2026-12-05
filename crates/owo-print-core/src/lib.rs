@@ -24,7 +24,10 @@ pub use approval::{
     MIN_APPROVAL_TTL_SECS, Revalidate, StagedAction, StagedUpload, UnixMsClock, system_unix_ms,
 };
 pub use backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
-pub use config::{CameraProtocol, FleetConfig, MAX_CONFIG_TOML_BYTES, PrinterProfile};
+pub use config::{
+    CameraProtocol, DaemonConfig, FleetConfig, MAX_CONFIG_TOML_BYTES, PRINT_SCHEMA_VERSION,
+    PrinterBackendKind, PrinterProfile, SafetyConfig, SlicerBackendKind, SlicerConfig,
+};
 #[cfg(target_os = "macos")]
 pub use credentials::MacOsKeychainStore;
 pub use credentials::{

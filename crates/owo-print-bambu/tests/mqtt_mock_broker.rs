@@ -9,13 +9,13 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use owo_print_bambu::{
-    BAMBU_MQTT_USERNAME, BambuMqttClient, BambuMqttConfig, LIGHT_NODE_WORK, MqttSessionError,
-    lan_crypto_provider, sha256_hex,
+    BAMBU_MQTT_USERNAME, BambuCameraConfig, BambuFtpsConfig, BambuLanBackend, BambuMqttClient,
+    BambuMqttConfig, LIGHT_NODE_WORK, MqttSessionError, lan_crypto_provider, sha256_hex,
 };
 use owo_print_core::{
-    AccessCode, AmsMapping, AmsSlotRef, CredentialStore, GcodeState, InMemoryCredentialStore,
-    LanGuard, LanSocketAddr, LightMode, PrintError, PrinterCommand, PrinterModel,
-    ProjectFileRequest, VortekHolderPosition, VortekHolderState,
+    AccessCode, AmsMapping, AmsSlotRef, CameraProtocol, CredentialStore, GcodeState,
+    InMemoryCredentialStore, LanGuard, LanSocketAddr, LightMode, PrintError, PrinterBackend,
+    PrinterCommand, PrinterModel, ProjectFileRequest, VortekHolderPosition, VortekHolderState,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -771,5 +771,54 @@ fn invalid_config_timing_fields_are_rejected_at_construction() -> Result<(), Pri
         Err(PrintError::ConfigError(_))
     ));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn bambu_lan_backend_connects_lazily_and_streams_live_telemetry() -> Result<(), PrintError> {
+    let mut broker = MockTlsMqttBroker::start().await?;
+    let pin = Some(broker.cert_sha256_hex.clone());
+    let backend: Arc<dyn PrinterBackend> = Arc::new(BambuLanBackend::new(
+        BambuMqttConfig::new(broker.addr, TEST_SERIAL, PrinterModel::H2C, pin.clone())?,
+        BambuFtpsConfig::new(broker.addr, TEST_SERIAL, pin.clone())?,
+        BambuCameraConfig::new(
+            broker.addr,
+            TEST_SERIAL,
+            PrinterModel::H2C,
+            CameraProtocol::Auto,
+            pin,
+        )?,
+        test_credentials()?,
+    )?);
+    let mut telemetry_rx = backend.telemetry_receiver();
+    assert!(telemetry_rx.borrow().is_none());
+
+    backend.connect().await?;
+    // A second connect on a live session is a no-op, so lazy callers may connect every time.
+    backend.connect().await?;
+    for _ in 0..3 {
+        broker.next_event().await?;
+    }
+
+    let report = serde_json::to_vec(&json!({
+        "print": { "command": "push_status", "sequence_id": "1", "gcode_state": "RUNNING", "bed_temper": 60.0 }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    broker
+        .publish_report(&format!("device/{TEST_SERIAL}/report"), report)
+        .await?;
+    timeout(TEST_TIMEOUT, telemetry_rx.changed())
+        .await
+        .map_err(|_| PrintError::ProtocolError("timed out waiting for telemetry".to_owned()))?
+        .map_err(|_| PrintError::ProtocolError("telemetry channel dropped".to_owned()))?;
+    let snapshot = telemetry_rx
+        .borrow()
+        .clone()
+        .ok_or_else(|| PrintError::ProtocolError("expected telemetry".to_owned()))?;
+    assert_eq!(snapshot.gcode_state, GcodeState::Running);
+    assert_eq!(snapshot.bed_temp_c, Some(60.0));
+
+    backend.disconnect().await?;
+    assert!(backend.telemetry_receiver().borrow().is_none());
     Ok(())
 }

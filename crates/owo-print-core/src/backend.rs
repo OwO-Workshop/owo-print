@@ -43,6 +43,15 @@ pub trait PrinterBackend: Send + Sync {
 
     /// Starts streaming local camera frames over a bounded channel.
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError>;
+
+    /// Names of printable `.3mf` / `.gcode.3mf` files on printer storage, sorted.
+    ///
+    /// Defaults to an error so backends without file storage need not implement it.
+    async fn list_files(&self) -> Result<Vec<String>, PrintError> {
+        Err(PrintError::ProtocolError(
+            "this printer backend cannot list files".to_owned(),
+        ))
+    }
 }
 
 #[cfg(test)]

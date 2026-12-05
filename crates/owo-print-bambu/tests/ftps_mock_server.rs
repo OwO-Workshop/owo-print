@@ -13,14 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use owo_print_bambu::{
-    BAMBU_FTPS_USERNAME, BambuFtpsConfig, BambuFtpsUploader, MAX_REMOTE_SEGMENT_LEN,
-    PinnedLanCertVerifier, build_lan_tls_config, lan_crypto_provider, parse_pasv_response,
-    resolve_upload_paths, sanitize_remote_filename, sha256_hex, validate_3mf_bytes,
-    validate_3mf_file,
+    BAMBU_FTPS_USERNAME, BambuCameraConfig, BambuFtpsConfig, BambuFtpsUploader, BambuLanBackend,
+    BambuMqttConfig, FTPS_MAX_LIST_BYTES, MAX_REMOTE_SEGMENT_LEN, PinnedLanCertVerifier,
+    build_lan_tls_config, lan_crypto_provider, parse_pasv_response, resolve_upload_paths,
+    sanitize_remote_filename, sha256_hex, validate_3mf_bytes, validate_3mf_file,
 };
 use owo_print_core::{
-    AccessCode, CredentialStore, InMemoryCredentialStore, LanGuard, LanSocketAddr, PrintError,
-    UploadTarget,
+    AccessCode, CameraProtocol, CredentialStore, InMemoryCredentialStore, LanGuard, LanSocketAddr,
+    PrintError, PrinterBackend, PrinterModel, UploadTarget,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::ServerSessionMemoryCache;
@@ -136,6 +136,8 @@ struct MockFtpsState {
     uploaded_bytes: Vec<u8>,
     resumed_data_handshakes: usize,
     rejected_non_resumed: usize,
+    /// Bytes served on the data channel for `NLST`.
+    listing: Vec<u8>,
 }
 
 struct MockFtpsServer {
@@ -376,6 +378,52 @@ impl MockFtpsServer {
                             if reader
                                 .get_mut()
                                 .write_all(b"226 Transfer complete.\r\n")
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else if trimmed == "NLST" {
+                            let Some(dl) = data_listener.take() else {
+                                let _ =
+                                    reader.get_mut().write_all(b"425 Use PASV first.\r\n").await;
+                                continue;
+                            };
+                            if reader
+                                .get_mut()
+                                .write_all(b"150 Here comes the directory listing.\r\n")
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let _ = reader.get_mut().flush().await;
+                            let Ok((data_tcp, _)) = dl.accept().await else {
+                                break;
+                            };
+                            let Ok(mut data_tls) = acceptor_conn.accept(data_tcp).await else {
+                                continue;
+                            };
+                            if data_tls.get_ref().1.handshake_kind() != Some(HandshakeKind::Resumed)
+                            {
+                                if let Ok(mut guard) = state_conn.lock() {
+                                    guard.rejected_non_resumed += 1;
+                                }
+                                continue;
+                            }
+                            let listing = match state_conn.lock() {
+                                Ok(mut guard) => {
+                                    guard.resumed_data_handshakes += 1;
+                                    guard.listing.clone()
+                                }
+                                Err(_) => break,
+                            };
+                            let _ = data_tls.write_all(&listing).await;
+                            let _ = data_tls.shutdown().await;
+                            drop(data_tls);
+                            if reader
+                                .get_mut()
+                                .write_all(b"226 Directory send OK.\r\n")
                                 .await
                                 .is_err()
                             {
@@ -918,6 +966,109 @@ fn ftps_validate_boundaries_symlink_traversal_and_zip64_fail_closed() -> Result<
         validate_3mf_bytes(&zip64_eocd, 1),
         Err(PrintError::ProtocolError(_))
     ));
+
+    Ok(())
+}
+
+/// `BambuLanBackend` whose FTPS side points at `server`; MQTT and camera are never dialed.
+fn backend_for(
+    server: &MockFtpsServer,
+    creds: Arc<dyn CredentialStore>,
+) -> Result<BambuLanBackend, PrintError> {
+    let pin = Some(server.cert_sha256_hex.clone());
+    BambuLanBackend::new(
+        BambuMqttConfig::new(server.addr, TEST_SERIAL, PrinterModel::P1S, pin.clone())?,
+        BambuFtpsConfig::new(server.addr, TEST_SERIAL, pin.clone())?,
+        BambuCameraConfig::new(
+            server.addr,
+            TEST_SERIAL,
+            PrinterModel::P1S,
+            CameraProtocol::Auto,
+            pin,
+        )?,
+        creds,
+    )
+}
+
+#[tokio::test]
+async fn nlst_lists_printable_3mf_names_over_a_resumed_session_and_fails_closed()
+-> Result<(), PrintError> {
+    let server = MockFtpsServer::start(None, MockPasvBehavior::Normal, false).await?;
+    server
+        .state
+        .lock()
+        .map_err(|_| PrintError::ProtocolError("mock state lock poisoned".to_owned()))?
+        .listing = b"/cache/benchy.gcode.3mf\r\nnotes.txt\r\nplate.3mf\r\nbad\x07name.3mf\r\nbenchy.gcode.3mf\r\nUPPER.3MF\r\n\r\n".to_vec();
+    let creds = test_credentials()?;
+    let config = BambuFtpsConfig::new(
+        server.addr,
+        TEST_SERIAL,
+        Some(server.cert_sha256_hex.clone()),
+    )?;
+    let uploader = BambuFtpsUploader::new(config, Arc::clone(&creds))?;
+
+    let expected = vec![
+        "UPPER.3MF".to_owned(),
+        "benchy.gcode.3mf".to_owned(),
+        "plate.3mf".to_owned(),
+    ];
+    let names = timeout(TEST_TIMEOUT, uploader.list_files())
+        .await
+        .map_err(|_| PrintError::ProtocolError("NLST timed out".to_owned()))??;
+    assert_eq!(names, expected);
+
+    let backend: Arc<dyn PrinterBackend> = Arc::new(backend_for(&server, creds)?);
+    let via_backend = timeout(TEST_TIMEOUT, backend.list_files())
+        .await
+        .map_err(|_| PrintError::ProtocolError("backend NLST timed out".to_owned()))??;
+    assert_eq!(via_backend, expected);
+
+    {
+        let mut state = server
+            .state
+            .lock()
+            .map_err(|_| PrintError::ProtocolError("mock state lock poisoned".to_owned()))?;
+        assert_eq!(state.resumed_data_handshakes, 2);
+        assert_eq!(state.rejected_non_resumed, 0);
+        assert_eq!(state.commands.iter().filter(|c| *c == "NLST").count(), 2);
+        assert!(!state.commands.iter().any(|c| c.starts_with("STOR")));
+        state.listing = vec![b'a'; FTPS_MAX_LIST_BYTES + 1];
+    }
+    let oversized = uploader.list_files().await;
+    assert!(
+        matches!(&oversized, Err(PrintError::ProtocolError(msg)) if msg.contains("exceeded")),
+        "expected oversized listing to fail, got {oversized:?}"
+    );
+
+    let spoofed = MockFtpsServer::start(
+        None,
+        MockPasvBehavior::SpoofedIp(Ipv4Addr::new(8, 8, 8, 8), 2580),
+        false,
+    )
+    .await?;
+    let spoofed_uploader = BambuFtpsUploader::new(
+        BambuFtpsConfig::new(
+            spoofed.addr,
+            TEST_SERIAL,
+            Some(spoofed.cert_sha256_hex.clone()),
+        )?,
+        test_credentials()?,
+    )?;
+    let err = spoofed_uploader.list_files().await;
+    assert!(
+        matches!(err, Err(PrintError::NonLanAddressRejected(_))),
+        "expected NonLanAddressRejected for spoofed PASV, got {err:?}"
+    );
+
+    // The mock echoes a rejected PASS; the error must not.
+    let rejecting = MockFtpsServer::start(None, MockPasvBehavior::Normal, true).await?;
+    let backend = backend_for(&rejecting, test_credentials()?)?;
+    let Err(err) = backend.list_files().await else {
+        return Err(PrintError::ProtocolError(
+            "expected auth failure".to_owned(),
+        ));
+    };
+    assert!(!format!("{err} {err:?}").contains(TEST_ACCESS_CODE));
 
     Ok(())
 }

@@ -5,12 +5,14 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod backend;
 pub mod camera;
 pub mod ftps;
 pub mod mqtt;
 pub mod tls;
 mod transport;
 
+pub use backend::BambuLanBackend;
 pub use camera::{
     BAMBU_CAMERA_USERNAME, BAMBU_LEGACY_CAMERA_PORT, BAMBU_RTSPS_PORT, BambuCameraConfig,
     BambuCameraStreamer, DEFAULT_CAMERA_CHANNEL_CAPACITY, H264RtpDepacketizer, HevcRtpDepacketizer,
@@ -23,9 +25,10 @@ pub use camera::{
 };
 pub use ftps::{
     BAMBU_FTPS_PORT, BAMBU_FTPS_USERNAME, BambuFtpsConfig, BambuFtpsUploader, DEFAULT_PLATE_INDEX,
-    FTPS_IO_TIMEOUT_SECS, FTPS_UPLOAD_CHUNK_BYTES, MAX_REMOTE_SEGMENT_LEN, ResolvedUploadTarget,
-    Validated3mfMeta, parse_pasv_response, resolve_upload_paths, sanitize_remote_dir,
-    sanitize_remote_filename, validate_3mf_bytes, validate_3mf_file,
+    FTPS_IO_TIMEOUT_SECS, FTPS_MAX_LIST_BYTES, FTPS_MAX_LIST_ENTRIES, FTPS_UPLOAD_CHUNK_BYTES,
+    MAX_REMOTE_SEGMENT_LEN, ResolvedUploadTarget, Validated3mfMeta, parse_pasv_response,
+    resolve_upload_paths, sanitize_remote_dir, sanitize_remote_filename, validate_3mf_bytes,
+    validate_3mf_file,
 };
 
 pub use mqtt::client::{BambuMqttClient, BambuMqttConfig, MqttSessionError};

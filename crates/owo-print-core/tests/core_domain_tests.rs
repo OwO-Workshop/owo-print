@@ -8,14 +8,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use owo_print_core::LanIpError;
 use owo_print_core::credentials::AccessCode;
 use owo_print_core::{
-    AmsMapping, AmsSlotRef, AmsUnit, CameraFrameFormat, CameraProtocol, CredentialStore,
-    DEFAULT_KEYCHAIN_SERVICE, EXTERNAL_SPOOL_TRAY_ID, FilamentTray, FleetConfig, GcodeState,
-    HmsAlert, HmsSeverity, InMemoryCredentialStore, LEGACY_UNUSED_AMS_INDEX, LanGuard, LanIp,
-    LanIpValidator, LanPrinterIp, LightMode, LightStates, MAX_CONFIG_TOML_BYTES,
-    MAX_PRINTER_SERIAL_LEN, MIN_PRINTER_SERIAL_LEN, NozzleState, PrintError, PrinterCommand,
-    PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest, SpeedProfile,
-    UNUSED_AMS_SLOT_REF, VORTEK_MAX_SLOT, VORTEK_MIN_SLOT, VortekHolderPosition, VortekHolderState,
-    VortekRackState, VortekSlot, validate_printer_serial,
+    AmsMapping, AmsSlotRef, AmsUnit, CameraFrameFormat, CredentialStore, DEFAULT_KEYCHAIN_SERVICE,
+    EXTERNAL_SPOOL_TRAY_ID, FilamentTray, FleetConfig, GcodeState, HmsAlert, HmsSeverity,
+    InMemoryCredentialStore, LEGACY_UNUSED_AMS_INDEX, LanGuard, LanIp, LanPrinterIp, LightMode,
+    LightStates, MAX_CONFIG_TOML_BYTES, MAX_PRINTER_SERIAL_LEN, MIN_PRINTER_SERIAL_LEN,
+    NozzleState, PrintError, PrinterBackendKind, PrinterCommand, PrinterId, PrinterModel,
+    PrinterTelemetry, ProjectFileRequest, SlicerBackendKind, SpeedProfile, UNUSED_AMS_SLOT_REF,
+    VORTEK_MAX_SLOT, VORTEK_MIN_SLOT, VortekHolderPosition, VortekHolderState, VortekRackState,
+    VortekSlot, validate_printer_serial,
 };
 
 fn make_ams_units() -> Vec<AmsUnit> {
@@ -369,202 +369,162 @@ fn in_memory_credential_store_crud_and_serial_boundaries() -> Result<(), PrintEr
 }
 
 #[test]
-fn fleet_config_roundtrip_secret_ban_and_fail_closed_validation() -> Result<(), PrintError> {
+fn fleet_config_parses_schema_shape_and_fails_closed() -> Result<(), PrintError> {
     let pin = "a".repeat(64);
     let toml_src = format!(
         r#"
+schema_version = 1
 default_printer = "h2c-desk"
 
-[[printers]]
-id = "h2c-desk"
-name = "Studio H2C"
-serial = "01P00A450100001"
-model = "h2c"
+[safety]
+approval_ttl_secs = 120
+
+[daemon]
+idle_timeout_secs = 0
+connect_timeout_ms = 500
+
+[slicer]
+backend = "bambu-studio"
+timeout_secs = 60
+
+[printers.h2c-desk]
+label = "Studio H2C"
 lan_ip = "192.168.1.50"
+serial = "01P00A450100001"
+model = "bambu-h2c"
+backend = "bambu-lan"
+developer_mode = true
 tls_cert_sha256 = "{pin}"
-camera_mode = "rtsps322"
+keychain_account = "studio.h2c"
+vortek_hotends = 6
+ams_units = 2
+
+[printers.p1s]
+lan_ip = "10.0.0.20"
+serial = "01P00A450100002"
+model = "bambu-p1s"
+backend = "bambu-lan"
+mqtt_port = 18883
+camera_port = 6000
 "#
     );
 
     let parsed = FleetConfig::from_toml(&toml_src)?;
     assert_eq!(parsed.default_printer, Some(PrinterId::parse("h2c-desk")?));
-    assert_eq!(parsed.printers.len(), 1);
-    assert_eq!(parsed.printers[0].model, PrinterModel::H2C);
-    assert_eq!(parsed.printers[0].camera_mode, CameraProtocol::Rtsps322);
+    assert_eq!(parsed.safety.approval_ttl_secs, 120);
+    assert_eq!(parsed.daemon.idle_timeout_secs, 0);
+    assert_eq!(parsed.daemon.connect_timeout_ms, 500);
+    assert_eq!(parsed.daemon.camera_frame_max_bytes, 2 * 1024 * 1024);
+    assert_eq!(parsed.slicer.backend, SlicerBackendKind::BambuStudio);
+    assert_eq!(parsed.printers.len(), 2);
+    let h2c = &parsed.printers[0];
+    assert_eq!(h2c.id, PrinterId::parse("h2c-desk")?);
+    assert_eq!(h2c.name, "Studio H2C");
+    assert_eq!(h2c.model, PrinterModel::H2C);
+    assert_eq!(h2c.backend, PrinterBackendKind::BambuLan);
+    assert_eq!(
+        (h2c.mqtt_port, h2c.ftps_port, h2c.camera_port),
+        (8883, 990, None)
+    );
+    assert_eq!(h2c.keychain_account.as_deref(), Some("studio.h2c"));
+    let p1s = &parsed.printers[1];
+    assert_eq!(p1s.name, "p1s");
+    assert_eq!((p1s.mqtt_port, p1s.camera_port), (18883, Some(6000)));
 
-    let serialized = parsed.to_toml()?;
-    assert!(!serialized.contains("access_code"));
-    assert!(!serialized.contains("password"));
-    let reparsed = FleetConfig::from_toml(&serialized)?;
-    assert_eq!(parsed, reparsed);
+    let defaults = FleetConfig::from_toml("schema_version = 1\n")?;
+    assert_eq!(defaults, FleetConfig::default());
 
     let oversized = " ".repeat(MAX_CONFIG_TOML_BYTES + 1);
-    match FleetConfig::from_toml(&oversized) {
-        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("exceeds maximum size")),
-        other => {
-            return Err(PrintError::ProtocolError(format!(
-                "expected ConfigError for oversized TOML, got {other:?}"
-            )));
-        }
-    }
+    expect_config_error(&oversized, "exceeds maximum size")?;
 
-    // Secrets in TOML are rejected by deny_unknown_fields.
-    for forbidden_field in ["access_code = \"12345678\"", "password = \"hunter2\""] {
-        let secret_in_toml = format!(
+    let printer = |extra: &str| {
+        format!(
             r#"
-[[printers]]
-id = "h2c"
-name = "H2C"
-serial = "01P00A450100001"
-model = "h2c"
+schema_version = 1
+[printers.h2c]
 lan_ip = "192.168.1.50"
-{forbidden_field}
+serial = "01P00A450100001"
+model = "bambu-h2c"
+backend = "bambu-lan"
+{extra}
 "#
-        );
-        match FleetConfig::from_toml(&secret_in_toml) {
-            Err(PrintError::ConfigError(msg)) => assert!(
-                msg.contains("unknown field"),
-                "expected 'unknown field' for {forbidden_field}, got: {msg}"
-            ),
-            other => {
-                return Err(PrintError::ProtocolError(format!(
-                    "expected ConfigError for {forbidden_field}, got {other:?}"
-                )));
-            }
-        }
-    }
-
-    let public_ip_toml = r#"
-[[printers]]
-id = "h2c"
-name = "H2C"
-serial = "01P00A450100001"
-model = "h2c"
-lan_ip = "8.8.8.8"
-"#;
-    match FleetConfig::from_toml(public_ip_toml) {
-        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("non-LAN")),
-        other => {
-            return Err(PrintError::ProtocolError(format!(
-                "expected ConfigError for public IP, got {other:?}"
-            )));
-        }
-    }
-
-    let dup_id_toml = r#"
-[[printers]]
-id = "h2c"
-name = "H2C One"
-serial = "01P00A450100001"
-model = "h2c"
-lan_ip = "192.168.1.50"
-
-[[printers]]
-id = "h2c"
-name = "H2C Two"
-serial = "01P00A450100002"
-model = "h2c"
-lan_ip = "192.168.1.51"
-"#;
-    match FleetConfig::from_toml(dup_id_toml) {
-        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("duplicate printer id")),
-        other => {
-            return Err(PrintError::ProtocolError(format!(
-                "expected duplicate printer id error, got {other:?}"
-            )));
-        }
-    }
-
-    let dup_serial_toml = r#"
-[[printers]]
-id = "h2c-1"
-name = "H2C One"
-serial = "01P00A450100001"
-model = "h2c"
-lan_ip = "192.168.1.50"
-
-[[printers]]
-id = "h2c-2"
-name = "H2C Two"
-serial = "01P00A450100001"
-model = "h2c"
-lan_ip = "192.168.1.51"
-"#;
-    match FleetConfig::from_toml(dup_serial_toml) {
-        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("duplicate printer serial")),
-        other => {
-            return Err(PrintError::ProtocolError(format!(
-                "expected duplicate printer serial error, got {other:?}"
-            )));
-        }
-    }
-
-    let bad_default = r#"
-default_printer = "missing-id"
-
-[[printers]]
-id = "h2c"
-name = "H2C"
-serial = "01P00A450100001"
-model = "h2c"
-lan_ip = "192.168.1.50"
-"#;
-    match FleetConfig::from_toml(bad_default) {
-        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("default_printer")),
-        other => {
-            return Err(PrintError::ProtocolError(format!(
-                "expected default_printer error, got {other:?}"
-            )));
-        }
-    }
-
-    let bad_pin = r#"
-[[printers]]
-id = "h2c"
-name = "H2C"
-serial = "01P00A450100001"
-model = "h2c"
-lan_ip = "192.168.1.50"
-tls_cert_sha256 = "deadbeef"
-"#;
-    match FleetConfig::from_toml(bad_pin) {
-        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("tls_cert_sha256")),
-        other => {
-            return Err(PrintError::ProtocolError(format!(
-                "expected tls_cert_sha256 error, got {other:?}"
-            )));
-        }
-    }
-
-    let bad_serial = r#"
-[[printers]]
-id = "h2c"
-name = "H2C"
-serial = "abc"
-model = "h2c"
-lan_ip = "192.168.1.50"
-"#;
-    match FleetConfig::from_toml(bad_serial) {
-        Err(PrintError::ConfigError(msg)) => assert!(msg.contains("printer serial")),
-        other => {
-            return Err(PrintError::ProtocolError(format!(
-                "expected printer serial error, got {other:?}"
-            )));
-        }
-    }
-
-    let empty_name = FleetConfig {
-        default_printer: None,
-        printers: vec![PrinterProfile {
-            id: PrinterId::parse("h2c")?,
-            name: "   ".to_owned(),
-            serial: "01P00A450100001".to_owned(),
-            model: PrinterModel::H2C,
-            lan_ip: LanIp::from(LanIpValidator::parse("192.168.1.50")?),
-            tls_cert_sha256: None,
-            camera_mode: CameraProtocol::Auto,
-        }],
+        )
     };
+
+    // Secrets and anything else outside the schema are rejected.
+    for forbidden_field in ["access_code = \"12345678\"", "password = \"hunter2\""] {
+        expect_config_error(&printer(forbidden_field), "unknown field")?;
+    }
+    expect_config_error(
+        &printer("tls_cert_sha256 = \"deadbeef\""),
+        "tls_cert_sha256",
+    )?;
+    expect_config_error(&printer("mqtt_port = 0"), "ports")?;
+    expect_config_error(&printer("vortek_hotends = 13"), "vortek_hotends")?;
+    expect_config_error(&printer("ams_units = 5"), "ams_units")?;
+    expect_config_error(
+        &printer("keychain_account = \"Bad Acct\""),
+        "keychain_account",
+    )?;
+    expect_config_error(&printer("label = \"\""), "label")?;
+
+    let base = printer("");
+    expect_config_error(&base.replace("192.168.1.50", "8.8.8.8"), "non-LAN")?;
+    expect_config_error(&base.replace("bambu-h2c", "h2c"), "model must be one of")?;
+    expect_config_error(&base.replace("bambu-lan", "cloud"), "unknown variant")?;
+    expect_config_error(&base.replace("01P00A450100001", "abc"), "printer serial")?;
+    expect_config_error(
+        &base.replace("schema_version = 1", "schema_version = 2"),
+        "schema_version",
+    )?;
+    expect_config_error(&base.replace("schema_version = 1", ""), "schema_version")?;
+
+    // The pre-schema `[[printers]]` array shape is no longer accepted.
+    let legacy_array = r#"
+schema_version = 1
+[[printers]]
+id = "h2c"
+name = "H2C"
+serial = "01P00A450100001"
+model = "bambu-h2c"
+lan_ip = "192.168.1.50"
+"#;
+    expect_config_error(legacy_array, "invalid type")?;
+
+    let dup_serial = format!(
+        "{base}\n[printers.h2c-two]\nlan_ip = \"192.168.1.51\"\nserial = \"01P00A450100001\"\nmodel = \"bambu-h2c\"\nbackend = \"bambu-lan\"\n"
+    );
+    expect_config_error(&dup_serial, "duplicate printer serial")?;
+    expect_config_error(
+        &format!("default_printer = \"missing-id\"\n{base}"),
+        "default_printer",
+    )?;
+
+    for (section, msg) in [
+        ("[safety]\nlan_only = false", "fixed"),
+        ("[safety]\nallow_public_ips = true", "fixed"),
+        (
+            "[safety]\nrequire_approval_for_physical_actions = false",
+            "fixed",
+        ),
+        ("[safety]\napproval_ttl_secs = 29", "approval_ttl_secs"),
+        ("[daemon]\nidle_timeout_secs = 86401", "idle_timeout_secs"),
+        (
+            "[daemon]\ncamera_frame_max_bytes = 1024",
+            "camera_frame_max_bytes",
+        ),
+        ("[daemon]\nconnect_timeout_ms = 100", "connect_timeout_ms"),
+        ("[daemon]\nsocket_path = \"\"", "socket_path"),
+        ("[slicer]\ntimeout_secs = 5", "timeout_secs"),
+        ("[slicer]\nbackend = \"cura\"", "unknown variant"),
+        ("[slicer]\nprofiles_dir = \"\"", "profiles_dir"),
+        ("[daemon]\nsurprise = 1", "unknown field"),
+    ] {
+        expect_config_error(&format!("schema_version = 1\n{section}\n"), msg)?;
+    }
+
+    let mut empty_name = FleetConfig::from_toml(&base)?;
+    empty_name.printers[0].name = "   ".to_owned();
     match empty_name.validate() {
         Err(PrintError::ConfigError(msg)) => assert!(msg.contains("name must not be empty")),
         other => {
@@ -574,18 +534,8 @@ lan_ip = "192.168.1.50"
         }
     }
 
-    let empty_unknown_model = FleetConfig {
-        default_printer: None,
-        printers: vec![PrinterProfile {
-            id: PrinterId::parse("h2c")?,
-            name: "Studio H2C".to_owned(),
-            serial: "01P00A450100001".to_owned(),
-            model: PrinterModel::Unknown("   ".to_owned()),
-            lan_ip: LanIp::from(LanIpValidator::parse("192.168.1.50")?),
-            tls_cert_sha256: None,
-            camera_mode: CameraProtocol::Auto,
-        }],
-    };
+    let mut empty_unknown_model = FleetConfig::from_toml(&base)?;
+    empty_unknown_model.printers[0].model = PrinterModel::Unknown("   ".to_owned());
     match empty_unknown_model.validate() {
         Err(PrintError::ConfigError(msg)) => assert!(msg.contains("model must not be empty")),
         other => {
@@ -596,6 +546,16 @@ lan_ip = "192.168.1.50"
     }
 
     Ok(())
+}
+
+/// Fails unless `raw` is rejected with a `ConfigError` mentioning `needle`.
+fn expect_config_error(raw: &str, needle: &str) -> Result<(), PrintError> {
+    match FleetConfig::from_toml(raw) {
+        Err(PrintError::ConfigError(msg)) if msg.contains(needle) => Ok(()),
+        other => Err(PrintError::ProtocolError(format!(
+            "expected ConfigError containing {needle:?}, got {other:?}"
+        ))),
+    }
 }
 
 #[test]

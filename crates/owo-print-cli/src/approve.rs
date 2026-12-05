@@ -253,11 +253,9 @@ impl PrintService {
             .dispatch_lock
             .lock()
             .map_err(|_| "dispatch lock poisoned".to_owned())?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("dispatch runtime: {err}"))?;
-        runtime.block_on(async move {
+        // The shared runtime keeps the MQTT event loop alive past this call.
+        crate::service::runtime()?.block_on(async move {
+            backend.connect().await.map_err(|err| err.to_string())?;
             if let Some(upload) = &action.upload {
                 let sent = backend
                     .upload_3mf(

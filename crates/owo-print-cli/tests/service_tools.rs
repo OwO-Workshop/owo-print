@@ -9,17 +9,24 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use common::{BoxResult, TestDir, TestResult, service_with_sim, sliced_archive, write_file};
+use common::{
+    BoxResult, SimBackend, TestDir, TestResult, fleet, h2c_telemetry, service_with_sim,
+    sliced_archive, write_file,
+};
 use owo_print_cli::catalog;
 use owo_print_cli::ipc::{PeerCredentials, ServiceHandler, ToolCallResult};
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{BACKEND_NOT_CONNECTED, PrintService, load_fleet};
-use owo_print_core::{ApprovalId, FleetConfig, LightMode, PrinterCommand, SpeedProfile};
+use owo_print_core::{
+    AccessCode, ApprovalId, CredentialStore, FleetConfig, GcodeState, InMemoryCredentialStore,
+    LightMode, PrinterCommand, PrinterId, SpeedProfile,
+};
 use owo_print_slicer::{
     ModelInfo, SliceOutput, SliceRequest, SlicedArchiveManifest, SlicerBackend, SlicerError,
     SlicerKind, SlicerProbe,
@@ -580,13 +587,97 @@ fn live_read_tools_use_the_backend_registry_and_fail_typed_without_one() -> Test
         assert_eq!(text, BACKEND_NOT_CONNECTED, "{tool}");
     }
     let files =
-        err_text(&service.call("owo_print_list_files", json!({ "printer_id": "h2c-desk" })));
-    assert!(files.contains("#23"));
+        ok_json(&service.call("owo_print_list_files", json!({ "printer_id": "h2c-desk" })))?;
+    assert_eq!(
+        files,
+        json!({ "printer_id": "h2c-desk", "files": ["benchy.gcode.3mf"] })
+    );
+    let no_backend =
+        err_text(&service.call("owo_print_list_files", json!({ "printer_id": "p1s-shelf" })));
+    assert_eq!(no_backend, BACKEND_NOT_CONNECTED);
 
     let listed = ok_json(&service.call("owo_print_list_printers", json!({})))?;
     assert_eq!(listed["printers"][0]["backend_connected"], json!(true));
     assert_eq!(listed["printers"][0]["default"], json!(true));
     assert_eq!(listed["printers"][1]["backend_connected"], json!(false));
+    Ok(())
+}
+
+#[test]
+fn live_telemetry_connects_lazily_and_idle_printers_are_disconnected() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    assert_eq!(
+        sim.connects.load(Ordering::SeqCst),
+        0,
+        "no connect before use"
+    );
+
+    let args = json!({ "printer_id": "h2c-desk" });
+    ok_json(&service.call("owo_print_get_status", args.clone()))?;
+    ok_json(&service.call("owo_print_get_ams_vortek", args))?;
+    assert_eq!(sim.connects.load(Ordering::SeqCst), 2);
+
+    assert_eq!(service.disconnect_idle(Duration::from_secs(3600))?, 0);
+    assert_eq!(service.disconnect_idle(Duration::ZERO)?, 1);
+    assert_eq!(service.disconnect_idle(Duration::ZERO)?, 0, "already idle");
+    assert_eq!(sim.disconnects.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn live_telemetry_waits_for_the_first_report_within_the_connect_timeout() -> TestResult {
+    let dir = TestDir::new()?;
+    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    service.fleet.daemon.connect_timeout_ms = 250;
+    let silent = Arc::new(SimBackend::new(None, Vec::new()));
+    service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, silent.clone());
+    let started = Instant::now();
+    let text = err_text(&service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" })));
+    assert!(text.contains("timed out"), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let mut late = h2c_telemetry();
+    late.gcode_state = GcodeState::Idle;
+    let sender = silent.telemetry.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        sender.send_replace(Some(late));
+    });
+    service.fleet.daemon.connect_timeout_ms = 3000;
+    let status =
+        ok_json(&service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" })))?;
+    assert_eq!(status["gcode_state"], json!("idle"));
+    Ok(())
+}
+
+#[test]
+fn registry_builds_one_lazy_bambu_backend_per_bambu_lan_printer() -> TestResult {
+    let dir = TestDir::new()?;
+    let toml = format!(
+        "{}\n[printers.klipper-bench]\nserial = \"KLIP0001\"\nmodel = \"klipper\"\nbackend = \"klipper-moonraker\"\nlan_ip = \"192.168.1.60\"\n",
+        common::FLEET_TOML
+    );
+    let mut service = PrintService::new(
+        FleetConfig::from_toml(&toml)?,
+        &Paths::rooted_at(dir.path()),
+    );
+    let store = Arc::new(InMemoryCredentialStore::new());
+    store.set_access_code("0948AB123456789", &AccessCode::parse(ACCESS_CODE_SENTINEL)?)?;
+    let skipped = service.register_bambu_backends(store);
+
+    let ids: Vec<&str> = service.backends.keys().map(PrinterId::as_str).collect();
+    assert_eq!(ids, ["h2c-desk", "p1s-shelf"]);
+    assert_eq!(skipped.len(), 1);
+    assert!(skipped[0].contains("klipper-bench"), "{skipped:?}");
+
+    let listed = serde_json::to_string(&ok_json(
+        &service.call("owo_print_list_printers", json!({})),
+    )?)?;
+    assert!(!listed.contains(ACCESS_CODE_SENTINEL));
+    assert!(!format!("{skipped:?}").contains(ACCESS_CODE_SENTINEL));
     Ok(())
 }
 

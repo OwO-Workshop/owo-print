@@ -16,12 +16,13 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
+use owo_print_bambu::BambuLanBackend;
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
-    DEFAULT_APPROVAL_TTL_SECS, FleetConfig, GcodeFilter, InMemoryApprovalQueue, LightMode,
+    CredentialStore, FleetConfig, GcodeFilter, InMemoryApprovalQueue, LightMode,
     MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId,
     PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction,
     StagedUpload, TempCaps, UploadTarget, system_unix_ms,
@@ -43,11 +44,8 @@ use crate::ipc::{
 use crate::paths::Paths;
 use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
 
-/// Returned by live tools until `BambuLanBackend` lands.
-pub const BACKEND_NOT_CONNECTED: &str = "backend not connected (PRINT-06b #23)";
-
-/// Default cap on one camera snapshot written to disk.
-pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+/// Returned by live tools for a printer with no registered backend.
+pub const BACKEND_NOT_CONNECTED: &str = "no live backend for this printer (unsupported backend kind or setup failed; see owo-printd log)";
 
 /// Snapshots older than this are pruned before a new one is written.
 pub const SNAPSHOT_RETENTION: Duration = Duration::from_secs(600);
@@ -56,12 +54,18 @@ pub const SNAPSHOT_RETENTION: Duration = Duration::from_secs(600);
 /// margin keeps a copy whose card is being approved right at its TTL.
 const UPLOAD_RETENTION: Duration = Duration::from_secs(MAX_APPROVAL_TTL_SECS + 60);
 
-/// How long a snapshot waits for the first camera frame before failing the tool call.
+/// How long a snapshot may take to open the camera and get the first frame.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Longest accepted `.gcode.3mf` file name; bounds a name that lands on disk, in a card
 /// summary, and on the printer.
 const MAX_ARTIFACT_NAME_BYTES: usize = 128;
+
+/// Upper bound on one `list_files` call (FTPS connect, login and listing).
+const LIST_FILES_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Process-wide runtime that owns every backend's background tasks (MQTT event loops).
+static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
 
 /// Per-process counter that makes `unique_stem` collision-free within one millisecond.
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
@@ -98,8 +102,10 @@ pub struct PrintService {
     pub fleet: FleetConfig,
     /// Set when `print.toml` failed to load; reported by `health` as degraded.
     pub config_error: Option<String>,
-    /// Live printer connections. Empty in production until PRINT-06b (#23).
+    /// One backend per printer, connected lazily on the first live call.
     pub backends: BTreeMap<PrinterId, Arc<dyn PrinterBackend>>,
+    /// Last live call per printer; read by [`Self::disconnect_idle`].
+    last_used: Mutex<BTreeMap<PrinterId, Instant>>,
     /// Where physical tools stage their cards; the only effect a physical tool has.
     pub approvals: Arc<dyn ApprovalQueue>,
     /// Local slicer CLI; `None` disables `slice_model`.
@@ -125,25 +131,77 @@ pub struct PrintService {
 }
 
 impl PrintService {
-    /// Service with no backends, no slicer, a strict G-code filter, and a 180 s approval TTL.
+    /// Service with no backends, no slicer, a strict G-code filter, and the approval TTL and
+    /// snapshot cap from `fleet`.
     #[must_use]
     pub fn new(fleet: FleetConfig, paths: &Paths) -> Self {
         Self {
+            approvals: Arc::new(InMemoryApprovalQueue::new(fleet.safety.approval_ttl_secs)),
+            max_snapshot_bytes: usize::try_from(fleet.daemon.camera_frame_max_bytes)
+                .unwrap_or(usize::MAX),
             fleet,
             config_error: None,
             backends: BTreeMap::new(),
-            approvals: Arc::new(InMemoryApprovalQueue::new(DEFAULT_APPROVAL_TTL_SECS)),
+            last_used: Mutex::new(BTreeMap::new()),
             slicer: None,
             gcode_filter: GcodeFilter::strict(),
             home: paths.home.clone(),
             snapshot_dir: paths.snapshot_dir(),
             slices_dir: paths.slices_dir(),
             upload_dir: paths.upload_dir(),
-            max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             slice_lock: Mutex::new(()),
             dispatch_lock: Mutex::new(()),
             started: Instant::now(),
         }
+    }
+
+    /// Registers a lazy [`BambuLanBackend`] for every `bambu-lan` printer, reading Access
+    /// Codes from `credentials` only when a connection is made.
+    ///
+    /// Returns one message per printer left without a backend; messages never carry secrets.
+    pub fn register_bambu_backends(
+        &mut self,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Vec<String> {
+        let mut skipped = Vec::new();
+        for profile in &self.fleet.printers {
+            match BambuLanBackend::from_profile(profile, Arc::clone(&credentials)) {
+                Ok(backend) => {
+                    self.backends.insert(profile.id.clone(), Arc::new(backend));
+                }
+                Err(err) => skipped.push(format!("printer '{}': no backend: {err}", profile.id)),
+            }
+        }
+        skipped
+    }
+
+    /// Disconnects every printer whose last live call is at least `idle` old and returns how
+    /// many it disconnected. A failed disconnect is logged and the printer still counts as idle.
+    pub fn disconnect_idle(&self, idle: Duration) -> Result<usize, String> {
+        let stale: Vec<PrinterId> = {
+            let mut used = self
+                .last_used
+                .lock()
+                .map_err(|_| "last-use lock poisoned".to_owned())?;
+            let stale = used
+                .iter()
+                .filter(|(_, at)| at.elapsed() >= idle)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            for id in &stale {
+                used.remove(id);
+            }
+            stale
+        };
+        let rt = runtime()?;
+        for id in &stale {
+            if let Some(backend) = self.backends.get(id)
+                && let Err(err) = rt.block_on(backend.disconnect())
+            {
+                eprintln!("owo-printd: idle disconnect of '{id}' failed: {err}");
+            }
+        }
+        Ok(stale.len())
     }
 
     /// Runs one tool; every failure becomes an `isError` result, never an RPC error.
@@ -191,11 +249,15 @@ impl PrintService {
                 Ok(self.capture_snapshot(profile)?.1)
             }
             "owo_print_list_files" => {
-                self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
-                Err(
-                    "owo_print_list_files needs FTPS LIST, not implemented yet (PRINT-06b #23)"
-                        .to_owned(),
-                )
+                let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
+                let backend = Arc::clone(self.backend(profile)?);
+                let files = runtime()?.block_on(async move {
+                    match tokio::time::timeout(LIST_FILES_TIMEOUT, backend.list_files()).await {
+                        Ok(listed) => listed.map_err(|err| err.to_string()),
+                        Err(_) => Err("timed out listing printer files".to_owned()),
+                    }
+                })?;
+                Ok(json!({ "printer_id": profile.id, "files": files }))
             }
             "owo_print_slice_model" => self.slice_model(parse(arguments)?),
             "owo_print_inspect_3mf" => {
@@ -281,11 +343,38 @@ impl PrintService {
             .and_then(|b| b.telemetry_receiver().borrow().clone())
     }
 
-    /// Like `latest_telemetry`, but errors when no backend is connected or nothing arrived yet.
+    /// Connects the printer if needed and returns its telemetry, waiting for the first report.
+    ///
+    /// Connect plus wait are bounded by `[daemon].connect_timeout_ms`; the call stamps the
+    /// printer as used so the idle reaper can later disconnect it.
     fn telemetry(&self, profile: &PrinterProfile) -> Result<PrinterTelemetry, String> {
-        self.backend(profile)?;
-        self.latest_telemetry(&profile.id)
-            .ok_or_else(|| format!("no telemetry received yet from '{}'", profile.id))
+        let backend = Arc::clone(self.backend(profile)?);
+        self.last_used
+            .lock()
+            .map_err(|_| "last-use lock poisoned".to_owned())?
+            .insert(profile.id.clone(), Instant::now());
+        let limit = Duration::from_millis(self.fleet.daemon.connect_timeout_ms);
+        runtime()?.block_on(async move {
+            let live = async {
+                backend.connect().await.map_err(|err| err.to_string())?;
+                let mut rx = backend.telemetry_receiver();
+                loop {
+                    if let Some(t) = rx.borrow_and_update().clone() {
+                        return Ok(t);
+                    }
+                    rx.changed()
+                        .await
+                        .map_err(|_| "telemetry channel closed".to_owned())?;
+                }
+            };
+            tokio::time::timeout(limit, live).await.map_err(|_| {
+                format!(
+                    "timed out after {} ms connecting to '{}' or waiting for its first report",
+                    limit.as_millis(),
+                    profile.id
+                )
+            })?
+        })
     }
 
     /// Every fleet profile with its default flag, backend state, and last `gcode_state`.
@@ -301,7 +390,7 @@ impl PrintService {
                     "model": p.model,
                     "serial": p.serial,
                     "lan_ip": p.lan_ip,
-                    "camera_mode": p.camera_mode,
+                    "backend": p.backend,
                     "default": self.fleet.default_printer.as_ref() == Some(&p.id),
                     "backend_connected": self.backends.contains_key(&p.id),
                     "gcode_state": self.latest_telemetry(&p.id).map(|t| t.gcode_state),
@@ -377,20 +466,20 @@ impl PrintService {
         profile: &PrinterProfile,
     ) -> Result<(CameraSnapshotRef, Value), String> {
         let backend = Arc::clone(self.backend(profile)?);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("camera runtime: {err}"))?;
-        let frame = runtime.block_on(async move {
-            let mut stream = backend
-                .start_camera_stream()
+        let frame = runtime()?.block_on(async move {
+            let first = async {
+                let mut stream = backend
+                    .start_camera_stream()
+                    .await
+                    .map_err(|err| err.to_string())?;
+                match stream.recv().await {
+                    Some(frame) => frame.map_err(|err| err.to_string()),
+                    None => Err("camera stream closed before the first frame".to_owned()),
+                }
+            };
+            tokio::time::timeout(SNAPSHOT_TIMEOUT, first)
                 .await
-                .map_err(|err| err.to_string())?;
-            match tokio::time::timeout(SNAPSHOT_TIMEOUT, stream.recv()).await {
-                Ok(Some(frame)) => frame.map_err(|err| err.to_string()),
-                Ok(None) => Err("camera stream closed before the first frame".to_owned()),
-                Err(_) => Err("timed out waiting for a camera frame".to_owned()),
-            }
+                .map_err(|_| "timed out waiting for a camera frame".to_owned())?
         })?;
         if frame.bytes.len() > self.max_snapshot_bytes {
             return Err(format!(
@@ -762,6 +851,21 @@ impl PrintService {
             "expires_at_secs": record.expires_at_unix_ms / 1000,
         }))
     }
+}
+
+/// The shared multi-thread runtime, built on first use.
+fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("owo-printd-io")
+                .enable_all()
+                .build()
+                .map_err(|err| format!("printer runtime: {err}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// A card for `profile` with no upload, snapshot, or telemetry yet.

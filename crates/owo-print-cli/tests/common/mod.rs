@@ -67,20 +67,21 @@ impl Drop for TestDir {
 
 /// Two-printer fleet: H2C `h2c-desk` (default) and P1S `p1s-shelf`, for per-model caps.
 pub const FLEET_TOML: &str = r#"
+schema_version = 1
 default_printer = "h2c-desk"
 
-[[printers]]
-id = "h2c-desk"
-name = "Desk H2C"
+[printers.h2c-desk]
+label = "Desk H2C"
 serial = "0948AB123456789"
-model = "h2c"
+model = "bambu-h2c"
+backend = "bambu-lan"
 lan_ip = "192.168.1.50"
 
-[[printers]]
-id = "p1s-shelf"
-name = "Shelf P1S"
+[printers.p1s-shelf]
+label = "Shelf P1S"
 serial = "01P00A123456789"
-model = "p1s"
+model = "bambu-p1s"
+backend = "bambu-lan"
 lan_ip = "10.0.0.20"
 "#;
 
@@ -101,6 +102,12 @@ pub struct SimBackend {
     pub frame: Vec<u8>,
     /// Report a wrong digest for the uploaded bytes, as if the file changed mid-transfer.
     pub corrupt_upload: AtomicBool,
+    /// Names returned by `list_files`.
+    pub files: Vec<String>,
+    /// `connect` calls seen.
+    pub connects: AtomicUsize,
+    /// `disconnect` calls seen.
+    pub disconnects: AtomicUsize,
 }
 
 impl SimBackend {
@@ -113,6 +120,9 @@ impl SimBackend {
             uploads: AtomicUsize::new(0),
             frame,
             corrupt_upload: AtomicBool::new(false),
+            files: vec!["benchy.gcode.3mf".to_owned()],
+            connects: AtomicUsize::new(0),
+            disconnects: AtomicUsize::new(0),
         }
     }
 
@@ -126,11 +136,17 @@ impl SimBackend {
 #[async_trait]
 impl PrinterBackend for SimBackend {
     async fn connect(&self) -> Result<(), PrintError> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     async fn disconnect(&self) -> Result<(), PrintError> {
+        self.disconnects.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn list_files(&self) -> Result<Vec<String>, PrintError> {
+        Ok(self.files.clone())
     }
 
     fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
