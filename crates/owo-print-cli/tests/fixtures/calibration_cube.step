@@ -1,0 +1,14 @@
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('build123d calibration cube, 20 mm, Z-up'),'2;1');
+FILE_NAME('calibration_cube.step','2026-12-04T00:00:00',(''),(''),'build123d','OCCT','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
+ENDSEC;
+DATA;
+#1=APPLICATION_CONTEXT('automotive_design');
+#2=PRODUCT_CONTEXT('',#1,'mechanical');
+#3=PRODUCT('calibration_cube','calibration_cube','',(#2));
+#4=CARTESIAN_POINT('',(0.,0.,0.));
+#5=CARTESIAN_POINT('',(20.,20.,20.));
+ENDSEC;
+END-ISO-10303-21;

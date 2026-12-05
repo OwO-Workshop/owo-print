@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! PRINT-10 offline end-to-end pipeline: slice, stage a Micro-Approval card, approve it as the
-//! human, then the real `BambuLanBackend` uploads over Implicit FTPS and starts over MQTTS.
+//! PRINT-10 offline end-to-end pipeline: slice (a model, or a build123d `.step` through
+//! `owo_print_cad_to_plate`), stage a Micro-Approval card, approve it as the human, then the real
+//! `BambuLanBackend` uploads over Implicit FTPS and starts over MQTTS.
 //!
 //! Every hop runs on loopback against the bambu crate's mocks plus a `:6000` JPEG camera, so it
 //! needs no printer, no network, and no slicer binary.
@@ -13,6 +14,7 @@ mod ftps_mock;
 mod mqtt_mock;
 
 use std::fs;
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,14 +33,16 @@ use owo_print_core::{
     LanGuard, LanSocketAddr, PrinterId, PrinterModel,
 };
 use owo_print_slicer::{
-    ModelInfo, SliceOutput, SliceRequest, SlicedArchiveManifest, SlicerBackend, SlicerError,
-    SlicerKind, SlicerProbe,
+    InspectOptions, ModelInfo, PNG_SIGNATURE, SliceOutput, SliceRequest, SlicedArchiveManifest,
+    SlicerBackend, SlicerError, SlicerKind, SlicerProbe, inspect_3mf, inspect_3mf_reader,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 /// `p1s-shelf` in the shared fleet: a P1S, so its camera is the `:6000` JPEG-over-TLS stream.
 const PRINTER: &str = "p1s-shelf";
@@ -87,6 +91,107 @@ fn unused(field: &'static str) -> SlicerError {
     }
 }
 
+/// build123d calibration cube, relative to this crate.
+const CUBE_STEP: &str = "tests/fixtures/calibration_cube.step";
+/// Filament the fake slice reports for the cube.
+const CUBE_GRAMS: f64 = 6.25;
+/// Print-time estimate the fake slice reports for the cube.
+const CUBE_SECS: u64 = 1520;
+
+/// Fake slicer CLI for CAD input: reports the cube's `--info` box, then writes a full plate
+/// (G-code, PNG thumbnail, `slice_info` grams and ETA) stamped with the STEP's digest and
+/// reports what `inspect_3mf` reads back from it, as the real CLI runner does.
+struct StepSlicer;
+
+impl SlicerBackend for StepSlicer {
+    fn probe(&self) -> Result<SlicerProbe, SlicerError> {
+        Err(unused("probe"))
+    }
+
+    fn inspect_model(&self, model_path: &Path) -> Result<ModelInfo, SlicerError> {
+        Ok(ModelInfo {
+            input_path: model_path.to_path_buf(),
+            bounding_box_mm: Some([20.0; 3]),
+            ..ModelInfo::default()
+        })
+    }
+
+    fn slice(&self, request: &SliceRequest) -> Result<SliceOutput, SlicerError> {
+        let bad = |field, reason: String| SlicerError::InvalidArgument { field, reason };
+        let [model] = request.input_models.as_slice() else {
+            return Err(bad("input_models", "expected the one cube".to_owned()));
+        };
+        let step = fs::read(model)?;
+        if !step.starts_with(b"ISO-10303-21;") {
+            return Err(bad("input_models", "not a STEP file".to_owned()));
+        }
+        let archive = plate_archive(&step).map_err(|err| bad("archive", err.to_string()))?;
+        fs::write(&request.output_path, archive)?;
+        let manifest =
+            inspect_3mf(&request.output_path).map_err(|err| bad("output_path", err.to_string()))?;
+        Ok(SliceOutput {
+            output_path: request.output_path.clone(),
+            manifest,
+            duration_ms: 1,
+            slicer_kind: SlicerKind::OrcaSlicer,
+        })
+    }
+}
+
+/// G-code comment naming the STEP the plate was sliced from.
+fn step_tag(step: &[u8]) -> String {
+    let hex: String = Sha256::digest(step)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("; source_step_sha256 = {hex}")
+}
+
+/// One-plate `.gcode.3mf` for the cube: PLA on nozzle 0, everything inside the plate.
+fn plate_archive(step: &[u8]) -> BoxResult<Vec<u8>> {
+    let slice_info = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<config><plate>
+<metadata key="index" value="1"/>
+<metadata key="prediction" value="{CUBE_SECS}"/>
+<metadata key="weight" value="{CUBE_GRAMS}"/>
+<metadata key="outside" value="false"/>
+<object identify_id="1" name="calibration_cube.step" skipped="false"/>
+<filament id="1" type="PLA" color="#FFFFFF" used_g="{CUBE_GRAMS}" group_id="0" nozzle_diameter="0.40"/>
+</plate></config>"##
+    );
+    let settings = r#"{ "nozzle_diameter": ["0.4"], "nozzle_temperature": ["220"] }"#;
+    let gcode = format!(
+        "; HEADER_BLOCK_START\n; nozzle_temperature = 220\n; bed_temperature = 60\n{}\n; HEADER_BLOCK_END\nG28\n",
+        step_tag(step)
+    );
+    // Signature plus a 128x128 RGB IHDR; the inspector checks the header, not the pixels.
+    let png: Vec<u8> = PNG_SIGNATURE
+        .iter()
+        .copied()
+        .chain(13u32.to_be_bytes())
+        .chain(*b"IHDR")
+        .chain(128u32.to_be_bytes())
+        .chain(128u32.to_be_bytes())
+        .chain([8, 2, 0, 0, 0, 0, 0, 0, 0])
+        .collect();
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        for (name, bytes) in [
+            ("Metadata/slice_info.config", slice_info.as_bytes()),
+            ("Metadata/project_settings.config", settings.as_bytes()),
+            ("Metadata/plate_1.gcode", gcode.as_bytes()),
+            ("Metadata/plate_1.png", png.as_slice()),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(bytes)?;
+        }
+        zip.finish()?;
+    }
+    Ok(cursor.into_inner())
+}
+
 /// Loopback `:6000` camera: per connection, reads the auth packet, sends one framed JPEG, then
 /// holds the stream open until the client hangs up. Returns its address and cert pin.
 async fn start_camera_mock() -> BoxResult<(LanSocketAddr, String)> {
@@ -133,6 +238,9 @@ fn answer_pushall(rt: &Runtime, mut broker: MockTlsMqttBroker) -> Arc<Mutex<Vec<
         let report = json!({ "print": {
             "command": "push_status", "sequence_id": "1", "gcode_state": "IDLE",
             "bed_temper": 25.0, "nozzle_temper": 25.0,
+            // Toolhead and spool, so cad-to-plate can plan slots from live telemetry.
+            "nozzle_type": "hardened_steel", "nozzle_diameter": "0.4",
+            "vt_tray": { "id": "254", "tray_type": "PLA", "tray_color": "FFFFFFFF" },
         }});
         loop {
             let event = match broker.next_event().await {
@@ -184,116 +292,233 @@ fn ok_json(service: &PrintService, tool: &str, args: Value) -> BoxResult<Value> 
     Ok(serde_json::from_str(text)?)
 }
 
+/// Mocks on their own runtime and a `PrintService` whose `p1s-shelf` is a real
+/// `BambuLanBackend` pointed at them.
+///
+/// Fields drop in order, so the service goes before the runtime its mocks run on.
+struct Rig {
+    service: PrintService,
+    dir: TestDir,
+    ftps: MockFtpsServer,
+    broker_log: Arc<Mutex<Vec<BrokerEvent>>>,
+    _rt: Runtime,
+}
+
+impl Rig {
+    /// Starts the FTPS, MQTT and camera mocks and wires `slicer` into a fresh service.
+    fn start(slicer: Arc<dyn SlicerBackend>) -> BoxResult<Self> {
+        // The service blocks on its own runtime, so the mocks get a separate one and every
+        // service call runs from the plain test thread.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let ftps = rt.block_on(MockFtpsServer::start(None, MockPasvBehavior::Normal, false))?;
+        let broker = rt.block_on(MockTlsMqttBroker::start())?;
+        let (camera_addr, camera_pin) = rt.block_on(start_camera_mock())?;
+        let (mqtt_addr, mqtt_pin) = (broker.addr, broker.cert_sha256_hex.clone());
+        let broker_log = answer_pushall(&rt, broker);
+
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        credentials.set_access_code(SERIAL, &AccessCode::parse(TEST_ACCESS_CODE)?)?;
+        let backend = BambuLanBackend::new(
+            BambuMqttConfig::new(mqtt_addr, SERIAL, PrinterModel::P1S, Some(mqtt_pin))?,
+            BambuFtpsConfig::new(ftps.addr, SERIAL, Some(ftps.cert_sha256_hex.clone()))?,
+            BambuCameraConfig::new(
+                camera_addr,
+                SERIAL,
+                PrinterModel::P1S,
+                CameraProtocol::Auto,
+                Some(camera_pin),
+            )?,
+            credentials,
+        )?;
+
+        let dir = TestDir::new()?;
+        let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+        service.slicer = Some(slicer);
+        service
+            .backends
+            .insert(PrinterId::parse(PRINTER)?, Arc::new(backend));
+        Ok(Self {
+            service,
+            dir,
+            ftps,
+            broker_log,
+            _rt: rt,
+        })
+    }
+
+    /// Stages `start_args` as a card, checks nothing reached the printer, then approves it.
+    fn stage_and_approve(&self, start_args: Value) -> TestResult {
+        let staged = ok_json(
+            &self.service,
+            "owo_print_upload_and_start_print",
+            start_args,
+        )?;
+        assert_eq!(staged["status"], json!("prompt_user_required"));
+        let id = staged["approval_id"].as_str().ok_or("no approval_id")?;
+        let card = self.service.approval_card(id)?;
+        assert_eq!(card["status"], json!("pending"));
+        assert_eq!(card["camera"]["status"], json!("fresh"));
+        assert_eq!(card["requires_manual_plate_check"], json!(false));
+        assert!(
+            self.ftps
+                .state
+                .lock()
+                .map_err(|_| "ftps state poisoned")?
+                .uploaded_bytes
+                .is_empty(),
+            "nothing may upload before the human approves"
+        );
+        assert!(
+            published(&self.broker_log)?
+                .iter()
+                .all(|p| p["print"]["command"] != json!("project_file")),
+            "nothing may start before the human approves"
+        );
+
+        // The human approves through the in-process API the UI calls.
+        let approved = self
+            .service
+            .resolve_approval(id, ApprovalDecision::Approve, false)?;
+        assert_eq!(approved["status"], json!("approved"));
+        Ok(())
+    }
+
+    /// Bytes the FTPS mock received, after checking the STOR named `file` and TLS session
+    /// reuse held on the data channel.
+    fn uploaded(&self, file: &str) -> BoxResult<Vec<u8>> {
+        let state = self.ftps.state.lock().map_err(|_| "ftps state poisoned")?;
+        let remote = state.uploaded_path.as_deref().ok_or("no STOR")?;
+        assert!(
+            remote.ends_with(&format!("/{file}")) || remote == file,
+            "{remote}"
+        );
+        assert_eq!(state.rejected_non_resumed, 0);
+        Ok(state.uploaded_bytes.clone())
+    }
+
+    /// Waits for the MQTT start, then checks exactly one `project_file` went out naming `file`.
+    fn assert_one_start(&self, file: &str) -> TestResult {
+        let starts = || -> BoxResult<Vec<Value>> {
+            Ok(published(&self.broker_log)?
+                .into_iter()
+                .filter(|p| p["print"]["command"] == json!("project_file"))
+                .collect())
+        };
+        let deadline = Instant::now() + WAIT;
+        while starts()?.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // QoS 0 publishes land asynchronously, so give a duplicate start time to show up.
+        std::thread::sleep(Duration::from_millis(200));
+        let starts = starts()?;
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        let url = starts
+            .first()
+            .and_then(|s| s["print"]["url"].as_str())
+            .ok_or("no url")?;
+        assert!(url.ends_with(&format!("/{file}")), "{url}");
+        Ok(())
+    }
+}
+
 /// The whole pipeline, with nothing reaching the printer until the human approves.
 #[test]
 fn slice_stage_approve_uploads_over_ftps_then_starts_over_mqtt() -> TestResult {
-    // The service blocks on its own runtime, so the mocks get a separate one and every service
-    // call runs from this plain test thread.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let ftps = rt.block_on(MockFtpsServer::start(None, MockPasvBehavior::Normal, false))?;
-    let broker = rt.block_on(MockTlsMqttBroker::start())?;
-    let (camera_addr, camera_pin) = rt.block_on(start_camera_mock())?;
-    let (mqtt_addr, mqtt_pin) = (broker.addr, broker.cert_sha256_hex.clone());
-    let broker_log = answer_pushall(&rt, broker);
-
-    let credentials = Arc::new(InMemoryCredentialStore::new());
-    credentials.set_access_code(SERIAL, &AccessCode::parse(TEST_ACCESS_CODE)?)?;
-    let backend = BambuLanBackend::new(
-        BambuMqttConfig::new(mqtt_addr, SERIAL, PrinterModel::P1S, Some(mqtt_pin))?,
-        BambuFtpsConfig::new(ftps.addr, SERIAL, Some(ftps.cert_sha256_hex.clone()))?,
-        BambuCameraConfig::new(
-            camera_addr,
-            SERIAL,
-            PrinterModel::P1S,
-            CameraProtocol::Auto,
-            Some(camera_pin),
-        )?,
-        credentials,
-    )?;
-
-    let dir = TestDir::new()?;
-    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
-    service.slicer = Some(Arc::new(FakeSlicer));
-    service
-        .backends
-        .insert(PrinterId::parse(PRINTER)?, Arc::new(backend));
+    let rig = Rig::start(Arc::new(FakeSlicer))?;
 
     // 1. Slice a model into the private slices dir.
-    let model = common::write_file(&dir.path().join("models/cube.stl"), b"solid cube")?;
+    let model = common::write_file(&rig.dir.path().join("models/cube.stl"), b"solid cube")?;
     let sliced = ok_json(
-        &service,
+        &rig.service,
         "owo_print_slice_model",
         json!({ "input_models": [model], "output_path": "cube.gcode.3mf" }),
     )?;
     let sliced_path = sliced["output_path"].as_str().ok_or("no output_path")?;
     let sliced_bytes = fs::read(sliced_path)?;
 
-    // 2. Stage the start: the agent gets a card, never a print.
-    let staged = ok_json(
-        &service,
-        "owo_print_upload_and_start_print",
-        json!({ "printer_id": PRINTER, "file_path": sliced_path }),
-    )?;
-    assert_eq!(staged["status"], json!("prompt_user_required"));
-    let id = staged["approval_id"].as_str().ok_or("no approval_id")?;
-    let card = service.approval_card(id)?;
-    assert_eq!(card["status"], json!("pending"));
-    assert_eq!(card["camera"]["status"], json!("fresh"));
-    assert_eq!(card["requires_manual_plate_check"], json!(false));
-    assert!(
-        ftps.state
-            .lock()
-            .map_err(|_| "ftps state poisoned")?
-            .uploaded_bytes
-            .is_empty(),
-        "nothing may upload before the human approves"
-    );
-    assert!(
-        published(&broker_log)?
-            .iter()
-            .all(|p| p["print"]["command"] != json!("project_file")),
-        "nothing may start before the human approves"
-    );
+    // 2-3. Stage the start as a card, then approve it as the human.
+    rig.stage_and_approve(json!({ "printer_id": PRINTER, "file_path": sliced_path }))?;
 
-    // 3. The human approves through the in-process API the UI calls.
-    let approved = service.resolve_approval(id, ApprovalDecision::Approve, false)?;
-    assert_eq!(approved["status"], json!("approved"));
-
-    // 4. The approved bytes landed on the printer's FTPS server, byte for byte.
-    {
-        let state = ftps.state.lock().map_err(|_| "ftps state poisoned")?;
-        // Digests, so a mismatch prints two hashes rather than two byte dumps.
-        assert_eq!(
-            Sha256::digest(&state.uploaded_bytes),
-            Sha256::digest(&sliced_bytes)
-        );
-        let remote = state.uploaded_path.as_deref().ok_or("no STOR")?;
-        assert!(remote.ends_with("cube.gcode.3mf"), "{remote}");
-        assert_eq!(state.rejected_non_resumed, 0);
-    }
+    // 4. The approved bytes landed on the printer's FTPS server, byte for byte. Digests, so a
+    // mismatch prints two hashes rather than two byte dumps.
+    assert_eq!(
+        Sha256::digest(rig.uploaded("cube.gcode.3mf")?),
+        Sha256::digest(&sliced_bytes)
+    );
 
     // 5. Then exactly one `project_file` start went out over MQTTS, naming that file.
-    let starts = || -> BoxResult<Vec<Value>> {
-        Ok(published(&broker_log)?
-            .into_iter()
-            .filter(|p| p["print"]["command"] == json!("project_file"))
-            .collect())
+    rig.assert_one_start("cube.gcode.3mf")
+}
+
+/// PRINT-10b: a build123d `.step` through `owo_print_cad_to_plate`, then the same card,
+/// approval, FTPS upload and MQTT start. The uploaded file must be the cad-to-plate output.
+#[test]
+fn step_cad_to_plate_stage_approve_uploads_that_plate_then_starts() -> TestResult {
+    let rig = Rig::start(Arc::new(StepSlicer))?;
+    let fixture = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(CUBE_STEP))?;
+    let model = common::write_file(
+        &rig.dir.path().join("models/calibration_cube.step"),
+        &fixture,
+    )?;
+
+    // 1. CAD to plate: fit-check, slice once, plan slots from the printer's live telemetry.
+    let plan = ok_json(
+        &rig.service,
+        "owo_print_cad_to_plate",
+        json!({ "printer_id": PRINTER, "models": [model], "output_path": "cube.gcode.3mf" }),
+    )?;
+    let plate_path = plan["plan"]["output_path"]
+        .as_str()
+        .ok_or("no plan.output_path")?;
+    let plate_bytes = fs::read(plate_path)?;
+    let start_args = plan["start_print_args"].clone();
+    assert_eq!(start_args["file_path"], json!(plate_path));
+
+    // 2-3. Its start_print_args stage the card unchanged; the human approves.
+    rig.stage_and_approve(start_args)?;
+
+    // 4. The upload is the cad-to-plate plate, byte for byte...
+    let uploaded = rig.uploaded("cube.gcode.3mf")?;
+    assert_eq!(Sha256::digest(&uploaded), Sha256::digest(&plate_bytes));
+
+    // ...sliced from this fixture, with G-code, a PNG thumbnail, filament grams and an ETA.
+    let manifest = inspect_3mf_reader(
+        Cursor::new(&uploaded),
+        uploaded.len() as u64,
+        &InspectOptions::default(),
+    )?;
+    let [plate] = manifest.plates.as_slice() else {
+        return Err(format!("expected one plate, got {}", manifest.plates.len()).into());
     };
-    let deadline = Instant::now() + WAIT;
-    while starts()?.is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // QoS 0 publishes land asynchronously, so give a duplicate start time to show up.
-    std::thread::sleep(Duration::from_millis(200));
-    let starts = starts()?;
-    assert_eq!(starts.len(), 1, "{starts:?}");
-    let url = starts
-        .first()
-        .and_then(|s| s["print"]["url"].as_str())
-        .ok_or("no url")?;
-    assert!(url.ends_with("cube.gcode.3mf"), "{url}");
-    Ok(())
+    assert_eq!(
+        plate.gcode_nozzle_temp_c,
+        Some(220.0),
+        "G-code header parsed"
+    );
+    let thumb = plate.thumbnail.as_ref().ok_or("no plate thumbnail")?;
+    assert_eq!((thumb.width, thumb.height), (128, 128));
+    assert_eq!(plate.weight_grams, Some(CUBE_GRAMS));
+    let grams: Vec<_> = plate.filaments.iter().map(|f| f.used_g).collect();
+    assert_eq!(grams, vec![Some(CUBE_GRAMS)]);
+    assert_eq!(manifest.total_prediction_secs, CUBE_SECS);
+    let gcode = zip::ZipArchive::new(Cursor::new(&uploaded))?
+        .by_name("Metadata/plate_1.gcode")
+        .map_err(|err| err.to_string())
+        .and_then(|mut entry| {
+            let mut text = String::new();
+            entry
+                .read_to_string(&mut text)
+                .map_err(|err| err.to_string())?;
+            Ok(text)
+        })?;
+    assert!(
+        gcode.contains(&step_tag(&fixture)),
+        "plate not sliced from the fixture"
+    );
+
+    // 5. One `project_file` start, naming that plate.
+    rig.assert_one_start("cube.gcode.3mf")
 }
