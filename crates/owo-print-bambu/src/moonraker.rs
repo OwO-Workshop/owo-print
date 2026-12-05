@@ -149,7 +149,7 @@ impl MoonrakerBackend {
 
     /// Builds the backend for a `klipper-moonraker` profile on `MOONRAKER_TLS_PORT`, the
     /// address re-checked by `LanGuard::strict()`, with the webcam on `camera_port` (default
-    /// [`WEBCAM_TLS_PORT`]). Fails with `ConfigError` for other kinds.
+    /// `443`). Fails with `ConfigError` for other kinds.
     pub fn from_profile(
         profile: &PrinterProfile,
         credentials: Arc<dyn CredentialStore>,
@@ -927,9 +927,10 @@ impl PrinterBackend for MoonrakerBackend {
 
     /// Polls the first enabled webcam's JPEG snapshot about once a second over pinned TLS.
     ///
-    /// Fails before returning when the webcam is not TLS, not on this printer, missing, or its
-    /// first snapshot fails (see [`Inner::snapshot`]). After that a failed snapshot is sent down
-    /// the stream and ends it; dropping the receiver ends it too.
+    /// Fails before returning when the webcam is not TLS, not on this printer, missing, its
+    /// first snapshot fails (see `Inner::snapshot`), or opening takes longer than
+    /// `CAMERA_OPEN_TIMEOUT` (7 s). After that a failed snapshot is sent down the stream and ends
+    /// it; dropping the receiver ends it too.
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
         let open = async {
             let (at, path) = self.inner.webcam().await?;
