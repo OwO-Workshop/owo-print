@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::PrinterBackendKind;
 use crate::domain::{PrinterCommand, PrinterTelemetry, UploadTarget};
 use crate::error::PrintError;
 use crate::lan_guard::LanIp;
@@ -161,6 +162,10 @@ pub struct StagedAction {
     pub current_telemetry: Option<PrinterTelemetry>,
     /// Printer LAN IP pinned at staging; approval fails if the fleet entry changed since.
     pub printer_lan_ip: LanIp,
+    /// Printer backend kind pinned at staging; approval fails unless the fleet entry still
+    /// has it. `None` (a card staged before it was pinned) is refused.
+    #[serde(default)]
+    pub printer_backend: Option<PrinterBackendKind>,
     /// A bed frame must be shown (start, resume); without one the human must tick the
     /// manual plate check.
     pub camera_required: bool,

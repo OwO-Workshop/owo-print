@@ -584,7 +584,7 @@ async fn upload_streams_multipart_gcode_with_its_checksum_then_start_prints_it()
 
     let uploaded = client
         .upload_3mf(
-            &local,
+            std::fs::File::open(&local)?,
             target("benchy.gcode"),
             Box::new(move |sent, total| {
                 assert!(sent <= total);
@@ -646,8 +646,6 @@ async fn unsafe_uploads_and_starts_send_nothing() -> Result<(), PrintError> {
     )?;
     let scratch = Scratch::new("refused")?;
     let local = scratch.file("frozen.gcode", b"G28\n")?;
-    let link = scratch.0.join("link.gcode");
-    std::os::unix::fs::symlink(&local, &link)?;
 
     let mut refused: Vec<(PathBuf, UploadTarget)> = [
         "../escape.gcode",
@@ -668,12 +666,15 @@ async fn unsafe_uploads_and_starts_send_nothing() -> Result<(), PrintError> {
             remote_dir: Some("cache".to_owned()),
         },
     ));
-    refused.push((link, target("benchy.gcode")));
+    // A directory handle is not a regular file.
     refused.push((scratch.0.clone(), target("benchy.gcode")));
-    refused.push((scratch.0.join("missing.gcode"), target("benchy.gcode")));
     for (path, target) in refused {
         let result = client
-            .upload_3mf(&path, target.clone(), Box::new(|_, _| {}))
+            .upload_3mf(
+                std::fs::File::open(&path)?,
+                target.clone(),
+                Box::new(|_, _| {}),
+            )
             .await;
         assert!(result.is_err(), "{path:?} {target:?} was uploaded");
     }
@@ -717,7 +718,11 @@ async fn upload_over_a_mismatched_pin_sends_no_bytes() -> Result<(), PrintError>
     let scratch = Scratch::new("pin")?;
     let local = scratch.file("frozen.gcode", b"G28\n")?;
     let err = client
-        .upload_3mf(&local, target("benchy.gcode"), Box::new(|_, _| {}))
+        .upload_3mf(
+            std::fs::File::open(&local)?,
+            target("benchy.gcode"),
+            Box::new(|_, _| {}),
+        )
         .await
         .err();
     assert!(
@@ -739,7 +744,11 @@ async fn an_upload_stored_under_another_name_or_an_oversize_file_fails() -> Resu
     let scratch = Scratch::new("reply")?;
     let local = scratch.file("frozen.gcode", b"G28\n")?;
     let misfiled = client
-        .upload_3mf(&local, target("misfiled.gcode"), Box::new(|_, _| {}))
+        .upload_3mf(
+            std::fs::File::open(&local)?,
+            target("misfiled.gcode"),
+            Box::new(|_, _| {}),
+        )
         .await;
     assert!(misfiled.is_err(), "{misfiled:?}");
 
@@ -750,7 +759,11 @@ async fn an_upload_stored_under_another_name_or_an_oversize_file_fails() -> Resu
         .open(&huge)?
         .set_len(512 * 1024 * 1024 + 1)?;
     let oversize = client
-        .upload_3mf(&huge, target("huge.gcode"), Box::new(|_, _| {}))
+        .upload_3mf(
+            std::fs::File::open(&huge)?,
+            target("huge.gcode"),
+            Box::new(|_, _| {}),
+        )
         .await;
     assert!(oversize.is_err(), "{oversize:?}");
     assert_eq!(

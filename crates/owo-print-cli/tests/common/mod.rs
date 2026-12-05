@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use std::fs::{self, DirBuilder};
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -113,6 +113,8 @@ pub struct SimBackend {
     pub answers_pushall: AtomicBool,
     /// Keep `upload_3mf` in flight (after counting it) until cleared, as a slow FTPS upload.
     pub hold_upload: AtomicBool,
+    /// Runs once on the next `connect`, after approval's re-hash and before the upload.
+    pub on_connect: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl SimBackend {
@@ -130,6 +132,7 @@ impl SimBackend {
             disconnects: AtomicUsize::new(0),
             answers_pushall: AtomicBool::new(false),
             hold_upload: AtomicBool::new(false),
+            on_connect: Mutex::new(None),
         }
     }
 
@@ -146,6 +149,14 @@ impl SimBackend {
 impl PrinterBackend for SimBackend {
     async fn connect(&self) -> Result<(), PrintError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
+        let hook = self
+            .on_connect
+            .lock()
+            .map_err(|_| PrintError::ProtocolError("poisoned".to_owned()))?
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(())
     }
 
@@ -179,7 +190,7 @@ impl PrinterBackend for SimBackend {
 
     async fn upload_3mf(
         &self,
-        local_path: &Path,
+        mut file: fs::File,
         target: UploadTarget,
         _on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
@@ -187,7 +198,10 @@ impl PrinterBackend for SimBackend {
         while self.hold_upload.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        let bytes = fs::read(local_path)?;
+        // Like the real backends: the whole file, from byte 0.
+        let mut bytes = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut bytes)?;
         let sha256_hex = if self.corrupt_upload.load(Ordering::SeqCst) {
             "f".repeat(64)
         } else {

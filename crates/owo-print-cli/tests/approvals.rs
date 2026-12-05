@@ -77,6 +77,7 @@ fn raw_action(commands: Vec<PrinterCommand>) -> BoxResult<StagedAction> {
         camera_snapshot: None,
         current_telemetry: None,
         printer_lan_ip: "192.168.1.50".parse()?,
+        printer_backend: Some(owo_print_core::PrinterBackendKind::BambuLan),
         camera_required: false,
         camera_error: None,
     })
@@ -178,7 +179,10 @@ fn a_3mf_swapped_after_staging_aborts_before_upload() -> TestResult {
         .resolve_approval(id.as_str(), ApprovalDecision::Approve, false)
         .err()
         .ok_or("swapped file was approved")?;
-    assert!(err.contains("sha256"), "{err}");
+    assert!(
+        err.contains("sha256") && err.contains("'benchy.gcode.3mf'"),
+        "{err}"
+    );
     assert_eq!(status(&service, &id)?, ApprovalStatus::Denied);
     assert_eq!(sim.mutations(), 0, "nothing may reach FTPS or MQTT");
     Ok(())

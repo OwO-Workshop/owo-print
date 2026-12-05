@@ -2,7 +2,7 @@
 
 //! Async `PrinterBackend` trait boundary for LAN-only 3D printer protocol adapters.
 
-use std::path::Path;
+use std::fs::File;
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
@@ -33,11 +33,14 @@ pub trait PrinterBackend: Send + Sync {
     /// Dispatches a typed command to the printer.
     async fn send_command(&self, cmd: PrinterCommand) -> Result<(), PrintError>;
 
-    /// Uploads a local `.gcode.3mf` (a plain `.gcode` on Klipper) to the printer with byte
-    /// progress reporting.
+    /// Uploads exactly the bytes of `file`, an open `.gcode.3mf` (a plain `.gcode` on
+    /// Klipper) read whole from byte 0, to the printer with byte progress reporting.
+    ///
+    /// Takes a handle, not a path, so the caller can verify the bytes it hands over and no
+    /// reopen can swap them.
     async fn upload_3mf(
         &self,
-        local_path: &Path,
+        file: File,
         target: UploadTarget,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError>;
@@ -58,7 +61,6 @@ pub trait PrinterBackend: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -120,7 +122,7 @@ mod tests {
 
         async fn upload_3mf(
             &self,
-            _local_path: &Path,
+            _file: File,
             target: UploadTarget,
             on_progress: ProgressCallback,
         ) -> Result<UploadedProjectFile, PrintError> {
@@ -194,7 +196,7 @@ mod tests {
         let last_sent_cb = Arc::clone(&last_sent);
         let uploaded = backend
             .upload_3mf(
-                Path::new("benchy.gcode.3mf"),
+                File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))?,
                 UploadTarget {
                     remote_filename: "benchy.gcode.3mf".to_owned(),
                     remote_dir: Some("cache".to_owned()),

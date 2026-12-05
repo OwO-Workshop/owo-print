@@ -3,7 +3,6 @@
 //! `BambuLanBackend`: one `PrinterBackend` composed of the LAN MQTT (`:8883`), Implicit FTPS
 //! (`:990`) and local camera (`:322` / `:6000`) clients for a single printer.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -18,7 +17,7 @@ use crate::camera::{
     BAMBU_LEGACY_CAMERA_PORT, BAMBU_RTSPS_PORT, BambuCameraConfig, BambuCameraStreamer,
     resolve_camera_protocol,
 };
-use crate::ftps::{BambuFtpsConfig, BambuFtpsUploader};
+use crate::ftps::{BambuFtpsConfig, BambuFtpsUploader, DEFAULT_PLATE_INDEX};
 use crate::mqtt::client::{BambuMqttClient, BambuMqttConfig};
 
 /// LAN-only Bambu Lab printer: telemetry and commands over MQTT, files over FTPS, frames from
@@ -131,11 +130,13 @@ impl PrinterBackend for BambuLanBackend {
 
     async fn upload_3mf(
         &self,
-        local_path: &Path,
+        file: std::fs::File,
         target: UploadTarget,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
-        self.ftps.upload_3mf(local_path, target, on_progress).await
+        self.ftps
+            .upload_open_3mf(file, target, DEFAULT_PLATE_INDEX, on_progress)
+            .await
     }
 
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {

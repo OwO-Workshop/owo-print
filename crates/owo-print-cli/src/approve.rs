@@ -6,9 +6,11 @@
 //! Only the human `owo ui print` transport (PRINT-08 #1) may call these methods. They are
 //! deliberately absent from `ServiceHandler` and the MCP catalog, so no agent can approve.
 
-use std::fs;
+use std::cell::RefCell;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,7 +25,7 @@ use serde_json::{Value, json};
 use crate::queue_store::{QueueLock, QueueStore};
 use crate::queue_tools::PLATE_CLEAR_TOOL;
 use crate::service::{
-    BACKEND_NOT_CONNECTED, PrintService, copy_hashed, telemetry_age_ms, utc_rfc3339,
+    BACKEND_NOT_CONNECTED, PrintService, copy_hashed, telemetry_age_ms, unique_stem, utc_rfc3339,
     without_thumbnail_bytes,
 };
 
@@ -61,7 +63,7 @@ impl PrintService {
     ///
     /// Blocking: it runs its own Tokio runtime for dispatch, so call it from a plain thread or
     /// `spawn_blocking`; called inside a runtime it errors instead of panicking. Hashing the
-    /// staged `.3mf` holds the card store's lock, so other card calls wait for it. A start or
+    /// staged file holds the card store's lock, so other card calls wait for it. A start or
     /// resume card also holds the `queue.json` lock until it is resolved, and is refused (left
     /// pending) while the plate gate forbids it; an approved start takes the plate under that
     /// lock before dispatch (`PrintQueue::take_for_start`) and marks the printer in flight, so
@@ -114,8 +116,14 @@ impl PrintService {
             }
             plate_lock = self.check_plate(&id)?;
         }
-        let revalidate =
-            |record: &ApprovalRecord| self.revalidate(record).map_err(PrintError::SafetyRejected);
+        // The re-hash's snapshot is what dispatch uploads, so the bytes checked are the bytes sent.
+        let snapshot = RefCell::new(None);
+        let revalidate = |record: &ApprovalRecord| {
+            *snapshot.borrow_mut() = self
+                .revalidate(record)
+                .map_err(PrintError::SafetyRejected)?;
+            Ok(())
+        };
         let resolved = self
             .approvals
             .resolve(&id, decision, manual_plate_checked, &revalidate);
@@ -154,7 +162,7 @@ impl PrintService {
                 let sent = if record.action.tool == PLATE_CLEAR_TOOL {
                     self.clear_plate(&record)
                 } else {
-                    self.dispatch_approved(&record)
+                    self.dispatch_approved(&record, snapshot.take())
                 };
                 if !took {
                     return sent;
@@ -223,11 +231,12 @@ impl PrintService {
     /// Re-checks everything staging checked, against the current fleet and live telemetry.
     ///
     /// Runs under the queue lock. Fails with the reason when a required bed frame is missing
-    /// under `[safety].require_live_bed_frame`, the printer left the fleet or moved IP, live
-    /// telemetry is missing or older than [`MAX_TELEMETRY_AGE`], a heater target, nozzle
+    /// under `[safety].require_live_bed_frame`, the printer left the fleet, moved IP or changed
+    /// backend kind (or the card has none), live telemetry is missing or older than [`MAX_TELEMETRY_AGE`], a heater target, nozzle
     /// index, G-code payload, light node or AMS mapping is out of bounds, the card's upload
-    /// and start don't pair, or the frozen copy changed.
-    fn revalidate(&self, record: &ApprovalRecord) -> Result<(), String> {
+    /// and start don't pair, or the frozen copy changed. Returns the verified upload snapshot
+    /// for a start card (see `snapshot_upload`), `None` otherwise.
+    fn revalidate(&self, record: &ApprovalRecord) -> Result<Option<fs::File>, String> {
         let action = &record.action;
         let profile = self.printer(action.printer_id.as_str())?;
         if needs_fresh_telemetry(action) {
@@ -250,12 +259,24 @@ impl PrintService {
                 profile.id
             ));
         }
+        match action.printer_backend {
+            None => {
+                return Err("card predates backend pinning; stage it again".to_owned());
+            }
+            Some(kind) if kind != profile.backend => {
+                return Err(format!(
+                    "printer '{}' backend kind differs from the one the card was staged for",
+                    profile.id
+                ));
+            }
+            Some(_) => {}
+        }
         LanGuard::strict()
             .validate_ip(IpAddr::V4(profile.lan_ip.addr()))
             .map_err(|err| err.to_string())?;
         if action.tool == PLATE_CLEAR_TOOL {
             return match (action.commands.is_empty(), &action.upload) {
-                (true, None) => Ok(()),
+                (true, None) => Ok(None),
                 _ => Err("a plate-clear card may not carry printer commands".to_owned()),
             };
         }
@@ -355,34 +376,50 @@ impl PrintService {
             );
         }
         match (&action.upload, starts) {
-            (None, 0) => Ok(()),
-            (Some(upload), 1) if action.commands.len() == 1 => self.verify_upload(upload),
+            (None, 0) => Ok(None),
+            (Some(upload), 1) if action.commands.len() == 1 => {
+                self.snapshot_upload(upload).map(Some)
+            }
             _ => Err("an upload must pair with exactly one print start".to_owned()),
         }
     }
 
-    /// Re-hashes the frozen copy (no symlinks, inside `uploads/`) against the staged digest.
-    fn verify_upload(&self, upload: &StagedUpload) -> Result<(), String> {
+    /// Re-hashes the frozen copy (no symlinks, inside `uploads/`) against the staged digest
+    /// while copying it into a `0600` snapshot unlinked before any byte is written.
+    ///
+    /// The upload streams from this handle, never from a path, so an edit to the frozen file
+    /// after the check cannot change what reaches the printer.
+    fn snapshot_upload(&self, upload: &StagedUpload) -> Result<fs::File, String> {
         if !self.in_upload_dir(upload) {
             return Err("staged upload is outside the private uploads dir".to_owned());
         }
-        let (sha256_hex, size_bytes) =
-            copy_hashed(&upload.local_path, &mut io::sink(), MAX_ARCHIVE_FILE_BYTES)
-                .map_err(|err| format!("staged upload unreadable: {err}"))?;
-        if sha256_hex != upload.sha256_hex || size_bytes != upload.size_bytes {
-            return Err(
-                "staged .3mf changed since staging (sha256 mismatch); print refused".to_owned(),
-            );
-        }
-        Ok(())
+        // shortcut: a same-user process that guesses this name and opens it before the unlink
+        // below could still write through its fd; use a random name if that threat matters.
+        let path = self.upload_dir.join(format!(".snapshot-{}", unique_stem()));
+        let mut snapshot = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|err| format!("upload snapshot not created: {err}"))?;
+        fs::remove_file(&path).map_err(|err| format!("upload snapshot not unlinked: {err}"))?;
+        same_as_staged(upload, &mut snapshot)?;
+        Ok(snapshot)
     }
 
-    /// Uploads (if any), checks the uploaded digest, then sends the commands in order.
+    /// Uploads `snapshot` (the approval's verified copy of the card's upload), checks the
+    /// uploaded digest, then sends the commands in order.
     ///
-    /// Holds `dispatch_lock` throughout. Fails without a backend, when the upload or a command
-    /// fails (naming how many commands were sent), or when the uploaded digest differs, in
-    /// which case no command is sent.
-    fn dispatch_approved(&self, record: &ApprovalRecord) -> Result<String, String> {
+    /// Holds `dispatch_lock` throughout. Fails without a backend, when a card with an upload
+    /// has no snapshot, when the upload or a command fails (naming how many commands were
+    /// sent), or when the uploaded digest differs, in which case no command is sent.
+    fn dispatch_approved(
+        &self,
+        record: &ApprovalRecord,
+        snapshot: Option<fs::File>,
+    ) -> Result<String, String> {
         let backend = Arc::clone(
             self.backends
                 .get(&record.action.printer_id)
@@ -403,12 +440,10 @@ impl PrintService {
         let dispatched = crate::service::runtime()?.block_on(async move {
             backend.connect().await.map_err(|err| err.to_string())?;
             if let Some(upload) = &action.upload {
+                let snapshot = snapshot
+                    .ok_or("no verified snapshot of the staged file; nothing was uploaded")?;
                 let sent = backend
-                    .upload_3mf(
-                        &upload.local_path,
-                        upload.target.clone(),
-                        Box::new(|_, _| {}),
-                    )
+                    .upload_3mf(snapshot, upload.target.clone(), Box::new(|_, _| {}))
                     .await
                     .map_err(|err| err.to_string())?;
                 if sent.sha256_hex != upload.sha256_hex {
@@ -531,6 +566,20 @@ impl PrintService {
             "can_agent_self_approve": false,
         })
     }
+}
+
+/// Copies the staged file (`O_NOFOLLOW`) into `out` and fails unless its sha256 and size match
+/// the card's, naming the file.
+fn same_as_staged(upload: &StagedUpload, out: &mut impl io::Write) -> Result<(), String> {
+    let (sha256_hex, size_bytes) = copy_hashed(&upload.local_path, out, MAX_ARCHIVE_FILE_BYTES)
+        .map_err(|err| format!("staged upload unreadable: {err}"))?;
+    if sha256_hex != upload.sha256_hex || size_bytes != upload.size_bytes {
+        return Err(format!(
+            "staged file '{}' changed since staging (sha256 mismatch); print refused",
+            upload.target.remote_filename
+        ));
+    }
+    Ok(())
 }
 
 /// Start and resume put a print on the plate, so `[safety].require_live_bed_frame` covers

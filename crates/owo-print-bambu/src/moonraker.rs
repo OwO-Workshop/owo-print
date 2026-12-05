@@ -7,9 +7,8 @@
 //! TLS for every printer connection.
 
 use std::fmt;
+use std::io::{Seek, SeekFrom};
 use std::net::IpAddr;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -316,7 +315,7 @@ impl Inner {
         PrintError::ProtocolError(format!("Moonraker {what} at {} timed out", self.addr))
     }
 
-    /// Streams `local` to `POST /server/files/upload` as `multipart/form-data` into the
+    /// Streams all of `file` to `POST /server/files/upload` as `multipart/form-data` into the
     /// `gcodes` root under `name`, with a trailing `checksum` field so Moonraker rejects bytes
     /// that differ from what was sent. Returns the SHA-256 of the bytes sent.
     ///
@@ -324,12 +323,12 @@ impl Inner {
     /// shrinks mid-upload, or Moonraker answers anything but the file it stored in `gcodes`.
     async fn upload(
         &self,
-        local: &Path,
+        mut file: std::fs::File,
         name: &str,
         on_progress: &ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         let name = gcode_name(name)?;
-        let (file, size) = open_gcode(local)?;
+        let size = gcode_size(&mut file)?;
         let key = self.key()?;
         // Random, so a crafted file can't close its part early and add form fields; a chance
         // collision still fails closed on the checksum.
@@ -386,10 +385,9 @@ impl Inner {
             on_progress(sent, size);
         }
         if sent != size {
-            return Err(PrintError::ProtocolError(format!(
-                "{} changed size during the upload; nothing was stored",
-                local.display()
-            )));
+            return Err(PrintError::ProtocolError(
+                "the local .gcode changed size during the upload; nothing was stored".to_owned(),
+            ));
         }
         let sha256_hex = encode_hex_lower(&hasher.finalize());
         timeout(IO_TIMEOUT, async {
@@ -599,23 +597,19 @@ fn gcode_name(name: &str) -> Result<&str, PrintError> {
     }
 }
 
-/// Opens `path` once (`O_NOFOLLOW`, and `O_NONBLOCK` so a FIFO can't hang dispatch) as a
-/// regular file of at most [`MAX_GCODE_UPLOAD_BYTES`]; returns it and its size.
-fn open_gcode(path: &Path) -> Result<(std::fs::File, u64), PrintError> {
+/// Checks the open `file` is a regular file of at most [`MAX_GCODE_UPLOAD_BYTES`], rewinds
+/// it to byte 0, and returns its size.
+fn gcode_size(file: &mut std::fs::File) -> Result<u64, PrintError> {
     let refuse = |why: &str| PrintError::ProtocolError(format!("local .gcode {why}"));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|err| refuse(&err.to_string()))?;
     let opened = file.metadata()?;
     if !opened.is_file() {
-        return Err(refuse("must be a regular non-symlink file"));
+        return Err(refuse("must be a regular file"));
     }
     if opened.len() > MAX_GCODE_UPLOAD_BYTES {
         return Err(refuse("is larger than 512 MiB"));
     }
-    Ok((file, opened.len()))
+    file.seek(SeekFrom::Start(0))?;
+    Ok(opened.len())
 }
 
 /// Reads until one full `Content-Length` response is buffered; a close before that fails.
@@ -911,7 +905,7 @@ impl PrinterBackend for MoonrakerBackend {
     /// `target.remote_dir` must be `None`. Opens its own session; needs no `connect`.
     async fn upload_3mf(
         &self,
-        local_path: &Path,
+        file: std::fs::File,
         target: UploadTarget,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
@@ -921,7 +915,7 @@ impl PrinterBackend for MoonrakerBackend {
             ));
         }
         self.inner
-            .upload(local_path, &target.remote_filename, &on_progress)
+            .upload(file, &target.remote_filename, &on_progress)
             .await
     }
 
