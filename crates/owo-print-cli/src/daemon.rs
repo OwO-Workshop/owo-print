@@ -45,12 +45,20 @@ impl ConnectionGate {
     /// Takes a slot, or `None` when `max` connections are already live.
     #[must_use]
     pub fn try_enter(&self) -> Option<ConnectionPermit> {
-        self.active
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < self.max).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| ConnectionPermit(Arc::clone(&self.active)))
+        // CAS loop instead of `fetch_update`, which newer toolchains deprecate.
+        let mut current = self.active.load(Ordering::SeqCst);
+        while current < self.max {
+            match self.active.compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(ConnectionPermit(Arc::clone(&self.active))),
+                Err(seen) => current = seen,
+            }
+        }
+        None
     }
 }
 
@@ -73,7 +81,8 @@ pub fn serve_next(
     };
     stream.set_read_timeout(Some(io_timeout))?;
     stream.set_write_timeout(Some(io_timeout))?;
-    eprintln!("owo-printd: peer pid={:?} uid={}", peer.pid, peer.uid);
+    // uid is omitted: verify_peer already pinned it to euid.
+    eprintln!("owo-printd: peer pid={:?}", peer.pid);
     let service = Arc::clone(service);
     Ok(Some(thread::spawn(move || {
         let _permit = permit;
