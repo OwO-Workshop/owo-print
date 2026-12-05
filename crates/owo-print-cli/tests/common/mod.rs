@@ -113,6 +113,10 @@ pub struct SimBackend {
     pub answers_pushall: AtomicBool,
     /// Keep `upload_3mf` in flight (after counting it) until cleared, as a slow FTPS upload.
     pub hold_upload: AtomicBool,
+    /// Runs once on the next `connect`, after approval's re-hash and before the upload.
+    pub on_connect: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// SHA-256 of the bytes the last upload actually read.
+    pub uploaded_sha256: Mutex<Option<String>>,
 }
 
 impl SimBackend {
@@ -130,6 +134,8 @@ impl SimBackend {
             disconnects: AtomicUsize::new(0),
             answers_pushall: AtomicBool::new(false),
             hold_upload: AtomicBool::new(false),
+            on_connect: Mutex::new(None),
+            uploaded_sha256: Mutex::new(None),
         }
     }
 
@@ -146,6 +152,14 @@ impl SimBackend {
 impl PrinterBackend for SimBackend {
     async fn connect(&self) -> Result<(), PrintError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
+        let hook = self
+            .on_connect
+            .lock()
+            .map_err(|_| PrintError::ProtocolError("poisoned".to_owned()))?
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(())
     }
 
@@ -188,13 +202,18 @@ impl PrinterBackend for SimBackend {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let bytes = fs::read(local_path)?;
+        let read: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        *self
+            .uploaded_sha256
+            .lock()
+            .map_err(|_| PrintError::ProtocolError("poisoned".to_owned()))? = Some(read.clone());
         let sha256_hex = if self.corrupt_upload.load(Ordering::SeqCst) {
             "f".repeat(64)
         } else {
-            Sha256::digest(&bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
+            read
         };
         Ok(UploadedProjectFile {
             remote_path: target.remote_filename.clone(),

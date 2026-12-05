@@ -16,8 +16,8 @@ use owo_print_cli::paths::Paths;
 use owo_print_cli::queue_store::QueueStore;
 use owo_print_cli::service::PrintService;
 use owo_print_core::{
-    ApprovalDecision, ApprovalId, ApprovalStatus, FleetConfig, GcodeState, PrinterCommand,
-    PrinterId, PrinterTelemetry,
+    ApprovalDecision, ApprovalId, ApprovalStatus, FleetConfig, GcodeState, PrinterBackendKind,
+    PrinterCommand, PrinterId, PrinterTelemetry,
 };
 use serde_json::{Value, json};
 
@@ -127,10 +127,90 @@ fn a_gcode_swapped_after_staging_is_denied_by_the_re_hash() -> TestResult {
         .err()
         .ok_or("a swapped .gcode was approved")?;
     assert!(err.contains("sha256"), "{err}");
+    assert!(
+        err.contains("'benchy.gcode'") && !err.contains(".3mf"),
+        "names the staged .gcode: {err}"
+    );
     assert_eq!(
         service.approvals.get(&id)?.map(|r| r.status),
         Some(ApprovalStatus::Denied)
     );
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_frozen_gcode_edited_after_the_re_hash_still_uploads_only_the_approved_bytes() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    let id = card_id(&start(&service, &dir, "benchy.gcode", json!({}))?)?;
+    let upload = service
+        .approvals
+        .get(&id)?
+        .and_then(|r| r.action.upload)
+        .ok_or("no staged upload")?;
+    // connect() runs after the re-hash and before the upload: edit the frozen copy in place.
+    let frozen = upload.local_path.clone();
+    *sim.on_connect.lock().map_err(|_| "poisoned")? = Some(Box::new(move || {
+        if let Err(err) = fs::write(&frozen, b"M104 S999\n") {
+            eprintln!("tamper failed: {err}");
+        }
+    }));
+
+    let resolved = service.resolve_approval(id.as_str(), ApprovalDecision::Approve, false);
+    let sent = sim.uploaded_sha256.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(
+        sent.as_deref(),
+        Some(upload.sha256_hex.as_str()),
+        "the printer got other bytes than the approved ones ({resolved:?})"
+    );
+    assert_eq!(resolved?["status"], "approved");
+    Ok(())
+}
+
+#[test]
+fn a_printer_whose_backend_changed_since_staging_is_denied() -> TestResult {
+    let dir = TestDir::new()?;
+    let (mut service, sim) = setup(&dir)?;
+    let id = card_id(&start(&service, &dir, "benchy.gcode", json!({}))?)?;
+    for profile in &mut service.fleet.printers {
+        if profile.id.as_str() == KLIPPER {
+            profile.backend = PrinterBackendKind::BambuLan;
+        }
+    }
+    let err = service
+        .resolve_approval(id.as_str(), ApprovalDecision::Approve, false)
+        .err()
+        .ok_or("a card staged for Moonraker was approved on a Bambu backend")?;
+    assert!(err.contains("backend"), "{err}");
+    assert_eq!(
+        service.approvals.get(&id)?.map(|r| r.status),
+        Some(ApprovalStatus::Denied)
+    );
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_card_without_a_staged_backend_kind_is_denied() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    let id = card_id(&start(&service, &dir, "benchy.gcode", json!({}))?)?;
+    // A card written before backend pinning, or edited on disk, carries no kind.
+    let card = Paths::rooted_at(dir.path())
+        .approvals_dir()
+        .join(format!("{id}.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&card)?)?;
+    if let Some(action) = record["action"].as_object_mut() {
+        action.remove("printer_backend");
+    }
+    fs::write(&card, serde_json::to_vec(&record)?)?;
+
+    let err = service
+        .resolve_approval(id.as_str(), ApprovalDecision::Approve, false)
+        .err()
+        .ok_or("a card with no staged backend kind was approved")?;
+    assert!(err.contains("backend"), "{err}");
     assert_eq!(sim.mutations(), 0);
     Ok(())
 }
