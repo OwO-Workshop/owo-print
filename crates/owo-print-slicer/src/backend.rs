@@ -508,6 +508,11 @@ pub trait SlicerBackend: Send + Sync {
 
     /// Slices input models into a verified `.gcode.3mf` output archive.
     fn slice(&self, request: &SliceRequest) -> Result<SliceOutput, SlicerError>;
+
+    /// Configured parent dir for private staging copies; `None` means the platform temp dir.
+    fn staging_root(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Real local subprocess backend invoking `OrcaSlicer` or `BambuStudio` directly.
@@ -726,6 +731,10 @@ pub(crate) fn run_bounded(
 }
 
 impl SlicerBackend for CliSlicerBackend {
+    fn staging_root(&self) -> Option<&Path> {
+        self.staging_root.as_deref()
+    }
+
     fn probe(&self) -> Result<SlicerProbe, SlicerError> {
         let version_argv = ArgvBuilder::new(BatchAction::Version).build()?;
         let capture = match self.run_command(&version_argv, self.probe_timeout, None) {

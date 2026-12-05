@@ -4,7 +4,7 @@
 //! and plan filament slots into a [`PrintJobPlan`]. It never talks to a printer.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -120,7 +120,11 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
             return Err(PlateError::NoInputs);
         }
         // Held until the slice is done; the slicer reads these checked copies.
-        let presets = check_presets(&request.settings_files, &request.filament_files)?;
+        let presets = check_presets(
+            &request.settings_files,
+            &request.filament_files,
+            self.backend.staging_root(),
+        )?;
         // The smaller of preset and table per axis, so a preset can't widen the real bed.
         let volume = presets
             .build_volume_mm
@@ -134,7 +138,8 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
             .collect::<Result<Vec<_>, PlateError>>()?;
 
         // Held until the slice is done; dropping it removes the staged copies.
-        let (_staging, models) = stage_part_filaments(request, &parts)?;
+        let (_staging, models) =
+            stage_part_filaments(request, &parts, self.backend.staging_root())?;
         self.slice_and_plan(request, &presets, parts, models)
     }
 
@@ -271,7 +276,8 @@ fn slice_request(
     slice
 }
 
-/// Writes `part_filaments` into private `0700`-dir copies of the `.3mf` parts they name.
+/// Writes `part_filaments` into private `0700`-dir copies, under `staging_root` when given, of
+/// the `.3mf` parts they name.
 ///
 /// Returns the staging dir (removed on drop; `None` when no part filament is asked for) and one
 /// model path per part: the copy, or the original. Fails with `PartFilament` on a name matching
@@ -279,6 +285,7 @@ fn slice_request(
 fn stage_part_filaments(
     request: &CadToPlateRequest,
     parts: &[ResolvedPart],
+    staging_root: Option<&Path>,
 ) -> Result<(Option<StagingDir>, Vec<PathBuf>), PlateError> {
     let originals = || parts.iter().map(|p| p.path.clone()).collect();
     if request.part_filaments.is_empty() {
@@ -292,7 +299,7 @@ fn stage_part_filaments(
         .collect::<Result<Vec<_>, PlateError>>()?;
     let matched = match_part_filaments(&objects, &request.part_filaments)?;
 
-    let staging = StagingDir::create(None)?;
+    let staging = StagingDir::create(staging_root)?;
     let models = parts
         .iter()
         .enumerate()
