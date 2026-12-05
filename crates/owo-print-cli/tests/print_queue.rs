@@ -181,7 +181,8 @@ fn store_refuses_a_loose_mode_lock_file() -> TestResult {
     store.load()?;
     let lock = dir.path().join("print/queue.json.lock");
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o644))?;
-    assert!(store.load().is_err(), "0644 lock file accepted");
+    let err = store.load().err().ok_or("0644 lock file accepted")?;
+    assert!(err.contains("must be a 0600 regular file"), "{err}");
     assert!(store.update(|_| Ok(())).is_err());
     assert!(!path.exists(), "nothing written through a refused lock");
     Ok(())
@@ -198,7 +199,8 @@ fn store_refuses_a_symlinked_lock_file() -> TestResult {
     fs::write(&victim, b"keep")?;
     std::os::unix::fs::symlink(&victim, dir.path().join("print/queue.json.lock"))?;
     let store = QueueStore::new(path.clone());
-    assert!(store.load().is_err(), "symlinked lock file accepted");
+    let err = store.load().err().ok_or("symlinked lock file accepted")?;
+    assert!(err.contains("symbolic links"), "{err}");
     assert!(store.update(|_| Ok(())).is_err());
     assert_eq!(fs::read(&victim)?, b"keep");
     assert!(!path.exists());

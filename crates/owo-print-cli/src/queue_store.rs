@@ -43,13 +43,15 @@ impl QueueStore {
     /// Fails when the dir is not private, the lock file is refused (a symlink, a foreign owner
     /// or group/world bits), or `flock` errors.
     pub(crate) fn lock(&self) -> Result<QueueLock, String> {
-        self.open_lock(false)?
-            .ok_or_else(|| "queue lock unavailable".to_owned())
+        let file = lock_exclusive(&self.lock_path()).map_err(|err| format!("queue lock: {err}"))?;
+        Ok(self.held(file))
     }
 
     /// The lock, or `None` right away when someone else holds it; fails as [`Self::lock`].
     pub(crate) fn try_lock(&self) -> Result<Option<QueueLock>, String> {
-        self.open_lock(true)
+        let file =
+            try_lock_exclusive(&self.lock_path()).map_err(|err| format!("queue lock: {err}"))?;
+        Ok(file.map(|file| self.held(file)))
     }
 
     /// Loads the queue under the lock; a missing file is an empty queue. Fails as
@@ -76,21 +78,19 @@ impl QueueStore {
         self.lock()?.update(f)
     }
 
-    /// Takes the sidecar `<queue>.lock` through [`try_lock_exclusive`] / [`lock_exclusive`].
-    fn open_lock(&self, nonblocking: bool) -> Result<Option<QueueLock>, String> {
-        let mut lock_name = self.path.as_os_str().to_owned();
-        lock_name.push(".lock");
-        let lock_path = PathBuf::from(lock_name);
-        let file = if nonblocking {
-            try_lock_exclusive(&lock_path)
-        } else {
-            lock_exclusive(&lock_path).map(Some)
-        }
-        .map_err(|err| format!("queue lock: {err}"))?;
-        Ok(file.map(|file| QueueLock {
+    /// The sidecar `<queue>.lock` that carries the `flock`.
+    fn lock_path(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(".lock");
+        PathBuf::from(name)
+    }
+
+    /// Wraps a locked fd as this store's [`QueueLock`].
+    fn held(&self, file: File) -> QueueLock {
+        QueueLock {
             _file: file,
             path: self.path.clone(),
-        }))
+        }
     }
 }
 
