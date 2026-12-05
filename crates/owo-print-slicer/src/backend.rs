@@ -1156,14 +1156,14 @@ fn validate_output_destination(path: &Path) -> Result<(), SlicerError> {
 }
 
 /// Owned `0700` per-invocation staging directory removed automatically on drop.
-struct StagingDir {
+pub(crate) struct StagingDir {
     /// Full path to the created staging directory.
     path: PathBuf,
 }
 
 impl StagingDir {
     /// Allocates a unique `0700` staging directory under `explicit_root` or the platform user temp dir.
-    fn create(explicit_root: Option<&Path>) -> Result<Self, SlicerError> {
+    pub(crate) fn create(explicit_root: Option<&Path>) -> Result<Self, SlicerError> {
         let base = if let Some(root) = explicit_root {
             validate_existing_non_symlink_dir(root, "staging_root", true)?;
             root.to_path_buf()
@@ -1205,7 +1205,7 @@ impl StagingDir {
     }
 
     /// The created staging dir.
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

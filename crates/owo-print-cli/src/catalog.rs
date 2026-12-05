@@ -130,7 +130,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
                     "filament_files": paths(0),
                     "auto_orient": { "type": "boolean" },
                     "allow_stl_fallback": { "type": "boolean" },
-                    "part_filaments": { "type": "array", "items": { "type": "string", "pattern": "^.+=[0-9]{1,2}$", "maxLength": 260 }, "maxItems": MAX_SLICE_FILES },
+                    "part_filaments": { "type": "array", "items": { "type": "string", "pattern": "^.+=([1-9]|[12][0-9]|3[0-2])$", "maxLength": 260 }, "maxItems": MAX_SLICE_FILES },
                 }),
                 &["printer_id", "output_path"],
             ),

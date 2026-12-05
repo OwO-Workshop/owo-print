@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::str::FromStr;
@@ -19,7 +19,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::discovery::has_control_or_nul;
 use crate::error::{PlateError, SlicerError};
-use crate::inspect::{InspectOptions, collect_xml_attrs, inspect_3mf_with_options};
+use crate::inspect::{
+    InspectOptions, MAX_ARCHIVE_FILE_BYTES, collect_xml_attrs, inspect_3mf_with_options,
+};
 
 /// Highest filament slot a part may name; Bambu Studio projects hold at most 32 filaments.
 pub const MAX_PART_FILAMENT: u32 = 32;
@@ -32,6 +34,10 @@ const MODEL_SETTINGS_ENTRY: &str = "Metadata/model_settings.config";
 
 /// Entry holding the 3MF objects and build items.
 const MODEL_ENTRY: &str = "3D/3dmodel.model";
+
+/// Most bytes of `3D/3dmodel.model` read while listing objects; matches the inspector's
+/// per-archive cap.
+const MAX_MODEL_BYTES: u64 = MAX_ARCHIVE_FILE_BYTES;
 
 /// `<object name>=<filament>`: print the named build object with 1-based filament slot `filament`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +71,7 @@ impl FromStr for PartFilament {
             .parse::<u32>()
             .ok()
             .filter(|f| (1..=MAX_PART_FILAMENT).contains(f))
-            .ok_or_else(|| bad("filament must be 1..=32"))?;
+            .ok_or_else(|| bad(&format!("filament must be 1..={MAX_PART_FILAMENT}")))?;
         Ok(Self {
             object: object.to_owned(),
             filament,
@@ -91,7 +97,10 @@ pub fn model_settings_config(assignments: &[(BuildObject, u32)]) -> Result<Strin
     for (object, filament) in assignments {
         if !(1..=MAX_PART_FILAMENT).contains(filament) {
             return Err(PlateError::PartFilament {
-                detail: format!("object {}: filament {filament} is not 1..=32", object.id),
+                detail: format!(
+                    "object {}: filament {filament} is not 1..={MAX_PART_FILAMENT}",
+                    object.id
+                ),
             });
         }
         if !seen.insert(object.id) {
@@ -116,18 +125,25 @@ fn archive_error(path: &Path, detail: impl std::fmt::Display) -> PlateError {
     }
 }
 
-/// Lists the build objects of a `.3mf` after auditing the whole archive with the `.3mf`
-/// inspector's limits (entry names, symlinks, size and compression ratio).
-///
-/// Fails with `PartFilament` when the archive has no `3D/3dmodel.model`, carries a DOCTYPE, or a
-/// build item names an unknown object, and with `Slicer` when the inspector rejects the archive.
-pub fn build_objects(model_3mf: &Path) -> Result<Vec<BuildObject>, PlateError> {
+/// Audits a `.3mf` with the inspector's archive checks (entry names, symlinks, duplicate
+/// entries, declared size and compression ratio) before anything else reads it.
+pub(crate) fn audit_3mf(model_3mf: &Path) -> Result<(), PlateError> {
     let audit = InspectOptions {
         verify_md5: false,
         extract_thumbnails: false,
         ..InspectOptions::default()
     };
     inspect_3mf_with_options(model_3mf, &audit).map_err(SlicerError::from)?;
+    Ok(())
+}
+
+/// Lists the build objects of a `.3mf` after auditing the whole archive with the `.3mf`
+/// inspector's limits (entry names, symlinks, size and compression ratio).
+///
+/// Fails with `PartFilament` when the archive has no `3D/3dmodel.model`, carries a DOCTYPE, or a
+/// build item names an unknown object, and with `Slicer` when the inspector rejects the archive.
+pub fn build_objects(model_3mf: &Path) -> Result<Vec<BuildObject>, PlateError> {
+    audit_3mf(model_3mf)?;
 
     let file = File::open(model_3mf).map_err(|source| PlateError::Io {
         path: model_3mf.to_path_buf(),
@@ -137,7 +153,8 @@ pub fn build_objects(model_3mf: &Path) -> Result<Vec<BuildObject>, PlateError> {
     let entry = archive
         .by_name(MODEL_ENTRY)
         .map_err(|e| archive_error(model_3mf, format!("{MODEL_ENTRY}: {e}")))?;
-    let mut reader = Reader::from_reader(BufReader::new(entry));
+    // One byte past the cap is let through so an oversized entry is caught, not truncated.
+    let mut reader = Reader::from_reader(BufReader::new(entry.take(MAX_MODEL_BYTES + 1)));
     let mut buf = Vec::new();
     let mut names: HashMap<u32, String> = HashMap::new();
     let mut items: Vec<u32> = Vec::new();
@@ -150,11 +167,15 @@ pub fn build_objects(model_3mf: &Path) -> Result<Vec<BuildObject>, PlateError> {
             Event::DocType(_) => {
                 return Err(archive_error(model_3mf, "DOCTYPE is not allowed"));
             }
-            Event::Start(ref e) | Event::Empty(ref e) => match e.local_name().as_ref() {
+            // Qualified names, so extension-namespace `p:object` / `p:item` never match.
+            Event::Start(ref e) | Event::Empty(ref e) => match e.name().as_ref() {
                 "object" => {
                     let attrs = attrs_of(model_3mf, e)?;
                     let id = numeric(model_3mf, &attrs, "object", "id")?;
-                    names.insert(id, attrs.get("name").cloned().unwrap_or_default());
+                    let name = attrs.get("name").cloned().unwrap_or_default();
+                    if names.insert(id, name).is_some() {
+                        return Err(archive_error(model_3mf, format!("object id {id} repeats")));
+                    }
                 }
                 "build" => in_build = matches!(event, Event::Start(_)),
                 "item" if in_build => {
@@ -163,11 +184,17 @@ pub fn build_objects(model_3mf: &Path) -> Result<Vec<BuildObject>, PlateError> {
                 }
                 _ => {}
             },
-            Event::End(ref e) if e.local_name().as_ref() == "build" => in_build = false,
+            Event::End(ref e) if e.name().as_ref() == "build" => in_build = false,
             Event::Eof => break,
             _ => {}
         }
         buf.clear();
+    }
+    if reader.buffer_position() > MAX_MODEL_BYTES {
+        return Err(archive_error(
+            model_3mf,
+            format!("{MODEL_ENTRY} exceeds {MAX_MODEL_BYTES} bytes"),
+        ));
     }
     items
         .into_iter()
@@ -201,8 +228,8 @@ fn numeric(
 /// Copies `model_3mf` to `dest` (created `0600`, never overwritten) with `model_settings_xml`
 /// added as `Metadata/model_settings.config`; every other entry is copied byte for byte.
 ///
-/// Fails with `PartFilament` when the input already has a `model_settings.config`, since
-/// merging into a slicer-authored project is not supported.
+/// The input is audited first. Fails with `PartFilament` when it already has a
+/// `model_settings.config`, since merging into a slicer-authored project is not supported.
 pub fn stage_with_model_settings(
     model_3mf: &Path,
     dest: &Path,
@@ -212,6 +239,7 @@ pub fn stage_with_model_settings(
         let path = path.to_path_buf();
         move |source| PlateError::Io { path, source }
     };
+    audit_3mf(model_3mf)?;
     let mut archive = ZipArchive::new(File::open(model_3mf).map_err(io(model_3mf))?)
         .map_err(|e| archive_error(model_3mf, e))?;
     let out = OpenOptions::new()
@@ -261,7 +289,7 @@ pub fn stage_with_model_settings(
 ///
 /// Returns, per model index, the `(object, filament)` pairs to write. Fails with `PartFilament`
 /// when a name matches no object or more than one.
-pub fn match_part_filaments(
+pub(crate) fn match_part_filaments(
     models: &[(usize, Vec<BuildObject>)],
     requested: &[PartFilament],
 ) -> Result<HashMap<usize, Vec<(BuildObject, u32)>>, PlateError> {

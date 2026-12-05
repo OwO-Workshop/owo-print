@@ -41,10 +41,7 @@ pub use inspect::{
     PlateThumbnail, ProjectSettingsSummary, SENTINEL_UNUSED_FILAMENT_ID, SlicedArchiveManifest,
     SlicedPlateManifest, inspect_3mf, inspect_3mf_reader, inspect_3mf_with_options,
 };
-pub use model_settings::{
-    BuildObject, MAX_PART_FILAMENT, PartFilament, build_objects, match_part_filaments,
-    model_settings_config, stage_with_model_settings,
-};
+pub use model_settings::PartFilament;
 pub use profiles::{MAX_PRESET_BYTES, Preset, PresetKind, check_presets, load_preset};
 pub use vortek::{
     FeedSide, FlowClass, FlowMode, H2C_MAX_HOTEND_TEMP_C, HotendSlot, LoadedTray, NozzleMaterial,

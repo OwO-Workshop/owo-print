@@ -9,10 +9,10 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use owo_print_slicer::{
-    BuildObject, InspectOptions, PartFilament, PlateError, build_objects, inspect_3mf_with_options,
-    model_settings_config, stage_with_model_settings,
+use owo_print_slicer::model_settings::{
+    BuildObject, build_objects, model_settings_config, stage_with_model_settings,
 };
+use owo_print_slicer::{InspectOptions, PartFilament, PlateError, inspect_3mf_with_options};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -160,12 +160,15 @@ fn build_objects_are_the_build_items_with_their_names() -> TestResult {
     write_3mf(&no_model, &[("[Content_Types].xml", b"<Types/>")])?;
     assert!(is_part_error(&build_objects(&no_model)));
 
-    let traversal = dir.path.join("evil.3mf");
+    let repeated = dir.path.join("repeated.3mf");
     write_3mf(
-        &traversal,
-        &[("3D/3dmodel.model", MODEL_XML.as_bytes()), ("../x", b"x")],
+        &repeated,
+        &[(
+            "3D/3dmodel.model",
+            br#"<model><resources><object id="1" name="a"/><object id="1" name="b"/></resources><build><item objectid="1"/></build></model>"#,
+        )],
     )?;
-    assert!(build_objects(&traversal).is_err());
+    assert!(is_part_error(&build_objects(&repeated)));
     Ok(())
 }
 
