@@ -9,6 +9,7 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use common::{BoxResult, SimBackend, TestDir, TestResult, fleet, sliced_archive, write_file};
 use owo_print_bambu::build_command_json;
@@ -332,7 +333,7 @@ fn cli_maps_flags_to_one_plan_call_and_dispatch_to_a_second() -> TestResult {
             .push((tool.to_owned(), args));
         Ok(json!({ "start_print_args": { "printer_id": "h2c-desk" } }))
     };
-    let argv: Vec<String> = [
+    let argv = strings(&[
         "/hw/owo-pad/a.step",
         "--printer",
         "h2c-desk",
@@ -348,10 +349,7 @@ fn cli_maps_flags_to_one_plan_call_and_dispatch_to_a_second() -> TestResult {
         "2=ext",
         "--auto-orient",
         "--dispatch",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
+    ]);
     cad_cmd::run(&argv, Path::new("/nonexistent/builds"), &mut call)?;
     let calls = calls.into_inner().map_err(|_| "poisoned")?;
     let [(plan_tool, plan_args), (start_tool, start_args)] = calls.as_slice() else {
@@ -375,7 +373,7 @@ fn cli_maps_flags_to_one_plan_call_and_dispatch_to_a_second() -> TestResult {
 
     let mut never = |_: &str, _: Value| -> Result<Value, String> { Err("called".to_owned()) };
     for bad in [&["--printer"][..], &["--bogus", "x"], &["--dispatch"]] {
-        let argv: Vec<String> = bad.iter().map(|s| (*s).to_owned()).collect();
+        let argv = strings(bad);
         let builds = Path::new("/nonexistent/builds");
         assert!(cad_cmd::run(&argv, builds, &mut never).is_err(), "{bad:?}");
     }
@@ -407,6 +405,13 @@ fn build_script_regenerates_into_a_private_scratch_dir_and_plans_from_it() -> Te
          echo '{\"parts\": []}' > \"$3/owo-pad/mcad-manifest.json\"\n",
     )?;
     let builds = dir.path().join("builds");
+    let (stale, fresh) = (builds.join("build-1-1"), builds.join("build-2-2"));
+    for kept in [&stale, &fresh] {
+        fs::create_dir_all(kept)?;
+    }
+    fs::set_permissions(&builds, Permissions::from_mode(0o700))?;
+    let three_hours_ago = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+    fs::File::open(&stale)?.set_modified(three_hours_ago)?;
     let seen = Mutex::new(Vec::new());
     let mut call = |tool: &str, args: Value| -> Result<Value, String> {
         let on_disk = ["/models/0", "/manifest"]
@@ -447,7 +452,14 @@ fn build_script_regenerates_into_a_private_scratch_dir_and_plans_from_it() -> Te
     assert!(model.starts_with(&builds) && model.ends_with("owo-pad/pad.step"));
     assert!(manifest.starts_with(&builds) && manifest.ends_with("owo-pad/mcad-manifest.json"));
     assert_eq!(fs::metadata(&builds)?.permissions().mode() & 0o777, 0o700);
-    assert_eq!(fs::read_dir(&builds)?.count(), 0, "scratch dir removed");
+    let left: Vec<_> = fs::read_dir(&builds)?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        left,
+        vec![fresh.file_name().ok_or("name")?],
+        "scratch and stale dirs removed, a live one kept"
+    );
     Ok(())
 }
 
@@ -476,7 +488,7 @@ fn build_script_fails_closed_without_calling_owo_printd() -> TestResult {
     let base = ["--printer", "h2c-desk", "--output", "a.gcode.3mf"];
     let with = |extra: &[&str]| strings(&[&base[..], extra].concat());
 
-    let cases: [(Vec<String>, &str, bool); 8] = [
+    let cases: [(Vec<String>, &str, bool); 9] = [
         (
             with(&["--build-script", &script, "pad.step"]),
             "--python",
@@ -506,7 +518,7 @@ fn build_script_fails_closed_without_calling_owo_printd() -> TestResult {
                 "/etc/hosts.step",
             ]),
             "relative",
-            true,
+            false,
         ),
         (
             with(&[
@@ -517,7 +529,19 @@ fn build_script_fails_closed_without_calling_owo_printd() -> TestResult {
                 "../pad.step",
             ]),
             "relative",
-            true,
+            false,
+        ),
+        (
+            with(&[
+                "--build-script",
+                &script,
+                "--python",
+                &python,
+                "--manifest",
+                "/etc/m.json",
+            ]),
+            "relative",
+            false,
         ),
         (
             with(&["--build-script", &script, "--python", &python, "evil.step"]),

@@ -5,7 +5,7 @@
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -66,10 +66,6 @@ impl Drop for Workspace {
     }
 }
 
-fn read(path: &Path) -> Result<String, std::io::Error> {
-    fs::read_to_string(path)
-}
-
 #[test]
 fn runs_the_script_argv_only_in_the_out_dir_with_a_scrubbed_env() -> TestResult {
     let ws = Workspace::new("ok")?;
@@ -78,16 +74,16 @@ fn runs_the_script_argv_only_in_the_out_dir_with_a_scrubbed_env() -> TestResult 
     Build123dRunner::new(&ws.python())?.run(&script, &ws.out())?;
 
     let out = ws.out();
-    assert_eq!(read(&out.join("pad.step"))?, "ISO-10303-21;\n");
+    assert_eq!(fs::read_to_string(out.join("pad.step"))?, "ISO-10303-21;\n");
     assert_eq!(
-        read(&out.join("argv.txt"))?,
+        fs::read_to_string(out.join("argv.txt"))?,
         format!("-B\n{}\n{}\n", script.display(), out.display())
     );
     assert_eq!(
-        read(&out.join("cwd.txt"))?.trim_end(),
+        fs::read_to_string(out.join("cwd.txt"))?.trim_end(),
         out.display().to_string()
     );
-    let env = read(&out.join("env.txt"))?;
+    let env = fs::read_to_string(out.join("env.txt"))?;
     assert!(
         env.lines()
             .any(|l| l == format!("TMPDIR={}", out.display())),
@@ -126,10 +122,12 @@ fn unsafe_scripts_and_out_dirs_are_refused_before_running() -> TestResult {
     let not_py = ws.script("build.sh", "echo ran > \"$3/ran\"\n")?;
     let dotdot = ws.out().join("..").join("good.py");
     let missing = ws.root.join("missing.py");
+    let shared = ws.script("shared.py", "echo ran > \"$3/ran\"\n")?;
+    fs::set_permissions(&shared, Permissions::from_mode(0o666))?;
     let out_link = ws.root.join("out-link");
     symlink(ws.out(), &out_link)?;
 
-    for script in [&link, &not_py, &dotdot, &missing] {
+    for script in [&link, &not_py, &dotdot, &missing, &shared] {
         let err = runner
             .run(script, &ws.out())
             .err()
@@ -162,7 +160,7 @@ fn a_failing_script_reports_a_bounded_stderr_tail() -> TestResult {
     let ws = Workspace::new("fail")?;
     let script = ws.script(
         "fail.py",
-        "i=0\nwhile [ $i -lt 3000 ]; do echo 'Traceback noise noise noise noise noise noise' >&2; i=$((i+1)); done\necho FINAL_MARKER >&2\nexit 3\n",
+        "/usr/bin/head -c 200000 /dev/zero >&2\necho FINAL_MARKER >&2\nexit 3\n",
     )?;
 
     let err = Build123dRunner::new(&ws.python())?
@@ -197,5 +195,21 @@ fn a_hung_script_is_killed_at_the_timeout() -> TestResult {
         .ok_or("hung script succeeded")?;
     assert!(matches!(err, SlicerError::Timeout { .. }), "{err}");
     assert!(started.elapsed() < Duration::from_secs(10));
+    Ok(())
+}
+
+#[test]
+fn a_grandchild_holding_the_pipes_cannot_outlast_the_timeout() -> TestResult {
+    let ws = Workspace::new("orphan")?;
+    let script = ws.script("orphan.py", "/bin/sleep 20 &\nexit 0\n")?;
+
+    let started = Instant::now();
+    let err = Build123dRunner::new(&ws.python())?
+        .with_timeout(Duration::from_secs(2))
+        .run(&script, &ws.out())
+        .err()
+        .ok_or("returned before its background process closed the pipes")?;
+    assert!(matches!(err, SlicerError::Timeout { .. }), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(15));
     Ok(())
 }

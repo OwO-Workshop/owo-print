@@ -9,8 +9,8 @@
 
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{self, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{self, Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_print_slicer::{Build123dRunner, resolve_confined};
 use serde_json::{Map, Value, json};
@@ -92,7 +92,21 @@ pub fn run(args: &[String], builds_dir: &Path, call: &mut CallFn<'_>) -> Result<
     };
     // Held until the calls return: owo-printd slices straight out of this dir.
     let build = match (build_script, python) {
-        (Some(script), Some(python)) => Some(regenerate(&script, &python, builds_dir)?),
+        (Some(script), Some(python)) => {
+            // Checked again by resolve_confined; here only so bad paths fail before the build.
+            let outputs = models.iter().copied().chain(manifest.as_deref());
+            if let Some(bad) = outputs.into_iter().find(|raw| {
+                raw.is_empty()
+                    || !Path::new(raw)
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_)))
+            }) {
+                return Err(format!(
+                    "{bad}: with --build-script, models and --manifest must be plain relative paths inside the build output"
+                ));
+            }
+            Some(regenerate(&script, &python, builds_dir)?)
+        }
         (None, None) => None,
         (Some(_), None) => return Err("--build-script needs --python <interpreter>".to_owned()),
         (None, Some(_)) => return Err("--python is only used with --build-script".to_owned()),
@@ -135,13 +149,50 @@ pub fn run(args: &[String], builds_dir: &Path, call: &mut CallFn<'_>) -> Result<
         .map_err(|err| err.to_string())
 }
 
+/// Age past which a `build-*` dir is abandoned: a live one lasts at most a 300 s build plus
+/// one `cad-to-plate` call (about an hour).
+const STALE_BUILD_AGE: Duration = Duration::from_secs(2 * 60 * 60);
+
 /// A per-run build output dir, removed with everything in it on drop.
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // Best effort: Drop cannot report, and a leftover only holds this run's own exports.
-        let _ = fs::remove_dir_all(&self.0);
+        // Drop cannot return the error; a leftover is swept by a later run.
+        if let Err(err) = fs::remove_dir_all(&self.0) {
+            eprintln!("warning: build dir {} not removed: {err}", self.0.display());
+        }
+    }
+}
+
+/// Removes `build-*` dirs older than [`STALE_BUILD_AGE`], left by runs that never reached
+/// `Scratch`'s Drop (Ctrl-C; release builds abort on panic). Symlinks are skipped.
+fn sweep_stale(builds_dir: &Path) {
+    let Ok(entries) = fs::read_dir(builds_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("build-"));
+        // DirEntry::metadata does not follow symlinks.
+        let old = entry.metadata().is_ok_and(|m| {
+            m.is_dir()
+                && m.modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > STALE_BUILD_AGE)
+        });
+        if named
+            && old
+            && let Err(err) = fs::remove_dir_all(entry.path())
+        {
+            eprintln!(
+                "warning: stale build dir {} not removed: {err}",
+                entry.path().display()
+            );
+        }
     }
 }
 
@@ -150,6 +201,7 @@ fn regenerate(script: &str, python: &str, builds_dir: &Path) -> Result<Scratch, 
     let runner =
         Build123dRunner::new(Path::new(python)).map_err(|err| format!("--python: {err}"))?;
     ensure_private_dir(builds_dir).map_err(|err| format!("build dir: {err}"))?;
+    sweep_stale(builds_dir);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());

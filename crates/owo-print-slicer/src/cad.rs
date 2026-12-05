@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -379,7 +380,8 @@ impl Build123dRunner {
     /// Runs `<python> -B <script> <out_dir>` with cwd and `TMPDIR` set to `out_dir` and only
     /// `HOME`, `LANG` and `LC_ALL` kept from the environment.
     ///
-    /// `script` must be a regular, non-symlink `.py` file without `..`; `out_dir` a
+    /// `script` must be a regular, non-symlink `.py` file without `..`, not group/world
+    /// writable, in a directory that is not world-writable; `out_dir` a
     /// non-symlink directory with no group/world write bits. Both are passed canonical, so
     /// neither can read as a Python option. Fails with `InvalidPath` / `InvalidArgument`
     /// before spawning, `Timeout`, or `ProcessFailed` with the bounded stderr tail.
@@ -390,6 +392,24 @@ impl Build123dRunner {
                 path: script.to_path_buf(),
                 reason: "build_script must be a .py file".to_owned(),
             });
+        }
+        // Anyone else who can rewrite the script, or plant a module beside it, runs code as us.
+        let dir = script
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        for (path, mask) in [(script, 0o022), (dir, 0o002)] {
+            let meta = fs::metadata(path).map_err(|err| SlicerError::InvalidPath {
+                path: path.to_path_buf(),
+                reason: format!("unable to stat: {err}"),
+            })?;
+            if meta.permissions().mode() & mask != 0 {
+                return Err(SlicerError::InvalidPath {
+                    path: path.to_path_buf(),
+                    reason: "build_script and its directory must not be writable by others"
+                        .to_owned(),
+                });
+            }
         }
         validate_existing_non_symlink_dir(out_dir, "build_out_dir", true)?;
         let canonical = |path: &Path| {

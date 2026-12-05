@@ -568,13 +568,31 @@ impl CliSlicerBackend {
         if let Some(tmp) = tmpdir_override {
             env.push(("TMPDIR", tmp.as_os_str().to_owned()));
         }
-        run_bounded(&self.binary.path, argv, &env, None, timeout)
+        run_bounded(&self.binary.path, argv, &env, None, timeout).map_err(|err| match err {
+            SlicerError::ProcessFailed {
+                exit_code,
+                signal,
+                stderr_tail,
+            } if is_aqua_session_abort(exit_code, signal, &stderr_tail) => {
+                SlicerError::AquaSessionUnavailable {
+                    exit_code,
+                    signal,
+                    stderr_tail,
+                    hint: "Run inside an active macOS Aqua GUI login session (not a headless SSH/launchd context without WindowServer access).".to_owned(),
+                }
+            }
+            other => other,
+        })
     }
 }
 
 /// Runs `program` with `argv` and exactly `env` (the parent env is cleared), stdin closed,
 /// in `cwd` when given; keeps the last `MAX_STDIO_CAPTURE_BYTES` of each stream and kills
 /// and reaps the child at `timeout`.
+///
+/// Fails with `Timeout` also when a grandchild still holds the output pipes at `timeout`.
+/// shortcut: such grandchildren are not killed (no process group, so Ctrl-C still reaches
+/// the child); add `process_group(0)` + `killpg` if a real build script ever needs it.
 pub(crate) fn run_bounded(
     program: &Path,
     argv: &[OsString],
@@ -627,6 +645,10 @@ pub(crate) fn run_bounded(
     });
 
     let poll_sleep = Duration::from_millis(CHILD_WAIT_POLL_INTERVAL_MS);
+    let timed_out = || SlicerError::Timeout {
+        timeout_secs: timeout.as_secs().max(1),
+        stderr_tail: String::from_utf8_lossy(&snapshot_tail(&stderr_buf)).into_owned(),
+    };
 
     let status = loop {
         match child_guard.child_mut().try_wait()? {
@@ -638,17 +660,19 @@ pub(crate) fn run_bounded(
                 if Instant::now() >= deadline {
                     child_guard.kill_and_reap();
                     // Snapshot captured stderr tail without blocking on leaked grandchild pipe FDs.
-                    let stderr_bytes = snapshot_tail(&stderr_buf);
-                    return Err(SlicerError::Timeout {
-                        timeout_secs: timeout.as_secs().max(1),
-                        stderr_tail: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-                    });
+                    return Err(timed_out());
                 }
                 thread::sleep(poll_sleep);
             }
         }
     };
 
+    while !(stdout_handle.is_finished() && stderr_handle.is_finished()) {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        thread::sleep(poll_sleep);
+    }
     let _ = stdout_handle.join();
     let _ = stderr_handle.join();
     let stdout_bytes = snapshot_tail(&stdout_buf);
@@ -658,19 +682,9 @@ pub(crate) fn run_bounded(
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     if !status.success() {
-        let exit_code = status.code();
-        let signal = status.signal();
-        if is_aqua_session_abort(exit_code, signal, &stderr) {
-            return Err(SlicerError::AquaSessionUnavailable {
-                exit_code,
-                signal,
-                stderr_tail: stderr,
-                hint: "Run inside an active macOS Aqua GUI login session (not a headless SSH/launchd context without WindowServer access).".to_owned(),
-            });
-        }
         return Err(SlicerError::ProcessFailed {
-            exit_code,
-            signal,
+            exit_code: status.code(),
+            signal: status.signal(),
             stderr_tail: stderr,
         });
     }
