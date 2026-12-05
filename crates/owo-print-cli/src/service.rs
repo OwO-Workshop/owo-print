@@ -102,7 +102,8 @@ pub struct PrintService {
     pub fleet: FleetConfig,
     /// Set when `print.toml` failed to load; reported by `health` as degraded.
     pub config_error: Option<String>,
-    /// One backend per printer, connected lazily on the first live call.
+    /// One backend per printer. MQTT connects lazily on the first telemetry read or approved
+    /// dispatch; FTPS and the camera open per call.
     pub backends: BTreeMap<PrinterId, Arc<dyn PrinterBackend>>,
     /// Last live call per printer; read by [`Self::disconnect_idle`].
     last_used: Mutex<BTreeMap<PrinterId, Instant>>,
@@ -377,7 +378,8 @@ impl PrintService {
         })
     }
 
-    /// Every fleet profile with its default flag, backend state, and last `gcode_state`.
+    /// Every fleet profile with its default flag, backend kind, whether a backend is registered,
+    /// and the last cached `gcode_state` (no connect).
     fn list_printers(&self) -> Value {
         let printers: Vec<Value> = self
             .fleet
