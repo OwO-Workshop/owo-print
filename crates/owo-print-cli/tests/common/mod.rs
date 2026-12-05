@@ -98,6 +98,8 @@ pub struct SimBackend {
     pub commands: Mutex<Vec<PrinterCommand>>,
     /// Count of upload attempts.
     pub uploads: AtomicUsize,
+    /// Plate each upload was validated for, in order.
+    pub upload_plates: Mutex<Vec<u32>>,
     /// JPEG bytes served as the single camera frame; empty means the camera is offline.
     pub frame: Vec<u8>,
     /// Report a wrong digest for the uploaded bytes, as if the file changed mid-transfer.
@@ -125,6 +127,7 @@ impl SimBackend {
             telemetry: tx,
             commands: Mutex::new(Vec::new()),
             uploads: AtomicUsize::new(0),
+            upload_plates: Mutex::new(Vec::new()),
             frame,
             corrupt_upload: AtomicBool::new(false),
             files: vec!["benchy.gcode.3mf".to_owned()],
@@ -192,9 +195,14 @@ impl PrinterBackend for SimBackend {
         &self,
         mut file: fs::File,
         target: UploadTarget,
+        plate_index: u32,
         _on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         self.uploads.fetch_add(1, Ordering::SeqCst);
+        self.upload_plates
+            .lock()
+            .map_err(|_| PrintError::ProtocolError("poisoned".to_owned()))?
+            .push(plate_index);
         while self.hold_upload.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -281,8 +289,15 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> BoxResult<PathBuf> {
 
 /// Smallest archive `inspect_3mf` accepts: one plate with heater targets in its header.
 pub fn sliced_archive(nozzle_c: u32) -> BoxResult<Vec<u8>> {
-    let slice_info = r#"<?xml version="1.0" encoding="UTF-8"?>
-<config><plate><metadata key="index" value="1"/></plate></config>"#;
+    sliced_archive_for_plate(1, nozzle_c)
+}
+
+/// [`sliced_archive`] whose only plate is `plate`.
+pub fn sliced_archive_for_plate(plate: u32, nozzle_c: u32) -> BoxResult<Vec<u8>> {
+    let slice_info = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<config><plate><metadata key="index" value="{plate}"/></plate></config>"#
+    );
     let gcode = format!(
         "; HEADER_BLOCK_START\n; nozzle_temperature = {nozzle_c}\n; bed_temperature = 60\nG28\n"
     );
@@ -291,7 +306,10 @@ pub fn sliced_archive(nozzle_c: u32) -> BoxResult<Vec<u8>> {
         let mut zip = ZipWriter::new(&mut cursor);
         zip.start_file("Metadata/slice_info.config", SimpleFileOptions::default())?;
         zip.write_all(slice_info.as_bytes())?;
-        zip.start_file("Metadata/plate_1.gcode", SimpleFileOptions::default())?;
+        zip.start_file(
+            format!("Metadata/plate_{plate}.gcode"),
+            SimpleFileOptions::default(),
+        )?;
         zip.write_all(gcode.as_bytes())?;
         zip.finish()?;
     }

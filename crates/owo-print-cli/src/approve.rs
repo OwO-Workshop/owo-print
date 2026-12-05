@@ -417,11 +417,11 @@ impl PrintService {
         Ok(snapshot)
     }
 
-    /// Uploads `snapshot` (the approval's verified copy of the card's upload), checks the
-    /// uploaded digest, then sends the commands in order.
+    /// Uploads `snapshot` (the approval's verified copy of the card's upload) for the plate
+    /// the card starts, checks the uploaded digest, then sends the commands in order.
     ///
     /// Holds `dispatch_lock` throughout. Fails without a backend, when a card with an upload
-    /// has no snapshot, when the upload or a command fails (naming how many commands were
+    /// has no snapshot or no print start, when the upload or a command fails (naming how many commands were
     /// sent), or when the uploaded digest differs, in which case no command is sent.
     fn dispatch_approved(
         &self,
@@ -450,8 +450,22 @@ impl PrintService {
             if let Some(upload) = &action.upload {
                 let snapshot = snapshot
                     .ok_or("no verified snapshot of the staged file; nothing was uploaded")?;
+                // Validate the plate this card starts, not plate 1.
+                let plate_index = action
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        PrinterCommand::StartProjectFile(req) => Some(req.plate_index),
+                        _ => None,
+                    })
+                    .ok_or("upload has no print start; nothing was uploaded")?;
                 let sent = backend
-                    .upload_3mf(snapshot, upload.target.clone(), Box::new(|_, _| {}))
+                    .upload_3mf(
+                        snapshot,
+                        upload.target.clone(),
+                        plate_index,
+                        Box::new(|_, _| {}),
+                    )
                     .await
                     .map_err(|err| err.to_string())?;
                 if sent.sha256_hex != upload.sha256_hex {

@@ -12,7 +12,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::{
-    BoxResult, SimBackend, TestDir, TestResult, fleet, service_with_sim, sliced_archive, write_file,
+    BoxResult, SimBackend, TestDir, TestResult, fleet, service_with_sim, sliced_archive,
+    sliced_archive_for_plate, write_file,
 };
 use owo_print_cli::catalog;
 use owo_print_cli::ipc::ToolCallResult;
@@ -114,6 +115,32 @@ fn approving_a_start_uploads_the_frozen_copy_then_starts_once() -> TestResult {
         );
     }
     assert_eq!(sim.mutations(), 2);
+    Ok(())
+}
+
+#[test]
+fn approving_a_plate_2_card_uploads_for_plate_2() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    // No plate 1 in this file, so the backend must be handed plate 2 to validate.
+    let source = write_file(
+        &dir.path().join("prints/plate2.gcode.3mf"),
+        &sliced_archive_for_plate(2, 220)?,
+    )?;
+    let id = stage(
+        &service,
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "file_path": source, "plate_index": 2 }),
+    )?;
+
+    let card = service.resolve_approval(id.as_str(), ApprovalDecision::Approve, false)?;
+    assert_eq!(card["status"], json!("approved"), "{card}");
+    assert_eq!(*sim.upload_plates.lock().map_err(|_| "poisoned")?, [2]);
+    let commands = sim.commands.lock().map_err(|_| "poisoned")?.clone();
+    assert!(matches!(
+        commands.as_slice(),
+        [PrinterCommand::StartProjectFile(req)] if req.plate_index == 2
+    ));
     Ok(())
 }
 

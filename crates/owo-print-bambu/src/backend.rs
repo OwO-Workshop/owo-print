@@ -17,7 +17,7 @@ use crate::camera::{
     BAMBU_LEGACY_CAMERA_PORT, BAMBU_RTSPS_PORT, BambuCameraConfig, BambuCameraStreamer,
     resolve_camera_protocol,
 };
-use crate::ftps::{BambuFtpsConfig, BambuFtpsUploader, DEFAULT_PLATE_INDEX};
+use crate::ftps::{BambuFtpsConfig, BambuFtpsUploader};
 use crate::mqtt::client::{BambuMqttClient, BambuMqttConfig};
 
 /// LAN-only Bambu Lab printer: telemetry and commands over MQTT, files over FTPS, frames from
@@ -132,10 +132,11 @@ impl PrinterBackend for BambuLanBackend {
         &self,
         file: std::fs::File,
         target: UploadTarget,
+        plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         self.ftps
-            .upload_open_3mf(file, target, DEFAULT_PLATE_INDEX, on_progress)
+            .upload_open_3mf(file, target, plate_index, on_progress)
             .await
     }
 

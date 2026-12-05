@@ -35,6 +35,7 @@ pub trait PrinterBackend: Send + Sync {
 
     /// Uploads exactly the bytes of `file`, an open `.gcode.3mf` (a plain `.gcode` on
     /// Klipper) read whole from byte 0, to the printer with byte progress reporting.
+    /// `plate_index` is the 1-based plate the card starts; Bambu checks the archive has it.
     ///
     /// Takes a handle, not a path, so the caller can verify the bytes it hands over and no
     /// reopen can swap them.
@@ -42,6 +43,7 @@ pub trait PrinterBackend: Send + Sync {
         &self,
         file: File,
         target: UploadTarget,
+        plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError>;
 
@@ -124,6 +126,7 @@ mod tests {
             &self,
             _file: File,
             target: UploadTarget,
+            _plate_index: u32,
             on_progress: ProgressCallback,
         ) -> Result<UploadedProjectFile, PrintError> {
             on_progress(512, 1024);
@@ -201,6 +204,7 @@ mod tests {
                     remote_filename: "benchy.gcode.3mf".to_owned(),
                     remote_dir: Some("cache".to_owned()),
                 },
+                1,
                 Box::new(move |sent, _total| {
                     last_sent_cb.store(sent, Ordering::SeqCst);
                 }),
