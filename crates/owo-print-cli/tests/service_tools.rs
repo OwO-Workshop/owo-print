@@ -698,7 +698,7 @@ fn registry_builds_one_lazy_backend_per_printer_including_klipper() -> TestResul
         .backends
         .get(&PrinterId::parse("klipper-bench")?)
         .ok_or("klipper backend registered")?;
-    // The Moonraker client validates the line itself (no socket); the old stub said NotImplemented.
+    // The Moonraker client refuses an empty line itself, before opening any socket.
     let empty_line = PrinterCommand::SendGcodeLine {
         gcode: String::new(),
         allow_while_running: true,
