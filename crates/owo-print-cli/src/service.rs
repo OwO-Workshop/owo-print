@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -647,23 +647,29 @@ impl PrintService {
         }))
     }
 
-    /// Freezes a private copy of the `.gcode.3mf`, validates it, and stages an upload+start card
-    /// with a bed snapshot.
+    /// Freezes a private copy of the `.gcode.3mf` (a plain `.gcode` on a `klipper-moonraker`
+    /// printer), validates it, and stages an upload+start card with a bed snapshot.
     ///
     /// The copy is deleted when validation rejects it; the source file is never touched.
     /// Checks no plate gate; callers do.
     pub(crate) fn upload_and_start(&self, args: StartArgs) -> ToolResult {
         let profile = self.printer(&args.printer_id)?;
+        let klipper = profile.backend == PrinterBackendKind::KlipperMoonraker;
         let source = self.input_file("file_path", &args.file_path)?;
         let file_name = source
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_owned();
-        artifact_name("file_path", &file_name)?;
+        let extension = if klipper { ".gcode" } else { ".gcode.3mf" };
+        named_file("file_path", &file_name, extension)?;
 
         let staged = self.copy_for_upload(&source, &file_name)?;
-        let validated = self.validate_upload(profile, &staged.local_path, &file_name, args);
+        let validated = if klipper {
+            klipper_start(profile, &staged.local_path, &file_name, &args)
+        } else {
+            self.validate_upload(profile, &staged.local_path, &file_name, args)
+        };
         let (request, summary) = match validated {
             Ok(ok) => ok,
             Err(err) => {
@@ -882,8 +888,8 @@ impl PrintService {
     /// `action`.
     ///
     /// Fails for an unknown printer, and stages nothing for a `klipper-moonraker` printer when
-    /// the card carries an upload or a command [`MoonrakerBackend::supports`] rejects (the
-    /// upload copy is deleted), so no card is approved only to fail at dispatch.
+    /// the card carries a command [`MoonrakerBackend::supports`] rejects (any upload copy is
+    /// deleted), so no card is approved only to fail at dispatch.
     ///
     /// A required snapshot that fails on a start or resume stages nothing under
     /// `[safety].require_live_bed_frame` (the start's frozen copy is deleted); otherwise the
@@ -892,7 +898,7 @@ impl PrintService {
     pub(crate) fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
         let profile = self.printer(action.printer_id.as_str())?;
         if profile.backend == PrinterBackendKind::KlipperMoonraker
-            && (action.upload.is_some() || !action.commands.iter().all(MoonrakerBackend::supports))
+            && !action.commands.iter().all(MoonrakerBackend::supports)
         {
             if let Some(upload) = &action.upload
                 && let Err(rm) = fs::remove_file(&upload.local_path)
@@ -900,8 +906,7 @@ impl PrintService {
                 eprintln!("owo-printd: could not remove refused upload copy: {rm}");
             }
             return Err(format!(
-                "{} is not supported on klipper-moonraker printers yet \
-                 (OwO-Workshop/owo-print#81); nothing was staged",
+                "{} is not supported on klipper-moonraker printers; nothing was staged",
                 action.tool
             ));
         }
@@ -1042,11 +1047,136 @@ pub(crate) fn action(
     }
 }
 
+/// The start request and card summary for a `klipper-moonraker` printer, after checking the
+/// staged `.gcode`'s heater targets against the model's caps (see [`gcode_heater_targets`]).
+///
+/// A plain `.gcode` has one plate and Moonraker has no AMS, timelapse or leveling switch, so
+/// asking for any of them is refused rather than silently dropped.
+fn klipper_start(
+    profile: &PrinterProfile,
+    staged: &Path,
+    file: &str,
+    args: &StartArgs,
+) -> Result<(ProjectFileRequest, String), String> {
+    let bambu_only = args.plate_index.is_some_and(|p| p != 1)
+        || args.ams_mapping.is_some()
+        || [args.use_ams, args.timelapse, args.bed_leveling].contains(&Some(true));
+    if bambu_only {
+        return Err(
+            "klipper-moonraker printers print a plain .gcode: plate_index must be 1, and \
+             ams_mapping, use_ams, timelapse and bed_leveling are not supported"
+                .to_owned(),
+        );
+    }
+    let request = ProjectFileRequest {
+        file: file.to_owned(),
+        plate_index: 1,
+        use_ams: false,
+        ams_mapping: None,
+        bed_leveling: false,
+        flow_calibration: false,
+        vibration_calibration: false,
+        layer_inspect: false,
+        timelapse: false,
+    };
+    let (nozzle, bed) = gcode_heater_targets(staged, &TempCaps::for_model(&profile.model))?;
+    let summary = format!(
+        "Upload {file} and start it on {} (Klipper; max targets nozzle {nozzle} C, bed {bed} C)",
+        profile.id
+    );
+    Ok((request, summary))
+}
+
+/// The highest nozzle and bed targets a `.gcode` sets, each checked against `caps`.
+///
+/// Reads `M104`/`M109` (nozzle), `M140`/`M190` (bed) `S`/`R` values, `SET_HEATER_TEMPERATURE`
+/// targets (any heater other than `extruder*` or `heater_bed` is held to the chamber cap), and
+/// the usual `BED`/`EXTRUDER`/`HOTEND`/`NOZZLE` (`_TEMP`) parameters of a `PRINT_START` /
+/// `START_PRINT` macro call. Comments after `;` are ignored. Fails on an over-cap or non-numeric target, or a read
+/// error. Targets set inside printer-side macros are Klipper's own `max_temp` to enforce.
+fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), String> {
+    let file = fs::File::open(path).map_err(|err| format!("staged .gcode unreadable: {err}"))?;
+    let (mut nozzle, mut bed) = (0u16, 0u16);
+    for line in io::BufReader::new(file).split(b'\n') {
+        let line = line.map_err(|err| format!("staged .gcode unreadable: {err}"))?;
+        let text = String::from_utf8_lossy(&line);
+        let code = text
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let mut words = code.split_whitespace();
+        let Some(command) = words.next() else {
+            continue;
+        };
+        let macro_call = matches!(command, "PRINT_START" | "START_PRINT");
+        let mut heater = String::new();
+        for word in words {
+            let (key, value) = match word.split_once('=') {
+                Some((key, value)) => (key, value),
+                None => word.split_at(word.len().min(1)),
+            };
+            if key == "HEATER" {
+                heater = value.to_owned();
+                continue;
+            }
+            let kind = match (command, key) {
+                ("M104" | "M109", "S" | "R") => "nozzle",
+                ("M140" | "M190", "S" | "R") => "bed",
+                ("SET_HEATER_TEMPERATURE", "TARGET") => match heater.as_str() {
+                    "HEATER_BED" => "bed",
+                    h if h.starts_with("EXTRUDER") => "nozzle",
+                    _ => "chamber",
+                },
+                _ if macro_call && ["BED", "BED_TEMP", "BED_TEMPERATURE"].contains(&key) => "bed",
+                _ if macro_call
+                    && [
+                        "EXTRUDER",
+                        "EXTRUDER_TEMP",
+                        "EXTRUDER_TEMPERATURE",
+                        "HOTEND",
+                        "HOTEND_TEMP",
+                        "NOZZLE",
+                        "NOZZLE_TEMP",
+                    ]
+                    .contains(&key) =>
+                {
+                    "nozzle"
+                }
+                _ => continue,
+            };
+            let target: f64 = value.parse().map_err(|_| {
+                format!(
+                    "staged .gcode has a non-numeric {kind} target in '{}'",
+                    text.trim()
+                )
+            })?;
+            let checked = match kind {
+                "nozzle" => caps.validate_nozzle(target.ceil()),
+                "bed" => caps.validate_bed(target.ceil()),
+                _ => caps.validate_chamber(target.ceil()),
+            }
+            .map_err(|err| format!("staged .gcode: {err}"))?;
+            match kind {
+                "nozzle" => nozzle = nozzle.max(checked),
+                "bed" => bed = bed.max(checked),
+                _ => {}
+            }
+        }
+    }
+    Ok((nozzle, bed))
+}
+
 /// Requires a `.gcode.3mf` name of `[A-Za-z0-9._-]`, not hidden, at most 128 bytes.
 pub(crate) fn artifact_name(field: &str, name: &str) -> Result<(), String> {
+    named_file(field, name, ".gcode.3mf")
+}
+
+/// Requires a name ending in `extension`, of `[A-Za-z0-9._-]`, not hidden, at most 128 bytes.
+fn named_file(field: &str, name: &str, extension: &str) -> Result<(), String> {
     let ok = name.len() <= MAX_ARTIFACT_NAME_BYTES
-        && name.len() > ".gcode.3mf".len()
-        && name.ends_with(".gcode.3mf")
+        && name.len() > extension.len()
+        && name.ends_with(extension)
         && !name.starts_with('.')
         && name
             .bytes()
@@ -1055,7 +1185,7 @@ pub(crate) fn artifact_name(field: &str, name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{field} must name a .gcode.3mf file using only [A-Za-z0-9._-] (max {MAX_ARTIFACT_NAME_BYTES} bytes)"
+            "{field} must name a {extension} file using only [A-Za-z0-9._-] (max {MAX_ARTIFACT_NAME_BYTES} bytes)"
         ))
     }
 }
@@ -1251,7 +1381,7 @@ struct SlotArg {
 pub(crate) struct StartArgs {
     /// Fleet profile id.
     printer_id: String,
-    /// Absolute `.gcode.3mf` path inside the home root.
+    /// Absolute `.gcode.3mf` path inside the home root; a plain `.gcode` for Klipper.
     file_path: String,
     /// Plate to print; defaults to 1.
     plate_index: Option<u32>,

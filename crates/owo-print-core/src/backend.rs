@@ -33,7 +33,8 @@ pub trait PrinterBackend: Send + Sync {
     /// Dispatches a typed command to the printer.
     async fn send_command(&self, cmd: PrinterCommand) -> Result<(), PrintError>;
 
-    /// Uploads a local `.gcode.3mf` file to the printer with byte progress reporting.
+    /// Uploads a local `.gcode.3mf` (a plain `.gcode` on Klipper) to the printer with byte
+    /// progress reporting.
     async fn upload_3mf(
         &self,
         local_path: &Path,
@@ -44,7 +45,8 @@ pub trait PrinterBackend: Send + Sync {
     /// Starts streaming local camera frames over a bounded channel.
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError>;
 
-    /// Names of printable `.3mf` / `.gcode.3mf` files on printer storage, sorted.
+    /// Names of printable `.3mf` / `.gcode.3mf` (Klipper: `.gcode`) files on printer storage,
+    /// sorted.
     ///
     /// Defaults to an error so backends without file storage need not implement it.
     async fn list_files(&self) -> Result<Vec<String>, PrintError> {

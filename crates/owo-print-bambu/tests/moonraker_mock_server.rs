@@ -5,13 +5,16 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use owo_print_bambu::{MOONRAKER_TLS_PORT, MoonrakerBackend, lan_crypto_provider, sha256_hex};
 use owo_print_core::{
     AccessCode, CredentialStore, FleetConfig, GcodeState, InMemoryCredentialStore, LanGuard,
-    LanSocketAddr, PrintError, PrinterBackend, PrinterBackendKind, PrinterCommand, UploadTarget,
+    LanSocketAddr, PrintError, PrinterBackend, PrinterBackendKind, PrinterCommand,
+    ProjectFileRequest, UploadTarget,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -37,11 +40,14 @@ struct Seen {
     path: String,
     /// `X-Api-Key` header value; `None` when the client sent no key.
     api_key: Option<String>,
-    /// Parsed JSON body; `None` for an empty body.
+    /// Parsed JSON body; `None` for an empty or non-JSON body.
     body: Option<Value>,
+    /// Raw body bytes, for multipart uploads.
+    raw: Vec<u8>,
 }
 
-/// Loopback HTTPS Moonraker: answers the objects query with `status` and anything else with
+/// Loopback HTTPS Moonraker: answers the objects query with `status`, an upload with
+/// Moonraker's unwrapped `201` body, a `gcodes` listing, and anything else with
 /// `{"result":"ok"}`, recording every request.
 struct MockMoonraker {
     /// Loopback address, admitted only by the test-loopback guard.
@@ -101,18 +107,43 @@ impl MockMoonraker {
                     let Some(req) = read_request(&mut tls).await else {
                         return;
                     };
-                    let result = if req.path.starts_with("/printer/objects/query") {
+                    let (code, body) = if req.path.starts_with("/printer/objects/query") {
                         let status = status.lock().map(|s| s.clone()).unwrap_or(Value::Null);
-                        json!({ "eventtime": 1.0, "status": status })
+                        (
+                            "200 OK",
+                            json!({ "result": { "eventtime": 1.0, "status": status } }),
+                        )
+                    } else if req.path == "/server/files/upload" {
+                        let name = multipart_filename(&req.raw).unwrap_or_default();
+                        // One name the mock files elsewhere, to prove the reply is checked.
+                        let name = if name == "misfiled.gcode" {
+                            "other.gcode".to_owned()
+                        } else {
+                            name
+                        };
+                        (
+                            "201 Created",
+                            json!({
+                                "item": { "path": name, "root": "gcodes" },
+                                "print_started": false,
+                                "action": "create_file"
+                            }),
+                        )
+                    } else if req.path == "/server/files/list?root=gcodes" {
+                        let files = json!([
+                            { "path": "zeta.gcode", "size": 10 },
+                            { "path": "benchy.gcode", "size": 20 }
+                        ]);
+                        ("200 OK", json!({ "result": files }))
                     } else {
-                        json!("ok")
+                        ("200 OK", json!({ "result": "ok" }))
                     };
                     if let Ok(mut guard) = seen.lock() {
                         guard.push(req);
                     }
-                    let body = json!({ "result": result }).to_string();
+                    let body = body.to_string();
                     let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = tls.write_all(reply.as_bytes()).await;
@@ -168,19 +199,33 @@ async fn read_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option
         if buf.len() < end + 4 + length {
             continue;
         }
-        let raw = &buf[end + 4..end + 4 + length];
-        let body = if raw.is_empty() {
-            None
-        } else {
-            Some(serde_json::from_slice(raw).ok()?)
-        };
+        let raw = buf[end + 4..end + 4 + length].to_vec();
+        let body = serde_json::from_slice(&raw).ok();
         return Some(Seen {
             method,
             path,
             api_key,
             body,
+            raw,
         });
     }
+}
+
+/// The `filename="..."` of the multipart file part, if any.
+fn multipart_filename(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let start = text.find("filename=\"")? + "filename=\"".len();
+    let len = text[start..].find('"')?;
+    Some(text[start..start + len].to_owned())
+}
+
+/// The value of multipart form field `name`, if any.
+fn multipart_field(raw: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let marker = format!("name=\"{name}\"\r\n\r\n");
+    let start = text.find(&marker)? + marker.len();
+    let len = text[start..].find("\r\n")?;
+    Some(text[start..start + len].to_owned())
 }
 
 /// A ready Klipper mid-print: 42.6 % through `benchy.gcode`, layer 12/150, bed and nozzle hot.
@@ -382,19 +427,6 @@ async fn commands_hit_moonraker_endpoints_and_unsupported_ones_fail_closed()
             .send_command(PrinterCommand::SetChamberTemp { target_c: 40 })
             .await
     ));
-    assert!(not_impl(
-        client
-            .upload_3mf(
-                std::path::Path::new("benchy.gcode.3mf"),
-                UploadTarget {
-                    remote_filename: "benchy.gcode.3mf".to_owned(),
-                    remote_dir: None,
-                },
-                Box::new(|_, _| {}),
-            )
-            .await
-            .map(|_| ())
-    ));
     assert!(not_impl(client.start_camera_stream().await.map(|_| ())));
     assert_eq!(mock.seen().len(), before, "refused commands send nothing");
     client.disconnect().await?;
@@ -446,5 +478,248 @@ fn from_profile_uses_the_tls_port_and_refuses_other_backends() -> Result<(), Pri
         MoonrakerBackend::from_profile(&profile, Arc::new(InMemoryCredentialStore::new())),
         Err(PrintError::ConfigError(_))
     ));
+    Ok(())
+}
+
+/// A scratch dir under the target dir, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// A fresh, empty dir unique to `name` and this process.
+    fn new(name: &str) -> Result<Self, PrintError> {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("moonraker-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    /// Writes `bytes` to `name` inside the dir and returns its path.
+    fn file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, PrintError> {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes)?;
+        Ok(path)
+    }
+}
+
+/// Best effort: a leftover dir under the target dir is harmless and Drop cannot report.
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An upload target named `name` in the default `gcodes` root.
+fn target(name: &str) -> UploadTarget {
+    UploadTarget {
+        remote_filename: name.to_owned(),
+        remote_dir: None,
+    }
+}
+
+/// A plain start request for `file`, as staging builds it for a Klipper printer.
+fn start(file: &str) -> ProjectFileRequest {
+    ProjectFileRequest {
+        file: file.to_owned(),
+        plate_index: 1,
+        use_ams: false,
+        ams_mapping: None,
+        bed_leveling: false,
+        flow_calibration: false,
+        vibration_calibration: false,
+        layer_inspect: false,
+        timelapse: false,
+    }
+}
+
+#[tokio::test]
+async fn upload_streams_multipart_gcode_with_its_checksum_then_start_prints_it()
+-> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let store = Arc::new(InMemoryCredentialStore::new());
+    store.set_access_code(ACCOUNT, &AccessCode::parse(API_KEY)?)?;
+    let client = backend(&mock, Some(&mock.cert_sha256_hex), store)?;
+    let scratch = Scratch::new("upload")?;
+    let gcode = b"; sliced by OrcaSlicer\nG28\nG1 X10 Y10 F3000\n".repeat(3000);
+    let local = scratch.file("frozen-benchy.gcode", &gcode)?;
+    let progress = Arc::new(AtomicU64::new(0));
+    let seen_progress = Arc::clone(&progress);
+
+    let uploaded = client
+        .upload_3mf(
+            &local,
+            target("benchy.gcode"),
+            Box::new(move |sent, total| {
+                assert!(sent <= total);
+                seen_progress.store(sent, Ordering::SeqCst);
+            }),
+        )
+        .await?;
+    let digest = sha256_hex(&gcode);
+    assert_eq!(uploaded.sha256_hex, digest);
+    assert_eq!(uploaded.bytes_written, gcode.len() as u64);
+    assert_eq!(uploaded.remote_path, "benchy.gcode");
+    assert_eq!(progress.load(Ordering::SeqCst), gcode.len() as u64);
+
+    client
+        .send_command(PrinterCommand::StartProjectFile(start("benchy.gcode")))
+        .await?;
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let upload = &seen[0];
+    assert_eq!(
+        (upload.method.as_str(), upload.path.as_str()),
+        ("POST", "/server/files/upload")
+    );
+    assert_eq!(upload.api_key.as_deref(), Some(API_KEY));
+    assert_eq!(
+        multipart_field(&upload.raw, "root").as_deref(),
+        Some("gcodes")
+    );
+    assert_eq!(multipart_field(&upload.raw, "checksum"), Some(digest));
+    assert_eq!(
+        multipart_filename(&upload.raw).as_deref(),
+        Some("benchy.gcode")
+    );
+    assert!(
+        upload
+            .raw
+            .windows(gcode.len())
+            .any(|w| w == gcode.as_slice()),
+        "the file bytes travel unchanged"
+    );
+    assert!(
+        upload.raw.ends_with(b"--\r\n"),
+        "the closing boundary ends the body"
+    );
+    assert_eq!(
+        (seen[1].method.as_str(), seen[1].path.as_str()),
+        ("POST", "/printer/print/start?filename=benchy.gcode")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsafe_uploads_and_starts_send_nothing() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(
+        &mock,
+        Some(&mock.cert_sha256_hex),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    let scratch = Scratch::new("refused")?;
+    let local = scratch.file("frozen.gcode", b"G28\n")?;
+    let link = scratch.0.join("link.gcode");
+    std::os::unix::fs::symlink(&local, &link)?;
+
+    let mut refused: Vec<(PathBuf, UploadTarget)> = [
+        "../escape.gcode",
+        "sub/dir.gcode",
+        ".hidden.gcode",
+        "benchy.gcode.3mf",
+        "benchy.gco",
+        "bad name.gcode",
+        "",
+    ]
+    .into_iter()
+    .map(|name| (local.clone(), target(name)))
+    .collect();
+    refused.push((
+        local.clone(),
+        UploadTarget {
+            remote_filename: "benchy.gcode".to_owned(),
+            remote_dir: Some("cache".to_owned()),
+        },
+    ));
+    refused.push((link, target("benchy.gcode")));
+    refused.push((scratch.0.clone(), target("benchy.gcode")));
+    refused.push((scratch.0.join("missing.gcode"), target("benchy.gcode")));
+    for (path, target) in refused {
+        let result = client
+            .upload_3mf(&path, target.clone(), Box::new(|_, _| {}))
+            .await;
+        assert!(result.is_err(), "{path:?} {target:?} was uploaded");
+    }
+
+    let mut mapped = start("benchy.gcode");
+    mapped.use_ams = true;
+    for req in [start("../benchy.gcode"), start("benchy.gcode.3mf"), mapped] {
+        assert!(
+            client
+                .send_command(PrinterCommand::StartProjectFile(req.clone()))
+                .await
+                .is_err(),
+            "{req:?} was started"
+        );
+    }
+    assert!(mock.seen().is_empty(), "refused calls reach no socket");
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_files_returns_sorted_gcodes() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(
+        &mock,
+        Some(&mock.cert_sha256_hex),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    assert_eq!(client.list_files().await?, ["benchy.gcode", "zeta.gcode"]);
+    assert_eq!(mock.seen()[0].method, "GET");
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_over_a_mismatched_pin_sends_no_bytes() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(
+        &mock,
+        Some(&"ab".repeat(32)),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    let scratch = Scratch::new("pin")?;
+    let local = scratch.file("frozen.gcode", b"G28\n")?;
+    let err = client
+        .upload_3mf(&local, target("benchy.gcode"), Box::new(|_, _| {}))
+        .await
+        .err();
+    assert!(
+        matches!(err, Some(PrintError::TlsPinMismatch { .. })),
+        "{err:?}"
+    );
+    assert!(mock.seen().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_upload_stored_under_another_name_or_an_oversize_file_fails() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(
+        &mock,
+        Some(&mock.cert_sha256_hex),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    let scratch = Scratch::new("reply")?;
+    let local = scratch.file("frozen.gcode", b"G28\n")?;
+    let misfiled = client
+        .upload_3mf(&local, target("misfiled.gcode"), Box::new(|_, _| {}))
+        .await;
+    assert!(misfiled.is_err(), "{misfiled:?}");
+
+    let before = mock.seen().len();
+    let huge = scratch.file("huge.gcode", b"")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&huge)?
+        .set_len(512 * 1024 * 1024 + 1)?;
+    let oversize = client
+        .upload_3mf(&huge, target("huge.gcode"), Box::new(|_, _| {}))
+        .await;
+    assert!(oversize.is_err(), "{oversize:?}");
+    assert_eq!(
+        mock.seen().len(),
+        before,
+        "an oversize file opens no socket"
+    );
     Ok(())
 }
