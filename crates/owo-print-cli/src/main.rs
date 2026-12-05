@@ -108,6 +108,9 @@ fn run_mcp() -> ExitCode {
 }
 
 /// Runs a socket subcommand (`queue`, `cad-to-plate`) against `owo-printd`.
+///
+/// `run` gets the configured [`Paths`] and a call fn that opens one RPC connection per tool
+/// call with `timeout`; its text goes to stdout (exit 0), any error to stderr (exit 1).
 fn run_socket_cmd(
     run: impl FnOnce(&Paths, &mut CallFn<'_>) -> Result<String, String>,
     timeout: Duration,

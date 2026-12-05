@@ -319,56 +319,67 @@ impl ArgvBuilder {
         }
     }
 
+    /// Sets `--datadir` (validated at `build`).
     pub fn data_dir(mut self, dir: PathBuf) -> Self {
         self.data_dir = Some(dir);
         self
     }
 
+    /// Replaces the machine/process presets joined into `--load-settings` (no `;` allowed in a path).
     pub fn load_settings(mut self, files: Vec<PathBuf>) -> Self {
         self.settings_files = files;
         self
     }
 
+    /// Replaces the filament presets joined into `--load-filaments` (no `;` allowed in a path).
     pub fn load_filaments(mut self, files: Vec<PathBuf>) -> Self {
         self.filament_files = files;
         self
     }
 
+    /// Replaces the filament ids joined into `--load-filament-ids`.
     pub fn load_filament_ids(mut self, ids: Vec<String>) -> Self {
         self.filament_ids = ids;
         self
     }
 
+    /// Sets `--curr-bed-type`.
     pub fn curr_bed_type(mut self, bed_type: BedType) -> Self {
         self.bed_type = Some(bed_type);
         self
     }
 
+    /// Emits `--orient 1` or `--orient 0`; unset leaves the slicer default.
     pub fn orient(mut self, enabled: bool) -> Self {
         self.orient = Some(enabled);
         self
     }
 
+    /// Emits `--arrange 1` or `--arrange 0`; unset leaves the slicer default.
     pub fn arrange(mut self, enabled: bool) -> Self {
         self.arrange = Some(enabled);
         self
     }
 
+    /// Emits `--ensure-on-bed` when `true`.
     pub fn ensure_on_bed(mut self, enabled: bool) -> Self {
         self.ensure_on_bed = enabled;
         self
     }
 
+    /// Emits `--allow-newer-file` when `true`.
     pub fn allow_newer_file(mut self, enabled: bool) -> Self {
         self.allow_newer_file = enabled;
         self
     }
 
+    /// Sets the `--outputdir` staging dir; slice actions fail at `build` without one.
     pub fn output_dir(mut self, dir: PathBuf) -> Self {
         self.output_dir = Some(dir);
         self
     }
 
+    /// Replaces the model paths placed after `--`; slice actions need at least one.
     pub fn input_models(mut self, models: Vec<PathBuf>) -> Self {
         self.input_models = models;
         self
@@ -838,6 +849,7 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
+    /// Arms the guard over a freshly spawned `child`.
     fn new(child: Child) -> Self {
         Self {
             child,
@@ -845,10 +857,12 @@ impl ChildGuard {
         }
     }
 
+    /// The guarded child, for `try_wait` and pipe takes.
     fn child_mut(&mut self) -> &mut Child {
         &mut self.child
     }
 
+    /// Marks the child reaped after `try_wait` saw it exit, so drop does not kill it.
     fn disarm(&mut self) {
         self.reaped = true;
     }
@@ -1190,6 +1204,7 @@ impl StagingDir {
         )))
     }
 
+    /// The created staging dir.
     fn path(&self) -> &Path {
         &self.path
     }
