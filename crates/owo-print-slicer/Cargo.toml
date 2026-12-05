@@ -16,6 +16,7 @@ default = []
 sim = []
 
 [dependencies]
+libc.workspace = true
 md-5.workspace = true
 owo-print-core.workspace = true
 quick-xml.workspace = true

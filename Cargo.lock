@@ -547,6 +547,7 @@ dependencies = [
 name = "owo-print-slicer"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "md-5",
  "owo-print-core",
  "owo-print-slicer",
