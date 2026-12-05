@@ -93,7 +93,8 @@ pub struct PrinterProfile {
     pub mqtt_port: u16,
     /// Implicit FTPS port; `990` unless the profile overrides it.
     pub ftps_port: u16,
-    /// Explicit camera port; `None` uses the model's transport default (`:322` or `:6000`).
+    /// Explicit camera port; `None` uses the model's transport default (`:322` or `:6000`),
+    /// or `:443` (the webcam's TLS front) on a `klipper-moonraker` printer.
     pub camera_port: Option<u16>,
     /// Pinned 64-hex SHA-256 of the printer's TLS leaf cert; `None` means trust on first use.
     pub tls_cert_sha256: Option<String>,

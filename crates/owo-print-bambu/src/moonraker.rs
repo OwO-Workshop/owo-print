@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `MoonrakerBackend`: LAN-only Klipper printer behind Moonraker's HTTPS API (`ssl_port`,
-//! default `:7130`): telemetry, commands, `.gcode` upload, print start and file listing. TLS
-//! only, pinned by `PinnedLanCertVerifier`; plain HTTP is never spoken, because the security
-//! policy requires TLS for every printer connection.
+//! default `:7130`): telemetry, commands, `.gcode` upload, print start, file listing and the
+//! webcam's JPEG snapshots (its TLS front on the printer, same pin). TLS only, pinned by
+//! `PinnedLanCertVerifier`; plain HTTP is never spoken, because the security policy requires
+//! TLS for every printer connection.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -14,10 +15,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use owo_print_core::{
-    AccessCode, CameraFrameStream, CredentialStore, GcodeState, LanGuard, LanSocketAddr,
-    MAX_GCODE_LINE_BYTES, NozzleState, PrintError, PrinterBackend, PrinterBackendKind,
-    PrinterCommand, PrinterProfile, PrinterTelemetry, ProgressCallback, UploadTarget,
-    UploadedProjectFile,
+    AccessCode, CameraFrame, CameraFrameFormat, CameraFrameStream, CredentialStore, GcodeState,
+    LanGuard, LanSocketAddr, MAX_GCODE_LINE_BYTES, NozzleState, PrintError, PrinterBackend,
+    PrinterBackendKind, PrinterCommand, PrinterProfile, PrinterTelemetry, ProgressCallback,
+    UploadTarget, UploadedProjectFile,
 };
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
@@ -25,12 +26,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::camera::{current_timestamp_ms, validate_jpeg_frame};
 use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config, lan_crypto_provider};
 use crate::transport::{encode_hex_lower, map_tls_error};
 
@@ -52,6 +54,24 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a command may run before Moonraker answers: it replies only once Klipper has
 /// finished the script, and homing or heat-and-wait takes minutes.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The webcam's TLS front when the profile sets no `camera_port`: nginx's `listen 443 ssl`.
+const WEBCAM_TLS_PORT: u16 = 443;
+
+/// Largest webcam snapshot accepted, headers included: the schema's `camera_frame_max_bytes`
+/// ceiling (8 MiB), so the daemon's own, smaller cap is what normally applies.
+const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bound on opening the camera (webcam lookup plus first snapshot): under the camera worker's
+/// 8 s open wait, so its caller sees this error and hint rather than a bare timeout.
+const CAMERA_OPEN_TIMEOUT: Duration = Duration::from_secs(7);
+
+/// Gap between webcam snapshots while the camera worker keeps the stream open.
+const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Where every camera refusal points: plain-HTTP webcams are refused, not worked around.
+const WEBCAM_TLS_HINT: &str = "Klipper webcams must be served over TLS by the printer itself, \
+     with Moonraker's certificate; see README \"Klipper camera over TLS\"";
 
 /// How often the background task refreshes telemetry while connected.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -76,6 +96,8 @@ pub struct MoonrakerBackend {
 struct Inner {
     /// Moonraker's TLS address, already through `LanGuard`.
     addr: LanSocketAddr,
+    /// Port of the webcam's TLS front on the same IP, for a relative snapshot URL.
+    camera_port: u16,
     /// Credential-store key for the API key: `keychain_account`, else the serial.
     account: String,
     /// Where the optional API key lives (Keychain in production).
@@ -99,10 +121,12 @@ impl fmt::Debug for MoonrakerBackend {
 }
 
 impl MoonrakerBackend {
-    /// A backend for Moonraker at `addr`, pinned to `pin_sha256_hex` or TOFU when `None`.
-    /// Opens no connection. Fails with `ConfigError` for a malformed pin.
+    /// A backend for Moonraker at `addr`, pinned to `pin_sha256_hex` or TOFU when `None`, with
+    /// its webcam's TLS front on `camera_port` of the same IP. Opens no connection. Fails with
+    /// `ConfigError` for a malformed pin.
     pub fn new(
         addr: LanSocketAddr,
+        camera_port: u16,
         account: String,
         pin_sha256_hex: Option<&str>,
         credentials: Arc<dyn CredentialStore>,
@@ -112,6 +136,7 @@ impl MoonrakerBackend {
         Ok(Self {
             inner: Arc::new(Inner {
                 addr,
+                camera_port,
                 account,
                 credentials,
                 verifier,
@@ -123,7 +148,8 @@ impl MoonrakerBackend {
     }
 
     /// Builds the backend for a `klipper-moonraker` profile on `MOONRAKER_TLS_PORT`, the
-    /// address re-checked by `LanGuard::strict()`. Fails with `ConfigError` for other kinds.
+    /// address re-checked by `LanGuard::strict()`, with the webcam on `camera_port` (default
+    /// [`WEBCAM_TLS_PORT`]). Fails with `ConfigError` for other kinds.
     pub fn from_profile(
         profile: &PrinterProfile,
         credentials: Arc<dyn CredentialStore>,
@@ -141,6 +167,7 @@ impl MoonrakerBackend {
             .unwrap_or_else(|| profile.serial.clone());
         Self::new(
             addr,
+            profile.camera_port.unwrap_or(WEBCAM_TLS_PORT),
             account,
             profile.tls_cert_sha256.as_deref(),
             credentials,
@@ -389,6 +416,171 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// The first enabled webcam's snapshot address and path from `/server/webcams/list` (a
+    /// webcam without an `enabled` field counts as enabled, as in Moonraker).
+    ///
+    /// A path (`/webcam/?action=snapshot`) is served on `camera_port`; an `https://` URL only
+    /// on this printer's own IP. Fails closed on `http://` or any other scheme, a foreign or
+    /// DNS host, userinfo, a bad port or path, or no enabled webcam.
+    async fn webcam(&self) -> Result<(LanSocketAddr, String), PrintError> {
+        let key = self.key()?;
+        let list = self
+            .request(
+                key.as_ref(),
+                "GET",
+                "/server/webcams/list",
+                None,
+                IO_TIMEOUT,
+            )
+            .await?;
+        let refuse = |why: String| PrintError::ProtocolError(format!("{why}; {WEBCAM_TLS_HINT}"));
+        let url = list["webcams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|cam| cam["enabled"].as_bool() != Some(false))
+            .find_map(|cam| cam["snapshot_url"].as_str().filter(|u| !u.is_empty()))
+            .ok_or_else(|| {
+                refuse("Moonraker lists no enabled webcam with a snapshot_url".into())
+            })?;
+        // The URL comes from the printer: quoted and cut, so it can't smuggle control or bidi
+        // characters into errors, cards and logs.
+        let shown = format!("{:?}", url.chars().take(200).collect::<String>());
+        let url = url.split('#').next().unwrap_or_default();
+        let scheme_end = url.find("://").map(|at| at + 3);
+        let (port, path) = match scheme_end {
+            None if url.starts_with('/') && !url.starts_with("//") => {
+                (self.camera_port, url.to_owned())
+            }
+            Some(end) if url[..end].eq_ignore_ascii_case("https://") => {
+                let rest = &url[end..];
+                let (authority, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
+                if authority.contains('@') {
+                    return Err(refuse(format!("webcam URL {shown} carries credentials")));
+                }
+                let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+                let port =
+                    match port {
+                        "" => WEBCAM_TLS_PORT,
+                        digits if digits.bytes().all(|b| b.is_ascii_digit()) => digits
+                            .parse::<u16>()
+                            .map_err(|_| refuse(format!("bad webcam port in {shown}")))?,
+                        _ => return Err(refuse(format!("bad webcam port in {shown}"))),
+                    };
+                if host.parse::<std::net::Ipv4Addr>().ok() != Some(self.addr.ip().addr()) {
+                    return Err(refuse(format!(
+                        "webcam URL {shown} is not on the printer's own IP {}",
+                        self.addr.ip().addr()
+                    )));
+                }
+                (port, path.to_owned())
+            }
+            Some(_) => {
+                return Err(refuse(format!(
+                    "webcam URL {shown} is not TLS (plain HTTP and other schemes are refused)"
+                )));
+            }
+            None => {
+                return Err(refuse(format!(
+                    "webcam URL {shown} is neither an absolute path nor an https:// URL"
+                )));
+            }
+        };
+        if path.len() > 1024 || !path.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(refuse(format!("bad webcam path in {shown}")));
+        }
+        Ok((self.addr.with_port(port)?, path))
+    }
+
+    /// One JPEG snapshot over pinned TLS: `GET path` as HTTP/1.0 (so never chunked), read
+    /// until its `Content-Length` is in or the front closes, at most [`MAX_SNAPSHOT_BYTES`].
+    /// Sends no API key: that is Moonraker's alone.
+    ///
+    /// Fails with `ProtocolError` when nothing speaks TLS there, when its certificate differs
+    /// from Moonraker's pin, on a timeout, a non-200 answer, an oversize body, an unframed
+    /// body cut without TLS `close_notify`, or a body that is not one complete JPEG.
+    async fn snapshot(&self, at: LanSocketAddr, path: &str) -> Result<CameraFrame, PrintError> {
+        let fail = |what: String| {
+            PrintError::ProtocolError(format!("webcam at {at}: {what}; {WEBCAM_TLS_HINT}"))
+        };
+        let fetch = async {
+            let tcp = TcpStream::connect(at.to_socket_addr())
+                .await
+                .map_err(|err| fail(format!("no TLS listener ({err})")))?;
+            let name = ServerName::IpAddress(IpAddr::V4(at.ip().addr()).into());
+            let mut tls = TlsConnector::from(Arc::clone(&self.tls))
+                .connect(name, tcp)
+                .await
+                .map_err(
+                    |err| match map_tls_error(&self.verifier, "handshake", err) {
+                        PrintError::TlsPinMismatch { expected, actual } => fail(format!(
+                            "its certificate {actual} is not Moonraker's pinned {expected}"
+                        )),
+                        other => fail(format!("no TLS listener ({other})")),
+                    },
+                )?;
+            let head = format!(
+                "GET {path} HTTP/1.0\r\nHost: {at}\r\nAccept: image/jpeg\r\nConnection: close\r\n\r\n"
+            );
+            tls.write_all(head.as_bytes()).await?;
+            tls.flush().await?;
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut clean_close = true;
+            loop {
+                if let Some((_, Some(len), start)) = parse_head(&buf, "webcam")?
+                    && buf.len() >= start.saturating_add(len)
+                {
+                    break;
+                }
+                let n = match tls.read(&mut chunk).await {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        clean_close = false;
+                        0
+                    }
+                    Err(err) => return Err(fail(format!("read failed ({err})"))),
+                };
+                if n == 0 {
+                    break;
+                }
+                if buf.len() + n > MAX_SNAPSHOT_BYTES {
+                    return Err(fail(format!("snapshot exceeds {MAX_SNAPSHOT_BYTES} bytes")));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Ok::<_, PrintError>((buf, clean_close))
+        };
+        let (buf, clean_close) = timeout(IO_TIMEOUT, fetch)
+            .await
+            .map_err(|_| fail("timed out".to_owned()))??;
+        let (status, length, body_start) = parse_head(&buf, "webcam")?
+            .ok_or_else(|| fail("closed before a full response".to_owned()))?;
+        if status != 200 {
+            return Err(fail(format!("answered HTTP {status}")));
+        }
+        let body = &buf[body_start..];
+        let body = match length {
+            Some(len) => body
+                .get(..len)
+                .ok_or_else(|| fail("closed before its Content-Length".to_owned()))?,
+            // Without a length only a TLS close_notify proves the body is whole: an injected
+            // FIN could cut it at an embedded thumbnail's EOI.
+            None if clean_close => body,
+            None => return Err(fail("closed without TLS close_notify".to_owned())),
+        };
+        validate_jpeg_frame(body)?;
+        Ok(CameraFrame {
+            format: CameraFrameFormat::Jpeg,
+            bytes: body.to_vec(),
+            timestamp_ms: current_timestamp_ms(),
+            width: None,
+            height: None,
+        })
+    }
+}
+
 /// A remote `.gcode` name: `[A-Za-z0-9._-]`, not hidden, at most 128 bytes, no directory.
 fn gcode_name(name: &str) -> Result<&str, PrintError> {
     let ok = name.len() <= MAX_GCODE_NAME_BYTES
@@ -455,15 +647,41 @@ async fn read_response<S: tokio::io::AsyncRead + Unpin>(
 /// complete `200` or `201` (an upload), an error otherwise. Chunked or unframed bodies are
 /// refused.
 fn parse_response(buf: &[u8]) -> Result<Option<Value>, PrintError> {
-    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let Some((status, length, body_start)) = parse_head(buf, "Moonraker response")? else {
         return Ok(None);
     };
     let bad = |what: &str| PrintError::ProtocolError(format!("Moonraker response: {what}"));
+    let length = length.ok_or_else(|| bad("missing Content-Length"))?;
+    if buf.len() < body_start.saturating_add(length) {
+        return Ok(None);
+    }
+    if !matches!(status, 200 | 201) {
+        return Err(PrintError::ProtocolError(format!(
+            "Moonraker answered HTTP {status}"
+        )));
+    }
+    serde_json::from_slice(&buf[body_start..body_start + length])
+        .map(Some)
+        .map_err(|_| bad("body is not JSON"))
+}
+
+/// Parses an HTTP/1.x response head: `Ok(None)` until the blank line, else the status, the
+/// `Content-Length` if any, and where the body starts. Fails, its error prefixed with
+/// `label`, on a malformed status line or header, a chunked body, or a bad or conflicting
+/// `Content-Length`.
+fn parse_head(buf: &[u8], label: &str) -> Result<Option<(u16, Option<usize>, usize)>, PrintError> {
+    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let bad = |what: &str| PrintError::ProtocolError(format!("{label}: {what}"));
     let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| bad("non-UTF-8 headers"))?;
     let mut lines = head.split("\r\n");
     let status = lines
         .next()
-        .and_then(|line| line.strip_prefix("HTTP/1.1 "))
+        .and_then(|line| {
+            line.strip_prefix("HTTP/1.1 ")
+                .or_else(|| line.strip_prefix("HTTP/1.0 "))
+        })
         .and_then(|rest| rest.get(..3))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| bad("malformed status line"))?;
@@ -488,19 +706,7 @@ fn parse_response(buf: &[u8]) -> Result<Option<Value>, PrintError> {
             }
         }
     }
-    let length = length.ok_or_else(|| bad("missing Content-Length"))?;
-    let body_start = head_end + 4;
-    if buf.len() < body_start.saturating_add(length) {
-        return Ok(None);
-    }
-    if !matches!(status, 200 | 201) {
-        return Err(PrintError::ProtocolError(format!(
-            "Moonraker answered HTTP {status}"
-        )));
-    }
-    serde_json::from_slice(&buf[body_start..body_start + length])
-        .map(Some)
-        .map_err(|_| bad("body is not JSON"))
+    Ok(Some((status, length, head_end + 4)))
 }
 
 /// Maps a Moonraker `status` object (`webhooks`, `print_stats`, `heater_bed`, `extruder`,
@@ -719,9 +925,40 @@ impl PrinterBackend for MoonrakerBackend {
             .await
     }
 
-    /// Always `NotImplemented` until #82.
+    /// Polls the first enabled webcam's JPEG snapshot about once a second over pinned TLS.
+    ///
+    /// Fails before returning when the webcam is not TLS, not on this printer, missing, or its
+    /// first snapshot fails (see [`Inner::snapshot`]). After that a failed snapshot is sent down
+    /// the stream and ends it; dropping the receiver ends it too.
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
-        Err(not_implemented("camera (OwO-Workshop/owo-print#82)"))
+        let open = async {
+            let (at, path) = self.inner.webcam().await?;
+            let first = self.inner.snapshot(at, &path).await?;
+            Ok::<_, PrintError>((at, path, first))
+        };
+        let (at, path, first) = timeout(CAMERA_OPEN_TIMEOUT, open).await.map_err(|_| {
+            PrintError::ProtocolError(format!(
+                "Klipper webcam did not open within {} s; {WEBCAM_TLS_HINT}",
+                CAMERA_OPEN_TIMEOUT.as_secs()
+            ))
+        })??;
+        let (tx, rx) = mpsc::channel(1);
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let mut frame = Ok(first);
+            loop {
+                let failed = frame.is_err();
+                if tx.send(frame).await.is_err() || failed {
+                    break;
+                }
+                // Stop as soon as the camera worker drops the stream, not one snapshot later.
+                if timeout(SNAPSHOT_INTERVAL, tx.closed()).await.is_ok() {
+                    break;
+                }
+                frame = inner.snapshot(at, &path).await;
+            }
+        });
+        Ok(rx)
     }
 
     /// Printable `.gcode` names at the top of Moonraker's `gcodes` root, sorted.
