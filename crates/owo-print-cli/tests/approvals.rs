@@ -16,7 +16,7 @@ use common::{
 use owo_print_cli::catalog;
 use owo_print_cli::ipc::ToolCallResult;
 use owo_print_cli::paths::Paths;
-use owo_print_cli::service::PrintService;
+use owo_print_cli::service::{BACKEND_NOT_CONNECTED, PrintService};
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalStatus, CAMERA_UNAVAILABLE_BANNER, InMemoryApprovalQueue,
     PrinterCommand, PrinterId, StagedAction,
@@ -95,6 +95,8 @@ fn approving_a_start_uploads_the_frozen_copy_then_starts_once() -> TestResult {
             .is_some_and(|o| o.starts_with("dispatched"))
     );
     assert_eq!(sim.uploads.load(Ordering::SeqCst), 1);
+    // A lazily connected backend must be connected before dispatch.
+    assert_eq!(sim.connects.load(Ordering::SeqCst), 1);
     let commands = sim.commands.lock().map_err(|_| "poisoned")?.clone();
     assert!(matches!(
         commands.as_slice(),
@@ -503,7 +505,7 @@ fn resume_without_a_backend_is_staged_camera_unavailable() -> TestResult {
         .resolve_approval(id, ApprovalDecision::Approve, true)
         .err()
         .ok_or("dispatched without a backend")?;
-    assert!(err.contains("backend not connected"), "{err}");
+    assert_eq!(err, BACKEND_NOT_CONNECTED);
     assert_eq!(
         status(&service, &ApprovalId::parse(id)?)?,
         ApprovalStatus::Pending,

@@ -26,9 +26,12 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
-use crate::ftps::validate::{open_and_validate_3mf_file, resolve_upload_paths};
+use crate::ftps::validate::{
+    MAX_REMOTE_SEGMENT_LEN, open_and_validate_3mf_file, resolve_upload_paths,
+};
 use crate::ftps::{
-    BAMBU_FTPS_USERNAME, DEFAULT_PLATE_INDEX, FTPS_IO_TIMEOUT_SECS, FTPS_UPLOAD_CHUNK_BYTES,
+    BAMBU_FTPS_USERNAME, DEFAULT_PLATE_INDEX, FTPS_IO_TIMEOUT_SECS, FTPS_MAX_LIST_BYTES,
+    FTPS_MAX_LIST_ENTRIES, FTPS_UPLOAD_CHUNK_BYTES,
 };
 use crate::tls::{PinnedLanCertVerifier, lan_crypto_provider, parse_sha256_hex};
 use crate::transport::{encode_hex_lower, load_access_code, map_tls_error, read_bounded_utf8_line};
@@ -181,10 +184,83 @@ impl BambuFtpsUploader {
         .map_err(|err| PrintError::ProtocolError(format!("3MF validation task failed: {err}")))??;
         let async_file = File::from_std(std_file);
 
+        let mut session = self.login().await?;
+        let stor_cmd = format!("STOR {}\r\n", resolved.remote_path);
+        let mut data_tls = self.open_data_channel(&mut session, &stor_cmd).await?;
+
+        let transfer_result = stream_file_to_data_socket(
+            async_file,
+            validated_meta.file_size,
+            &mut data_tls,
+            self.config.io_timeout,
+            &on_progress,
+        )
+        .await;
+
+        let (bytes_written, sha256_hex) = match transfer_result {
+            Ok(outcome) => outcome,
+            Err(data_err) => {
+                drop(data_tls);
+                return Err(surface_control_rejection_or(&mut session.ctrl, data_err).await);
+            }
+        };
+
+        drop(data_tls);
+        self.finish_transfer(session, "STOR completion").await?;
+
+        Ok(UploadedProjectFile {
+            remote_path: resolved.remote_path,
+            project_url: resolved.project_url,
+            bytes_written,
+            sha256_hex,
+        })
+    }
+
+    /// Lists printable `.3mf` / `.gcode.3mf` file names in the FTPS root with `NLST`.
+    ///
+    /// Uses the same pinned/TOFU verifier, session-reused data channel and PASV IP check as
+    /// uploads. The listing is capped at `FTPS_MAX_LIST_BYTES`; names are reduced to their last
+    /// path segment, names with control characters are dropped, and at most
+    /// `FTPS_MAX_LIST_ENTRIES` sorted names are returned.
+    pub async fn list_files(&self) -> Result<Vec<String>, PrintError> {
+        let mut session = self.login().await?;
+        let mut data_tls = self.open_data_channel(&mut session, "NLST\r\n").await?;
+
+        let mut raw = Vec::new();
+        let read = timeout(
+            self.config.io_timeout,
+            (&mut data_tls)
+                .take(FTPS_MAX_LIST_BYTES as u64 + 1)
+                .read_to_end(&mut raw),
+        )
+        .await
+        .map_err(|_| PrintError::ProtocolError("FTPS NLST data read timed out".to_owned()))?;
+        drop(data_tls);
+        // A server closing without TLS close_notify still ends the listing; 226 confirms it.
+        if let Err(err) = read
+            && err.kind() != std::io::ErrorKind::UnexpectedEof
+        {
+            return Err(surface_control_rejection_or(&mut session.ctrl, err.into()).await);
+        }
+        if raw.len() > FTPS_MAX_LIST_BYTES {
+            return Err(PrintError::ProtocolError(format!(
+                "FTPS NLST listing exceeded {FTPS_MAX_LIST_BYTES} bytes"
+            )));
+        }
+        self.finish_transfer(session, "NLST completion").await?;
+
+        let text = String::from_utf8(raw)
+            .map_err(|_| PrintError::ProtocolError("FTPS NLST listing is not UTF-8".to_owned()))?;
+        Ok(printable_names(&text))
+    }
+
+    /// Connects, verifies the TLS pin (or captures one, TOFU), logs in as `bblp` with the
+    /// Keychain Access Code, and sets `PBSZ 0`, `PROT P` and `TYPE I`.
+    async fn login(&self) -> Result<ControlSession, PrintError> {
         let access_code = load_access_code(self.credentials.as_ref(), &self.config.serial)?;
 
-        // TOFU: with no static pin, later uploads must present the first-seen cert, so a LAN MITM
-        // swapping certs between uploads fails closed.
+        // TOFU: with no static pin, later sessions must present the first-seen cert, so a LAN
+        // MITM swapping certs between sessions fails closed.
         let effective_pin = self
             .config
             .tls_cert_sha256
@@ -272,14 +348,30 @@ impl BambuFtpsUploader {
         let type_reply = send_ftp_command(&mut ctrl, b"TYPE I\r\n", self.config.io_timeout).await?;
         expect_ftp_code(&type_reply, &[FTP_CODE_COMMAND_OK], "TYPE I")?;
 
-        let pasv_reply = send_ftp_command(&mut ctrl, b"PASV\r\n", self.config.io_timeout).await?;
+        Ok(ControlSession {
+            ctrl,
+            connector,
+            server_name,
+            verifier,
+        })
+    }
+
+    /// Enters PASV (data IP pinned to the printer), sends `transfer_cmd` (CRLF-terminated) and
+    /// returns the session-resumed TLS data stream.
+    async fn open_data_channel(
+        &self,
+        session: &mut ControlSession,
+        transfer_cmd: &str,
+    ) -> Result<TlsStream<TcpStream>, PrintError> {
+        let ctrl = &mut session.ctrl;
+        let pasv_reply = send_ftp_command(ctrl, b"PASV\r\n", self.config.io_timeout).await?;
         expect_ftp_code(&pasv_reply, &[FTP_CODE_ENTERING_PASSIVE], "PASV")?;
 
         // A 227 naming any IP but the pinned printer fails closed, blocking PASV bounce/SSRF.
         let data_addr = parse_pasv_response(&pasv_reply.text, self.config.addr)?;
 
-        // Open data TCP socket into server backlog before STOR so vsftpd accepts it immediately
-        // after issuing 150 and then negotiates the resumed TLS data handshake.
+        // Open data TCP socket into server backlog before the transfer command so vsftpd
+        // accepts it immediately after issuing 150 and then negotiates the resumed TLS handshake.
         let data_tcp = timeout(
             self.config.io_timeout,
             TcpStream::connect(data_addr.to_socket_addr()),
@@ -291,84 +383,99 @@ impl BambuFtpsUploader {
             ))
         })??;
 
-        let stor_cmd = format!("STOR {}\r\n", resolved.remote_path);
-        let stor_reply =
-            send_ftp_command(&mut ctrl, stor_cmd.as_bytes(), self.config.io_timeout).await?;
+        let stage = transfer_cmd.split_whitespace().next().unwrap_or("transfer");
+        let reply = send_ftp_command(ctrl, transfer_cmd.as_bytes(), self.config.io_timeout).await?;
         expect_ftp_code(
-            &stor_reply,
+            &reply,
             &[FTP_CODE_DATA_ALREADY_OPEN, FTP_CODE_FILE_OK_OPENING_DATA],
-            "STOR",
+            stage,
         )?;
 
         let data_tls_res = timeout(
             self.config.io_timeout,
-            connector.connect(server_name, data_tcp),
+            session
+                .connector
+                .connect(session.server_name.clone(), data_tcp),
         )
         .await;
-        let mut data_tls = match data_tls_res {
-            Ok(Ok(stream)) => stream,
+        match data_tls_res {
+            Ok(Ok(stream)) => Ok(stream),
             Ok(Err(err)) => {
-                let mapped = map_tls_error(&verifier, "FTPS data TLS handshake failed", err);
+                let mapped =
+                    map_tls_error(&session.verifier, "FTPS data TLS handshake failed", err);
                 if matches!(mapped, PrintError::TlsPinMismatch { .. }) {
                     return Err(mapped);
                 }
-                return Err(surface_control_rejection_or(&mut ctrl, mapped).await);
+                Err(surface_control_rejection_or(&mut session.ctrl, mapped).await)
             }
-            Err(_) => {
-                return Err(surface_control_rejection_or(
-                    &mut ctrl,
-                    PrintError::ProtocolError("FTPS data TLS handshake timed out".to_owned()),
-                )
-                .await);
-            }
-        };
+            Err(_) => Err(surface_control_rejection_or(
+                &mut session.ctrl,
+                PrintError::ProtocolError("FTPS data TLS handshake timed out".to_owned()),
+            )
+            .await),
+        }
+    }
 
-        let transfer_result = stream_file_to_data_socket(
-            async_file,
-            validated_meta.file_size,
-            &mut data_tls,
-            self.config.io_timeout,
-            &on_progress,
-        )
-        .await;
-
-        let (bytes_written, sha256_hex) = match transfer_result {
-            Ok(outcome) => outcome,
-            Err(data_err) => {
-                drop(data_tls);
-                return Err(surface_control_rejection_or(&mut ctrl, data_err).await);
-            }
-        };
-
-        drop(data_tls);
-
-        let done_reply = read_ftp_reply(&mut ctrl, self.config.io_timeout).await?;
+    /// Reads the transfer's completion reply, then sends a best-effort `QUIT`.
+    async fn finish_transfer(
+        &self,
+        mut session: ControlSession,
+        stage: &str,
+    ) -> Result<(), PrintError> {
+        let done_reply = read_ftp_reply(&mut session.ctrl, self.config.io_timeout).await?;
         expect_ftp_code(
             &done_reply,
             &[FTP_CODE_TRANSFER_COMPLETE, FTP_CODE_FILE_ACTION_OK],
-            "STOR completion",
+            stage,
         )?;
 
-        // Best-effort QUIT: the file is already stored, so a failed goodbye must not fail the upload.
+        // Best-effort QUIT: the transfer already completed, so a failed goodbye must not fail it.
         let _ = send_ftp_command(
-            &mut ctrl,
+            &mut session.ctrl,
             b"QUIT\r\n",
             Duration::from_secs(FTPS_ERROR_REPLY_TIMEOUT_SECS),
         )
         .await;
         let _ = timeout(
             Duration::from_secs(FTPS_ERROR_REPLY_TIMEOUT_SECS),
-            ctrl.get_mut().shutdown(),
+            session.ctrl.get_mut().shutdown(),
         )
         .await;
-
-        Ok(UploadedProjectFile {
-            remote_path: resolved.remote_path,
-            project_url: resolved.project_url,
-            bytes_written,
-            sha256_hex,
-        })
+        Ok(())
     }
+}
+
+/// A logged-in control channel plus what its data channels need to resume the same TLS session.
+struct ControlSession {
+    /// Buffered TLS control stream.
+    ctrl: BufReader<TlsStream<TcpStream>>,
+    /// Connector sharing the session cache with the control handshake.
+    connector: TlsConnector,
+    /// Server name reused verbatim so the data handshake resumes.
+    server_name: ServerName<'static>,
+    /// Verifier whose recorded mismatch turns a failed handshake into `TlsPinMismatch`.
+    verifier: Arc<PinnedLanCertVerifier>,
+}
+
+/// Keeps the `.3mf` / `.gcode.3mf` entries of an `NLST` listing: last path segment only, no
+/// control characters, at most `MAX_REMOTE_SEGMENT_LEN` bytes, sorted, deduplicated, and capped
+/// at `FTPS_MAX_LIST_ENTRIES`.
+fn printable_names(listing: &str) -> Vec<String> {
+    let mut names: Vec<String> = listing
+        .lines()
+        .filter_map(|line| line.rsplit('/').next())
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= MAX_REMOTE_SEGMENT_LEN
+                && !name.chars().any(char::is_control)
+                && name.to_ascii_lowercase().ends_with(".3mf")
+        })
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names.truncate(FTPS_MAX_LIST_ENTRIES);
+    names
 }
 
 /// Turns a data-channel failure into the control channel's own rejection when one arrives.
@@ -384,7 +491,7 @@ async fn surface_control_rejection_or(
         read_ftp_reply(ctrl, Duration::from_secs(FTPS_ERROR_REPLY_TIMEOUT_SECS)).await
     {
         return PrintError::ProtocolError(format!(
-            "FTPS STOR failed (server reply {}): {}",
+            "FTPS transfer failed (server reply {}): {}",
             ctrl_reply.code, ctrl_reply.text
         ));
     }

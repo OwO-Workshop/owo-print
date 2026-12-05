@@ -25,3 +25,9 @@ pub const FTPS_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Default network I/O timeout in seconds for FTPS control and data channel operations.
 pub const FTPS_IO_TIMEOUT_SECS: u64 = 30;
+
+/// Largest `NLST` listing read from the data channel (256 KiB).
+pub const FTPS_MAX_LIST_BYTES: usize = 256 * 1024;
+
+/// Most file names `BambuFtpsUploader::list_files` returns.
+pub const FTPS_MAX_LIST_ENTRIES: usize = 1024;

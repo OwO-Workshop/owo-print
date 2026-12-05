@@ -12,16 +12,16 @@ use std::time::Duration;
 
 use owo_print_bambu::{
     BAMBU_CAMERA_USERNAME, BAMBU_LEGACY_CAMERA_PORT, BAMBU_RTSPS_PORT, BambuCameraConfig,
-    BambuCameraStreamer, H264RtpDepacketizer, HevcRtpDepacketizer, JPEG_EOI, JPEG_SOI,
-    JpegStreamExtractor, LEGACY_AUTH_COMMAND, LEGACY_AUTH_MAGIC, LEGACY_AUTH_PACKET_LEN,
-    LEGACY_FRAME_HEADER_LEN, MAX_FRAME_BYTES, ResolvedCameraProtocol, RtspsDecoderMode,
-    RtspsVideoCodec, build_ffmpeg_videotoolbox_args, build_legacy_auth_packet, lan_crypto_provider,
-    parse_legacy_frame_header, parse_sdp_video_track, resolve_camera_protocol, sha256_hex,
-    validate_jpeg_frame,
+    BambuCameraStreamer, BambuFtpsConfig, BambuLanBackend, BambuMqttConfig, H264RtpDepacketizer,
+    HevcRtpDepacketizer, JPEG_EOI, JPEG_SOI, JpegStreamExtractor, LEGACY_AUTH_COMMAND,
+    LEGACY_AUTH_MAGIC, LEGACY_AUTH_PACKET_LEN, LEGACY_FRAME_HEADER_LEN, MAX_FRAME_BYTES,
+    ResolvedCameraProtocol, RtspsDecoderMode, RtspsVideoCodec, build_ffmpeg_videotoolbox_args,
+    build_legacy_auth_packet, lan_crypto_provider, parse_legacy_frame_header,
+    parse_sdp_video_track, resolve_camera_protocol, sha256_hex, validate_jpeg_frame,
 };
 use owo_print_core::{
     AccessCode, CameraFrameFormat, CameraProtocol, CredentialStore, InMemoryCredentialStore,
-    LanGuard, LanSocketAddr, PrintError, PrinterModel,
+    LanGuard, LanSocketAddr, PrintError, PrinterBackend, PrinterModel,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -981,5 +981,59 @@ async fn rtsps_piped_decoder_emits_jpeg_frames_and_kills_child_on_drop() -> Resu
         .map_err(|err| {
             PrintError::ProtocolError(format!("mock RTSPS server task failed: {err}"))
         })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bambu_lan_backend_streams_a_camera_frame_from_the_6000_mock() -> Result<(), PrintError> {
+    let (acceptor, cert_sha256_hex) = generate_self_signed_acceptor()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let lan_addr =
+        LanGuard::allow_loopback_for_tests().validate_socket_addr(listener.local_addr()?)?;
+    let jpeg = make_synthetic_jpeg(0x44, 48);
+    let server_jpeg = jpeg.clone();
+    let server_handle = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut tls) = acceptor.accept(tcp).await else {
+            return;
+        };
+        let mut auth_buf = [0u8; LEGACY_AUTH_PACKET_LEN];
+        if tls.read_exact(&mut auth_buf).await.is_err() {
+            return;
+        }
+        let hdr = make_legacy_header(server_jpeg.len() as u32);
+        let _ = tls.write_all(&hdr).await;
+        let _ = tls.write_all(&server_jpeg).await;
+        let _ = tls.flush().await;
+        let mut sink = [0u8; 16];
+        while matches!(tls.read(&mut sink).await, Ok(n) if n > 0) {}
+    });
+
+    let pin = Some(cert_sha256_hex);
+    let backend: Arc<dyn PrinterBackend> = Arc::new(BambuLanBackend::new(
+        BambuMqttConfig::new(lan_addr, TEST_SERIAL, PrinterModel::P1S, pin.clone())?,
+        BambuFtpsConfig::new(lan_addr, TEST_SERIAL, pin.clone())?,
+        BambuCameraConfig::new(
+            lan_addr,
+            TEST_SERIAL,
+            PrinterModel::P1S,
+            CameraProtocol::Auto,
+            pin,
+        )?,
+        test_credentials()?,
+    )?);
+
+    let mut stream = backend.start_camera_stream().await?;
+    let frame = timeout(TEST_TIMEOUT, stream.recv())
+        .await
+        .map_err(|_| PrintError::ProtocolError("timed out waiting for frame".to_owned()))?
+        .ok_or_else(|| PrintError::ProtocolError("camera stream closed early".to_owned()))??;
+    assert_eq!(frame.format, CameraFrameFormat::Jpeg);
+    assert_eq!(frame.bytes, jpeg);
+
+    drop(stream);
+    server_handle.abort();
     Ok(())
 }

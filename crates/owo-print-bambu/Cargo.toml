@@ -12,6 +12,7 @@ description = "LAN-only Bambu Lab H2C/H2D/X1/P1/A1 MQTT (:8883), Implicit FTPS (
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
 owo-print-core.workspace = true
 rumqttc.workspace = true
 rustls.workspace = true
