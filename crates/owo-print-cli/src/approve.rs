@@ -125,14 +125,6 @@ impl PrintService {
     /// out of bounds, the card's upload and start don't pair, or the frozen copy changed.
     fn revalidate(&self, record: &ApprovalRecord) -> Result<(), String> {
         let action = &record.action;
-        // Catches cards staged before the setting changed; staging already refuses these.
-        if self.fleet.safety.require_live_bed_frame && action.needs_manual_plate_check() {
-            return Err(
-                "no live bed frame and [safety].require_live_bed_frame is true; a \
-                        manual plate check cannot stand in"
-                    .to_owned(),
-            );
-        }
         let profile = self.printer(action.printer_id.as_str())?;
         if profile.lan_ip != action.printer_lan_ip {
             return Err(format!(
@@ -233,6 +225,24 @@ impl PrintService {
                 | PrinterCommand::Stop
                 | PrinterCommand::SetSpeedProfile(_) => {}
             }
+        }
+        // Read from the commands as well as the flag, so a tampered stored card can't skip it.
+        let needs_frame = action.camera_required
+            || action.commands.iter().any(|c| {
+                matches!(
+                    c,
+                    PrinterCommand::Resume | PrinterCommand::StartProjectFile(_)
+                )
+            });
+        if self.fleet.safety.require_live_bed_frame
+            && needs_frame
+            && action.camera_snapshot.is_none()
+        {
+            return Err(
+                "no live bed frame and [safety].require_live_bed_frame is true; \
+                        a manual plate check cannot stand in"
+                    .to_owned(),
+            );
         }
         match (&action.upload, starts) {
             (None, 0) => Ok(()),

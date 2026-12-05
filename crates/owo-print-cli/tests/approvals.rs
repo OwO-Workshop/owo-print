@@ -576,6 +576,21 @@ fn require_live_bed_frame_overrides_the_manual_plate_check_at_approve() -> TestR
 }
 
 #[test]
+fn a_resume_card_forged_as_camera_not_required_is_still_refused() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    let id = stage_raw(&service, raw_action(vec![PrinterCommand::Resume])?)?;
+
+    let err = service
+        .resolve_approval(id.as_str(), ApprovalDecision::Approve, false)
+        .err()
+        .ok_or("approved a frameless resume")?;
+    assert!(err.contains("require_live_bed_frame"), "{err}");
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
 fn no_mcp_tool_call_can_approve_a_card() -> TestResult {
     let dir = TestDir::new()?;
     let (service, sim) = service_with_sim(&dir)?;
