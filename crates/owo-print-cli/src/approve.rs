@@ -71,7 +71,9 @@ impl PrintService {
                 .approvals
                 .get(&id)
                 .map_err(|err| err.to_string())?
+                .filter(|r| r.action.tool != PLATE_CLEAR_TOOL)
                 .map(|r| r.action.printer_id);
+            // A plate-clear card sends nothing, so an offline printer may still be cleared.
             if let Some(printer_id) = printer_id
                 && !self.backends.contains_key(&printer_id)
             {

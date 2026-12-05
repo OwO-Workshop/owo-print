@@ -124,14 +124,13 @@ fn run_queue(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    if env::args().skip(1).eq(["mcp"]) {
-        return run_mcp();
-    }
     let args: Vec<String> = env::args().collect();
-    if args.get(1).is_some_and(|a| a == "queue") {
-        return run_queue(args.get(2..).unwrap_or(&[]));
+    match args.get(1..).unwrap_or(&[]) {
+        [cmd] if cmd == "mcp" => return run_mcp(),
+        [cmd, rest @ ..] if cmd == "queue" => return run_queue(rest),
+        _ => {}
     }
-    match run_args(env::args()) {
+    match run_args(&args) {
         CommandOutput::Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS

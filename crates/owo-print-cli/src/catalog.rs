@@ -3,7 +3,9 @@
 //! The 22 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
 //!
 //! Read tools are `read_only: true, destructive: false`. Physical tools are
-//! `read_only: false, destructive: false`: calling one only stages a Micro-Approval Card, and
+//! `read_only: false, destructive: false`: calling one only stages a Micro-Approval Card. The
+//! queue's add/remove/reorder edit only the local `queue.json`; its start and plate-clear tools
+//! stage cards like the physical tools. No tool is destructive, since
 //! `owo-control`'s `is_hard_denied` drops `destructive` tools for unknown services.
 
 use serde_json::{Value, json};
@@ -243,7 +245,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
             schema(
                 json!({
                     "file_path": path(),
-                    "printer_id": { "type": "string", "pattern": "^(auto|[a-z0-9][a-z0-9_-]{0,31})$" },
+                    "printer_id": printer_id(),
                     "title": { "type": "string", "minLength": 1, "maxLength": 64 },
                 }),
                 &["file_path"],
@@ -272,7 +274,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
             false,
         ),
         tool(
-            "owo_print_queue_confirm_plate_cleared",
+            crate::queue_tools::PLATE_CLEAR_TOOL,
             "Stage a Micro-Approval Card with a live bed frame asking a human to confirm the build plate is clear; only the human's approval unlocks the next queued job.",
             printer_only(),
             false,

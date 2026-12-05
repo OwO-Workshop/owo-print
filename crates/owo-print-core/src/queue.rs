@@ -48,8 +48,8 @@ impl JobId {
     /// Parses `job-<n>`, with `n` plain decimal digits.
     pub fn parse(raw: &str) -> Result<Self, PrintError> {
         raw.strip_prefix(JOB_ID_PREFIX)
-            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|n| n.parse().ok())
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok().filter(|v| v.to_string() == n))
             .map(Self)
             .ok_or_else(|| PrintError::Queue(format!("invalid job id '{raw}' (want job-<n>)")))
     }
@@ -129,6 +129,10 @@ pub struct PrintQueue {
     jobs: Vec<QueuedJob>,
     /// Plate state per printer; absent means `Ready`.
     plates: BTreeMap<PrinterId, PlateReadiness>,
+    /// The one plate-clear card per printer that may unlock it. Any plate change disarms it,
+    /// so a card staged against an older state can never unlock a newer one.
+    #[serde(default)]
+    clear_cards: BTreeMap<PrinterId, String>,
 }
 
 impl Default for PrintQueue {
@@ -137,6 +141,7 @@ impl Default for PrintQueue {
             next_job_id: 1,
             jobs: Vec::new(),
             plates: BTreeMap::new(),
+            clear_cards: BTreeMap::new(),
         }
     }
 }
@@ -188,7 +193,10 @@ impl PrintQueue {
             added_at_secs: now_secs,
         };
         check_job(&job)?;
-        self.next_job_id += 1;
+        self.next_job_id = self
+            .next_job_id
+            .checked_add(1)
+            .ok_or_else(|| err("job ids exhausted"))?;
         self.jobs.push(job);
         Ok(JobId(self.next_job_id - 1))
     }
@@ -233,6 +241,7 @@ impl PrintQueue {
             )));
         }
         let job = self.remove(id)?;
+        self.clear_cards.remove(printer);
         self.plates.insert(
             printer.clone(),
             PlateReadiness::Printing {
@@ -276,16 +285,49 @@ impl PrintQueue {
             _ => return false,
         };
         self.plates.insert(printer.clone(), next);
+        self.clear_cards.remove(printer);
         true
     }
 
-    /// Human confirmation that `printer`'s build plate is clear: back to `Ready`. Returns
-    /// the state it replaced.
+    /// Arms `card_id` as the only plate-clear card that may unlock `printer`, replacing any
+    /// earlier one.
     ///
-    /// Also accepted from `Printing`, for a card that was denied or a job whose end telemetry
-    /// was never seen. Idempotent on `Ready`.
-    pub fn confirm_plate_cleared(&mut self, printer: &PrinterId) -> PlateReadiness {
-        self.plates.remove(printer).unwrap_or_default()
+    /// Refused on a `Ready` plate and while the job is seen running (`Printing` with
+    /// `started`); a `Printing` plate that never started (card denied or expired) may clear.
+    pub fn arm_plate_clear(
+        &mut self,
+        printer: &PrinterId,
+        card_id: &str,
+    ) -> Result<(), PrintError> {
+        match self.plate(printer) {
+            PlateReadiness::Ready => Err(err(format!("the plate on '{printer}' is already ready"))),
+            PlateReadiness::Printing { started: true, .. } => Err(err(format!(
+                "'{printer}' is still printing; wait for the job to end"
+            ))),
+            _ => {
+                self.clear_cards.insert(printer.clone(), card_id.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    /// Human-approved plate-clear card `card_id`: `printer` goes back to `Ready`. Returns the
+    /// state it replaced.
+    ///
+    /// Fails unless `card_id` is the armed card, i.e. the plate has not changed since it was
+    /// staged and no newer card replaced it.
+    pub fn confirm_plate_cleared(
+        &mut self,
+        printer: &PrinterId,
+        card_id: &str,
+    ) -> Result<PlateReadiness, PrintError> {
+        if self.clear_cards.get(printer).map(String::as_str) != Some(card_id) {
+            return Err(err(format!(
+                "plate-clear card {card_id} is stale for '{printer}' (the plate changed or a newer card was staged)"
+            )));
+        }
+        self.clear_cards.remove(printer);
+        Ok(self.plates.remove(printer).unwrap_or_default())
     }
 
     /// Checks a deserialized queue: cap, unique ids below `next_job_id`, and every job's

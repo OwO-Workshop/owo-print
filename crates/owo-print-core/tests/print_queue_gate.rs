@@ -27,6 +27,12 @@ fn add(q: &mut PrintQueue, printer: &PrinterId, title: &str) -> Result<JobId, Pr
     )
 }
 
+/// Arms and approves a plate-clear card, as a human approving it would.
+fn clear(q: &mut PrintQueue, printer: &PrinterId) -> Result<(), PrintError> {
+    q.arm_plate_clear(printer, "apr_x")?;
+    q.confirm_plate_cleared(printer, "apr_x").map(|_| ())
+}
+
 /// Starts the head job and walks telemetry through a real print to `end`.
 fn run_head(q: &mut PrintQueue, printer: &PrinterId, end: GcodeState) -> Result<JobId, PrintError> {
     let job = q
@@ -66,7 +72,7 @@ fn finished_job_blocks_the_next_until_a_human_confirms() -> TestResult {
         "begin must refuse a locked plate"
     );
 
-    q.confirm_plate_cleared(&p);
+    clear(&mut q, &p)?;
     assert_eq!(q.plate(&p), PlateReadiness::Ready);
     assert_eq!(q.next_runnable(&p).map(|j| j.id), Some(second));
     Ok(())
@@ -103,7 +109,7 @@ fn printing_plate_is_never_runnable_and_only_a_human_unlocks_it() -> TestResult 
     // A card that was denied never runs; telemetry alone cannot unlock the plate.
     assert!(!q.observe(&p, &GcodeState::Idle, 5_000));
     assert!(q.next_runnable(&p).is_none());
-    q.confirm_plate_cleared(&p);
+    clear(&mut q, &p)?;
     assert!(q.next_runnable(&p).is_some());
     Ok(())
 }
@@ -217,7 +223,9 @@ fn validate_refuses_a_tampered_queue() -> TestResult {
 fn job_ids_round_trip_their_text_form() -> TestResult {
     let id = JobId::parse("job-7")?;
     assert_eq!(id.to_string(), "job-7");
-    for bad in ["7", "job-", "job-x", "job--1", "JOB-7", "job-07x"] {
+    for bad in [
+        "7", "job-", "job-x", "job--1", "JOB-7", "job-07x", "job-007",
+    ] {
         assert!(JobId::parse(bad).is_err(), "{bad}");
     }
     Ok(())
@@ -234,5 +242,64 @@ fn awaiting_plate_clear_survives_a_serde_round_trip() -> TestResult {
     reloaded.validate()?;
     assert_eq!(reloaded, q);
     assert!(reloaded.next_runnable(&p).is_none());
+    Ok(())
+}
+
+#[test]
+fn plate_clear_cards_are_tied_to_the_plate_state_they_were_staged_for() -> TestResult {
+    let p = h2c()?;
+    let mut q = PrintQueue::default();
+    let first = add(&mut q, &p, "a")?;
+    add(&mut q, &p, "b")?;
+    assert!(
+        q.arm_plate_clear(&p, "apr_ready").is_err(),
+        "nothing to clear on a ready plate"
+    );
+
+    q.begin(&p, first)?;
+    q.observe(&p, &GcodeState::Running, 10);
+    assert!(
+        q.arm_plate_clear(&p, "apr_mid").is_err(),
+        "no clearing mid-print"
+    );
+    q.observe(&p, &GcodeState::Finish, 20);
+
+    q.arm_plate_clear(&p, "apr_old")?;
+    q.arm_plate_clear(&p, "apr_new")?;
+    assert!(
+        q.confirm_plate_cleared(&p, "apr_old").is_err(),
+        "a newer card replaced it"
+    );
+    assert!(q.confirm_plate_cleared(&p, "apr_unknown").is_err());
+    assert!(matches!(
+        q.plate(&p),
+        PlateReadiness::AwaitingPlateClear { .. }
+    ));
+    q.confirm_plate_cleared(&p, "apr_new")?;
+    assert_eq!(q.plate(&p), PlateReadiness::Ready);
+    assert!(
+        q.confirm_plate_cleared(&p, "apr_new").is_err(),
+        "single use"
+    );
+
+    // A card armed before the plate changes can never unlock the newer state.
+    let second = q.next_runnable(&p).map(|j| j.id).ok_or("no job")?;
+    q.begin(&p, second)?;
+    q.arm_plate_clear(&p, "apr_stale")?;
+    q.observe(&p, &GcodeState::Prepare, 30);
+    q.observe(&p, &GcodeState::Finish, 40);
+    assert!(q.confirm_plate_cleared(&p, "apr_stale").is_err());
+    Ok(())
+}
+
+#[test]
+fn a_tampered_next_job_id_cannot_overflow() -> TestResult {
+    let json = serde_json::to_string(&PrintQueue::default())?.replace(
+        "\"next_job_id\":1",
+        &format!("\"next_job_id\":{}", u64::MAX),
+    );
+    let mut q: PrintQueue = serde_json::from_str(&json)?;
+    let added = q.enqueue(h2c()?, "a", PathBuf::from("/a.gcode.3mf"), SHA, 1, 0);
+    assert!(matches!(added, Err(PrintError::Queue(_))));
     Ok(())
 }

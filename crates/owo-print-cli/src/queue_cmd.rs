@@ -8,10 +8,12 @@ use std::path;
 
 use serde_json::{Map, Value, json};
 
+use crate::queue_tools::PLATE_CLEAR_TOOL;
+
 /// Usage text for a bad `owo-print queue` invocation.
-pub const QUEUE_HELP: &str = "\
+const QUEUE_HELP: &str = "\
 usage: owo-print queue <command>
-  add <file.gcode.3mf> [--printer <id|auto>] [--title <name>]
+  add <file.gcode.3mf> [--printer <id>] [--title <name>]
   list [--printer <id>]
   reorder <job_id> --position <n>
   remove <job_id>
@@ -57,16 +59,17 @@ pub fn run(args: &[String], call: &mut CallFn<'_>) -> Result<String, String> {
             "owo_print_queue_add"
         }
         ("list", []) => "owo_print_queue_list",
-        ("reorder", [id]) | ("remove", [id]) => {
+        ("reorder", [id]) => {
             fields.insert("job_id".to_owned(), json!(id));
-            if cmd == "reorder" {
-                "owo_print_queue_reorder"
-            } else {
-                "owo_print_queue_remove"
-            }
+            "owo_print_queue_reorder"
+        }
+        ("remove", [id]) => {
+            fields.insert("job_id".to_owned(), json!(id));
+            "owo_print_queue_remove"
         }
         ("start", []) => "owo_print_queue_start_next",
-        ("confirm-clear", []) => "owo_print_queue_confirm_plate_cleared",
+        ("confirm-clear", []) => PLATE_CLEAR_TOOL,
+        ("help" | "--help" | "-h", []) => return Ok(QUEUE_HELP.to_owned()),
         _ => return Err(QUEUE_HELP.to_owned()),
     };
     let out = call(tool, Value::Object(fields))?;

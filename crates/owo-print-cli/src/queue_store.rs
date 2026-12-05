@@ -8,10 +8,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
-use owo_print_core::{GcodeState, PrintError, PrintQueue, PrinterId, system_unix_ms};
+use owo_print_core::{PrintError, PrintQueue};
 
 use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
-use crate::service::PrintService;
 
 /// Largest `queue.json` accepted (256 jobs fit in well under this).
 const MAX_QUEUE_FILE_BYTES: u64 = 1024 * 1024;
@@ -24,7 +23,7 @@ pub struct QueueStore {
 }
 
 /// Held exclusive `flock`; released when dropped (the fd closes).
-pub struct QueueLock {
+pub(crate) struct QueueLock {
     /// Open lock file whose fd carries the lock.
     _file: File,
     /// The queue file this lock guards.
@@ -39,13 +38,13 @@ impl QueueStore {
     }
 
     /// Blocks until the exclusive lock is held.
-    pub fn lock(&self) -> Result<QueueLock, String> {
+    pub(crate) fn lock(&self) -> Result<QueueLock, String> {
         self.open_lock(false)?
             .ok_or_else(|| "queue lock unavailable".to_owned())
     }
 
     /// The lock, or `None` right away when someone else holds it.
-    pub fn try_lock(&self) -> Result<Option<QueueLock>, String> {
+    pub(crate) fn try_lock(&self) -> Result<Option<QueueLock>, String> {
         self.open_lock(true)
     }
 
@@ -128,29 +127,5 @@ impl QueueLock {
             self.save(&queue)?;
         }
         Ok(out)
-    }
-}
-
-impl PrintService {
-    /// Feeds one telemetry `gcode_state` to the plate gate in `queue.json`.
-    ///
-    /// Never fails or blocks the telemetry read: errors are logged, a busy lock skips this
-    /// sample, and without a queue file nothing is created.
-    // shortcut: runs only when owo_print_get_status reads telemetry, so an unpolled finish stays
-    // `Printing` until a human clears it; #42 replaces this with a daemon-side watch.
-    pub(crate) fn observe_plate(&self, id: &PrinterId, state: &GcodeState) {
-        if !self.queue_file.exists() {
-            return;
-        }
-        let store = QueueStore::new(self.queue_file.clone());
-        let observed = store.try_lock().and_then(|lock| match lock {
-            Some(lock) => lock
-                .update(|q| Ok(q.observe(id, state, system_unix_ms() / 1000)))
-                .map(|_| ()),
-            None => Ok(()),
-        });
-        if let Err(err) = observed {
-            eprintln!("owo-printd: plate gate for '{id}': {err}");
-        }
     }
 }

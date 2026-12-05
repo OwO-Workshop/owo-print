@@ -9,7 +9,10 @@
 
 use std::io;
 
-use owo_print_core::{ApprovalRecord, JobId, PlateReadiness, PrinterId, system_unix_ms};
+use owo_print_core::{
+    ApprovalDecision, ApprovalId, ApprovalRecord, GcodeState, JobId, PlateReadiness, PrinterId,
+    PrinterProfile, system_unix_ms,
+};
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -86,33 +89,81 @@ impl PrintService {
             }
             PLATE_CLEAR_TOOL => {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
-                let plate = store.load()?.plate(&profile.id);
-                if plate == PlateReadiness::Ready {
-                    return Err(format!("the plate on '{}' is already ready", profile.id));
-                }
-                let summary = format!(
-                    "Confirm the build plate on {} is clear (now {}) so the next queued job can be offered",
-                    profile.id,
-                    plate.label()
-                );
-                self.stage(
-                    action(PLATE_CLEAR_TOOL, profile, Vec::new(), summary, false),
-                    true,
-                )
+                self.stage_plate_clear(&store, profile)
             }
             other => Err(format!("unknown tool: {other}")),
         }
     }
 
-    /// Called only from human approval of a [`PLATE_CLEAR_TOOL`] card: the plate goes `Ready`.
+    /// Refreshes the plate from live telemetry, then stages a camera-framed plate-clear card
+    /// and arms it as the only card that may unlock this plate state.
+    ///
+    /// Refused on a `Ready` plate or while the job is seen running.
+    fn stage_plate_clear(
+        &self,
+        store: &QueueStore,
+        profile: &PrinterProfile,
+    ) -> Result<Value, String> {
+        // Best effort: a reachable printer's state is observed before the plate is judged.
+        let _ = self.call("owo_print_get_status", json!({ "printer_id": profile.id }));
+        let lock = store.lock()?;
+        let mut queue = lock.load()?;
+        let plate = queue.plate(&profile.id);
+        queue
+            .clone()
+            .arm_plate_clear(&profile.id, "")
+            .map_err(|err| err.to_string())?;
+        let summary = format!(
+            "Confirm the build plate on {} is clear (now {}) so the next queued job can be offered",
+            profile.id,
+            plate.label()
+        );
+        let card = self.stage(
+            action(PLATE_CLEAR_TOOL, profile, Vec::new(), summary, false),
+            true,
+        )?;
+        let id = card["approval_id"]
+            .as_str()
+            .ok_or("staged card has no approval_id")?;
+        queue
+            .arm_plate_clear(&profile.id, id)
+            .map_err(|err| err.to_string())?;
+        lock.save(&queue)?;
+        Ok(card)
+    }
+
+    /// Called only from human approval of a [`PLATE_CLEAR_TOOL`] card: the plate goes `Ready`
+    /// if this card is still the armed one.
     pub(crate) fn clear_plate(&self, record: &ApprovalRecord) -> Result<String, String> {
         let printer = &record.action.printer_id;
         let was = QueueStore::new(self.queue_file.clone())
-            .update(|q| Ok(q.confirm_plate_cleared(printer)))?;
+            .update(|q| q.confirm_plate_cleared(printer, record.id.as_str()))?;
         Ok(format!(
             "plate on {printer} confirmed clear ({} -> ready)",
             was.label()
         ))
+    }
+
+    /// Feeds one telemetry `gcode_state` to the plate gate in `queue.json`.
+    ///
+    /// Never fails or blocks the telemetry read: errors are logged, a busy lock skips this
+    /// sample, and without a queue file nothing is created.
+    // shortcut: runs only when owo_print_get_status reads telemetry, so an unpolled finish stays
+    // `Printing` until a human clears it; #42 replaces this with a daemon-side watch.
+    pub(crate) fn observe_plate(&self, id: &PrinterId, state: &GcodeState) {
+        if !self.queue_file.exists() {
+            return;
+        }
+        let store = QueueStore::new(self.queue_file.clone());
+        let observed = store.try_lock().and_then(|lock| match lock {
+            Some(lock) => lock
+                .update(|q| Ok(q.observe(id, state, system_unix_ms() / 1000)))
+                .map(|_| ()),
+            None => Ok(()),
+        });
+        if let Err(err) = observed {
+            eprintln!("owo-printd: plate gate for '{id}': {err}");
+        }
     }
 
     /// Every fleet printer's plate (plus any only in the queue file) and the jobs, each with
@@ -157,7 +208,7 @@ impl PrintService {
     /// then queues it with its SHA-256.
     fn queue_add(&self, store: &QueueStore, args: AddArgs) -> Result<Value, String> {
         let printer = match args.printer_id.as_deref() {
-            None | Some("auto") => self
+            None => self
                 .fleet
                 .default_printer
                 .clone()
@@ -182,10 +233,11 @@ impl PrintService {
         )
     }
 
-    /// Locks the plate for the head job, then stages its upload+start card; a failed stage
-    /// restores the queue.
+    /// Locks the plate for the head job, stages its upload+start card, then checks the card's
+    /// frozen copy against the queued digest.
     ///
-    /// Refuses unless the plate is `Ready` and the file still hashes to what was queued.
+    /// A staging error, or a copy that differs from what was queued (the card is then denied),
+    /// restores the queue. Anything else leaves the plate locked: fail closed.
     fn queue_start_next(&self, store: &QueueStore, printer: &PrinterId) -> Result<Value, String> {
         let lock = store.lock()?;
         let before = lock.load()?;
@@ -198,39 +250,45 @@ impl PrintService {
                 ),
             });
         };
-        let (sha256, size) = copy_hashed(&job.file_path, &mut io::sink(), MAX_ARCHIVE_FILE_BYTES)
-            .map_err(|err| format!("{}: {err}", job.id))?;
-        if sha256 != job.sha256_hex || size != job.size_bytes {
-            return Err(format!(
-                "{} changed since it was queued (sha256 mismatch); remove and re-add it",
-                job.id
-            ));
-        }
         let mut locked = before.clone();
         locked
             .begin(printer, job.id)
             .map_err(|err| err.to_string())?;
         lock.save(&locked)?;
-        let staged = tool_result(self.call(
+        let restore = |why: String| match lock.save(&before) {
+            Ok(()) => why,
+            Err(err) => format!("{why}; plate stays locked ({err})"),
+        };
+        let staged = self.call(
             "owo_print_upload_and_start_print",
             json!({ "printer_id": printer, "file_path": job.file_path }),
-        ));
-        match staged {
-            Ok(mut card) => {
-                if let Value::Object(fields) = &mut card {
-                    fields.insert("job_id".to_owned(), json!(job.id.to_string()));
-                }
-                Ok(card)
-            }
-            Err(err) => Err(match lock.save(&before) {
-                Ok(()) => format!("staging {} failed: {err}", job.id),
-                Err(restore) => {
-                    format!(
-                        "staging {} failed: {err}; plate stays locked ({restore})",
-                        job.id
-                    )
-                }
-            }),
+        );
+        if staged.is_error {
+            let text: String = staged.content.into_iter().map(|c| c.text).collect();
+            return Err(restore(format!("staging {} failed: {text}", job.id)));
         }
+        let mut card = tool_result(staged)?;
+        let id = card["approval_id"]
+            .as_str()
+            .ok_or("staged card has no approval_id")?
+            .to_owned();
+        let upload = ApprovalId::parse(&id)
+            .and_then(|apr| self.approvals.get(&apr))
+            .map_err(|err| err.to_string())?
+            .and_then(|r| r.action.upload)
+            .ok_or("staged card has no upload")?;
+        if upload.sha256_hex != job.sha256_hex || upload.size_bytes != job.size_bytes {
+            if let Err(err) = self.resolve_approval(&id, ApprovalDecision::Deny, false) {
+                eprintln!("owo-printd: could not deny mismatched card {id}: {err}");
+            }
+            return Err(restore(format!(
+                "{} changed since it was queued (sha256 mismatch); card {id} denied, remove and re-add it",
+                job.id
+            )));
+        }
+        if let Value::Object(fields) = &mut card {
+            fields.insert("job_id".to_owned(), json!(job.id.to_string()));
+        }
+        Ok(card)
     }
 }

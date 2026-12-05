@@ -72,6 +72,14 @@ fn approval_id(card: &Value) -> BoxResult<String> {
         .to_owned())
 }
 
+/// Sets the sim printer's `gcode_state`, keeping the rest of the running telemetry.
+fn set_state(sim: &SimBackend, state: GcodeState) {
+    sim.telemetry.send_replace(Some(PrinterTelemetry {
+        gcode_state: state,
+        ..h2c_telemetry()
+    }));
+}
+
 fn mode(path: &Path) -> std::io::Result<u32> {
     Ok(fs::metadata(path)?.mode() & 0o777)
 }
@@ -177,13 +185,26 @@ fn only_a_human_approved_plate_clear_card_unlocks_the_next_job() -> TestResult {
     let again = queue(&service, &["start", "--printer", "h2c-desk"]);
     assert!(again.is_err_and(|e| e.contains("printing")));
 
+    // While the job is seen running, no plate-clear card can even be staged.
+    let mid = queue(&service, &["confirm-clear", "--printer", "h2c-desk"]);
+    assert!(mid.is_err_and(|e| e.contains("still printing")));
+    set_state(&sim, GcodeState::Finish);
+
     // Asking to clear only stages a card; the plate stays locked until a human approves it.
+    let stale = queue(&service, &["confirm-clear", "--printer", "h2c-desk"])?;
     let clear = queue(&service, &["confirm-clear", "--printer", "h2c-desk"])?;
     assert_eq!(clear["status"], "prompt_user_required");
     assert_eq!(clear["camera_status"], "fresh");
-    assert!(matches!(plate(&service)?, PlateReadiness::Printing { .. }));
+    assert!(matches!(plate(&service)?, PlateReadiness::AwaitingPlateClear { .. }));
     assert!(queue(&service, &["start", "--printer", "h2c-desk"]).is_err());
 
+    // Only the newest card is armed; approving the older one is recorded but unlocks nothing.
+    let old = service.resolve_approval(&approval_id(&stale)?, ApprovalDecision::Approve, false);
+    assert!(old.is_err_and(|e| e.contains("stale")));
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::AwaitingPlateClear { .. }
+    ));
     service.resolve_approval(&approval_id(&clear)?, ApprovalDecision::Approve, false)?;
     assert_eq!(plate(&service)?, PlateReadiness::Ready);
     assert_eq!(
@@ -194,17 +215,18 @@ fn only_a_human_approved_plate_clear_card_unlocks_the_next_job() -> TestResult {
 
     let next = queue(&service, &["start", "--printer", "h2c-desk"])?;
     assert_eq!(next["job_id"], "job-2");
-    assert_eq!(service.approvals.list()?.len(), 3);
+    assert_eq!(service.approvals.list()?.len(), 4);
     Ok(())
 }
 
 #[test]
 fn a_denied_plate_clear_card_keeps_the_plate_locked() -> TestResult {
     let dir = TestDir::new()?;
-    let (service, _sim) = setup(&dir)?;
+    let (service, sim) = setup(&dir)?;
     let refused = queue(&service, &["confirm-clear", "--printer", "h2c-desk"]);
     assert!(refused.is_err_and(|e| e.contains("already ready")));
     add(&service, &dir, "one.gcode.3mf")?;
+    set_state(&sim, GcodeState::Idle);
     queue(&service, &["start", "--printer", "h2c-desk"])?;
     let clear = queue(&service, &["confirm-clear", "--printer", "h2c-desk"])?;
     service.resolve_approval(&approval_id(&clear)?, ApprovalDecision::Deny, false)?;
@@ -255,11 +277,8 @@ fn add_validates_the_archive_printer_and_location() -> TestResult {
         .to_string();
     assert!(queue(&service, &["add", &file, "--printer", "nope"]).is_err());
     assert!(queue(&service, &["add", "/etc/hosts"]).is_err());
-    // `auto` and an omitted printer both mean `default_printer`.
-    let out = queue(
-        &service,
-        &["add", &file, "--printer", "auto", "--title", "Benchy"],
-    )?;
+    // An omitted printer means `default_printer`.
+    let out = queue(&service, &["add", &file, "--title", "Benchy"])?;
     assert_eq!(out["printer_id"], "h2c-desk");
     let p1s = queue(&service, &["add", &file, "--printer", "p1s-shelf"])?;
     assert_eq!(p1s["printer_id"], "p1s-shelf");
@@ -296,10 +315,7 @@ fn get_status_moves_a_finished_queued_job_to_awaiting_plate_clear() -> TestResul
     queue(&service, &["start", "--printer", "h2c-desk"])?;
 
     let status = |state: GcodeState| {
-        sim.telemetry.send_replace(Some(PrinterTelemetry {
-            gcode_state: state,
-            ..h2c_telemetry()
-        }));
+        set_state(&sim, state);
         service
             .call("owo_print_get_status", json!({ "printer_id": "h2c-desk" }))
             .is_error
@@ -313,5 +329,27 @@ fn get_status_moves_a_finished_queued_job_to_awaiting_plate_clear() -> TestResul
             ..
         }
     ));
+    Ok(())
+}
+
+#[test]
+fn an_offline_printer_can_still_have_its_plate_cleared() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = setup(&dir)?;
+    let file = dir
+        .path()
+        .join("prints/one.gcode.3mf")
+        .display()
+        .to_string();
+    queue(&service, &["add", &file, "--printer", "p1s-shelf"])?;
+    queue(&service, &["start", "--printer", "p1s-shelf"])?;
+    let clear = queue(&service, &["confirm-clear", "--printer", "p1s-shelf"])?;
+    assert_eq!(clear["camera_status"], "unavailable");
+    service.resolve_approval(&approval_id(&clear)?, ApprovalDecision::Approve, true)?;
+    let q = QueueStore::new(service.queue_file.clone()).load()?;
+    assert_eq!(
+        q.plate(&PrinterId::parse("p1s-shelf")?),
+        PlateReadiness::Ready
+    );
     Ok(())
 }
