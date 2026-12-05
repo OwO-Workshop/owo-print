@@ -507,7 +507,17 @@ dependencies = [
 name = "owo-print-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "libc",
  "owo-print-core",
+ "owo-print-slicer",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "toml",
+ "zip",
 ]
 
 [[package]]
@@ -519,6 +529,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "toml",

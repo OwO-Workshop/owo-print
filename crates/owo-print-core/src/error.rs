@@ -37,6 +37,12 @@ pub enum PrintError {
     #[error("invalid AMS filament mapping: {0}")]
     InvalidAmsMapping(String),
 
+    #[error("physical safety check rejected: {0}")]
+    SafetyRejected(String),
+
+    #[error("invalid approval id: {0}")]
+    InvalidApprovalId(String),
+
     #[error("printer protocol error: {0}")]
     ProtocolError(String),
 

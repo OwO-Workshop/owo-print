@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `owo-print mcp`: stdio MCP (`2025-03-26`) bridge to `owo-printd` over Service RPC v1.
+//!
+//! Fails closed: a missing, malformed, symlinked, or non-`0600` `mcp-policy.toml` exposes
+//! zero tools. Every `tools/call` appends a redacted line (no argument bodies) to the audit log.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use owo_print_slicer::DEFAULT_SLICE_TIMEOUT_SECS;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::catalog;
+use crate::descriptor::SERVICE_NAME;
+use crate::ipc::{
+    IpcError, RpcClient, ServiceToolDef, ToolCallResult, ToolContent, read_frame_bytes, write_frame,
+};
+use crate::paths::Paths;
+use crate::secure_fs::{ensure_private_dir, euid, read_private_file};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+const MAX_POLICY_BYTES: u64 = 64 * 1024;
+
+/// Covers the slowest tool (`slice_model`, 300 s slicer timeout) plus margin.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(DEFAULT_SLICE_TIMEOUT_SECS + 30);
+
+/// `mcp-policy.schema.json` `policyTier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyTier {
+    Off,
+    ReadOnly,
+    PromptUser,
+    Allow,
+}
+
+/// `[audit]` settings honored by the bridge. Argument bodies are always redacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditSettings {
+    pub enabled: bool,
+    /// The log rotates to `<path>.1` before a write would exceed this.
+    pub max_file_bytes: u64,
+}
+
+impl Default for AuditSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_file_bytes: DEFAULT_AUDIT_MAX_BYTES,
+        }
+    }
+}
+
+/// What the bridge needs from `mcp-policy.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// Effective `print` tier: `services.print.mode`, else `default_action`.
+    pub tier: PolicyTier,
+    pub audit: AuditSettings,
+}
+
+const DEFAULT_AUDIT_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+fn yes() -> bool {
+    true
+}
+
+fn default_audit_max() -> u64 {
+    DEFAULT_AUDIT_MAX_BYTES
+}
+
+// Mirrors mcp-policy.schema.json closely enough that unknown keys and const violations fail
+// closed; other services' tables are owo-control's to validate.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyFile {
+    schema_version: i64,
+    default_action: PolicyTier,
+    #[serde(default = "yes")]
+    fail_closed_on_invalid: bool,
+    #[serde(default = "yes")]
+    immutable_via_mcp: bool,
+    #[serde(default)]
+    services: ServicesPolicy,
+    #[serde(default)]
+    #[allow(dead_code)]
+    profiles: Option<toml::Table>,
+    #[serde(default)]
+    audit: Option<AuditPolicy>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct ServicesPolicy {
+    print: Option<PrintPolicy>,
+    control: Option<toml::Table>,
+    mux: Option<toml::Table>,
+    speak: Option<toml::Table>,
+    hardware: Option<toml::Table>,
+    config: Option<toml::Table>,
+    harness: Option<toml::Table>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrintPolicy {
+    mode: PolicyTier,
+    #[serde(default = "yes")]
+    require_approval_for_physical_actions: bool,
+    #[serde(default)]
+    allow_unapproved_start_print: bool,
+    #[serde(default)]
+    allow_unapproved_temps: bool,
+    #[serde(default)]
+    allow_unapproved_stop_print: bool,
+    #[serde(default)]
+    allow_unapproved_gcode: bool,
+    #[serde(default)]
+    allow_public_ip_connections: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct AuditPolicy {
+    #[serde(default = "yes")]
+    enabled: bool,
+    log_path: Option<String>,
+    redact_arguments: Option<bool>,
+    #[serde(default = "default_audit_max")]
+    max_file_bytes: u64,
+    retention_days: Option<u32>,
+}
+
+/// Parses policy TOML, failing on unknown keys and on any schema `const` violation.
+pub fn parse_policy(raw: &str) -> Result<Policy, String> {
+    let file: PolicyFile = toml::from_str(raw)
+        .map_err(|err| format!("mcp-policy.toml is invalid: {}", err.message()))?;
+    if file.schema_version != 1 {
+        return Err("mcp-policy.toml schema_version must be 1".to_owned());
+    }
+    if !file.fail_closed_on_invalid || !file.immutable_via_mcp {
+        return Err(
+            "mcp-policy.toml fail_closed_on_invalid and immutable_via_mcp must be true".to_owned(),
+        );
+    }
+    let tier = match file.services.print {
+        None => file.default_action,
+        Some(p) => {
+            let unsafe_flags = !p.require_approval_for_physical_actions
+                || p.allow_unapproved_start_print
+                || p.allow_unapproved_temps
+                || p.allow_unapproved_stop_print
+                || p.allow_unapproved_gcode
+                || p.allow_public_ip_connections;
+            if unsafe_flags {
+                return Err(
+                    "mcp-policy.toml services.print may not waive approval or LAN-only rules"
+                        .to_owned(),
+                );
+            }
+            p.mode
+        }
+    };
+    let audit = match file.audit {
+        None => AuditSettings::default(),
+        Some(a) => {
+            if !(65_536..=52_428_800).contains(&a.max_file_bytes) {
+                return Err(
+                    "mcp-policy.toml audit.max_file_bytes must be 65536..=52428800".to_owned(),
+                );
+            }
+            AuditSettings {
+                enabled: a.enabled,
+                max_file_bytes: a.max_file_bytes,
+            }
+        }
+    };
+    Ok(Policy { tier, audit })
+}
+
+/// Loads the policy fail-closed; the error says why the tier collapsed to `off`.
+pub fn load_policy(path: &Path) -> Result<Policy, String> {
+    match read_private_file(path, MAX_POLICY_BYTES) {
+        Ok(Some(raw)) => parse_policy(&raw),
+        Ok(None) => Err(format!("{} not found", path.display())),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Tools visible at `tier`: none when `off`, read tools only when `read-only`.
+#[must_use]
+pub fn tools_for_tier(tier: PolicyTier) -> Vec<ServiceToolDef> {
+    catalog::tools()
+        .into_iter()
+        .filter(|t| match tier {
+            PolicyTier::Off => false,
+            PolicyTier::ReadOnly => t.read_only,
+            PolicyTier::PromptUser | PolicyTier::Allow => !t.destructive,
+        })
+        .collect()
+}
+
+/// Stdio MCP server forwarding permitted tool calls to the daemon socket.
+#[derive(Debug, Clone)]
+pub struct McpBridge {
+    pub policy_path: PathBuf,
+    pub audit_path: PathBuf,
+    pub socket_path: PathBuf,
+    pub call_timeout: Duration,
+}
+
+impl McpBridge {
+    #[must_use]
+    pub fn new(paths: &Paths) -> Self {
+        Self {
+            policy_path: paths.mcp_policy(),
+            audit_path: paths.audit_log(),
+            socket_path: paths.socket(),
+            call_timeout: DEFAULT_CALL_TIMEOUT,
+        }
+    }
+
+    /// Serves NDJSON JSON-RPC 2.0 until EOF on `reader`; returns on any stdin I/O error.
+    pub fn serve<R: BufRead, W: Write>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<(), IpcError> {
+        loop {
+            let raw = match read_frame_bytes(&mut reader) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => return Ok(()),
+                Err(err @ IpcError::FrameTooLarge { .. }) => {
+                    write_frame(
+                        &mut writer,
+                        &rpc_error(Value::Null, -32700, &err.to_string()),
+                    )?;
+                    // Drop the rest of the oversized line so its tail is never parsed as a request.
+                    reader.skip_until(b'\n')?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if raw.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let reply = match serde_json::from_slice::<Value>(&raw) {
+                Ok(req) => self.handle(&req),
+                Err(err) => Some(rpc_error(
+                    Value::Null,
+                    -32700,
+                    &format!("parse error: {err}"),
+                )),
+            };
+            if let Some(reply) = reply {
+                write_frame(&mut writer, &reply)?;
+            }
+        }
+    }
+
+    fn handle(&self, req: &Value) -> Option<Value> {
+        // No id: a notification (e.g. notifications/initialized) gets no reply.
+        let id = req.get("id")?.clone();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(Value::Null);
+        let result = match method {
+            "initialize" => json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "owo-print-mcp", "version": env!("CARGO_PKG_VERSION") },
+            }),
+            "ping" => json!({}),
+            "tools/list" => {
+                let tools: Vec<Value> = tools_for_tier(self.policy().tier)
+                    .into_iter()
+                    .map(|t| json!({ "name": t.name, "description": t.description, "inputSchema": t.input_schema }))
+                    .collect();
+                json!({ "tools": tools })
+            }
+            "tools/call" => match self.call_tool(&params) {
+                Ok(result) => json!(result),
+                Err((code, message)) => return Some(rpc_error(id, code, &message)),
+            },
+            other => return Some(rpc_error(id, -32601, &format!("method not found: {other}"))),
+        };
+        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    fn policy(&self) -> Policy {
+        load_policy(&self.policy_path).unwrap_or_else(|reason| {
+            eprintln!("owo-print mcp: policy fails closed to off: {reason}");
+            Policy {
+                tier: PolicyTier::Off,
+                audit: AuditSettings::default(),
+            }
+        })
+    }
+
+    fn call_tool(&self, params: &Value) -> Result<ToolCallResult, (i32, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or((-32602, "tools/call requires string 'name'".to_owned()))?;
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let arg_bytes = serde_json::to_vec(&arguments).map_or(0, |b| b.len());
+
+        let policy = self.policy();
+        let Some(tool) = tools_for_tier(policy.tier)
+            .into_iter()
+            .find(|t| t.name == name)
+        else {
+            // Unknown names are agent-controlled text, so they never reach the audit log verbatim.
+            let known = catalog::tools().into_iter().any(|t| t.name == name);
+            self.audit(
+                &policy.audit,
+                if known { name } else { "<unknown>" },
+                "denied",
+                arg_bytes,
+            );
+            return Err((
+                -32003,
+                format!("tool '{name}' is not permitted by active mcp-policy.toml"),
+            ));
+        };
+
+        let result = RpcClient::connect(&self.socket_path, self.call_timeout)
+            .and_then(|mut client| client.call_tool(name, arguments))
+            .unwrap_or_else(|err| ToolCallResult {
+                content: vec![ToolContent::text(format!("owo-printd call failed: {err}"))],
+                is_error: true,
+            });
+        let decision = match (result.is_error, tool.read_only) {
+            (true, _) => "error",
+            (false, true) => "allow",
+            (false, false) => "prompt-user",
+        };
+        self.audit(&policy.audit, name, decision, arg_bytes);
+        Ok(result)
+    }
+
+    /// Appends one redacted JSONL entry; failures are reported on stderr, never to the agent.
+    fn audit(&self, settings: &AuditSettings, tool: &str, decision: &str, arg_bytes: usize) {
+        if !settings.enabled {
+            return;
+        }
+        if let Err(err) = append_audit(
+            &self.audit_path,
+            settings.max_file_bytes,
+            tool,
+            decision,
+            arg_bytes,
+        ) {
+            eprintln!("owo-print mcp: audit write failed: {err}");
+        }
+    }
+}
+
+fn append_audit(
+    path: &Path,
+    max_file_bytes: u64,
+    tool: &str,
+    decision: &str,
+    arg_bytes: usize,
+) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "audit path has no parent"))?;
+    ensure_private_dir(dir)?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut line = serde_json::to_vec(&json!({
+        "ts": ts,
+        "pid": std::process::id(),
+        "service": SERVICE_NAME,
+        "tool": tool,
+        "decision": decision,
+        "arg_bytes": arg_bytes,
+        "redacted": true,
+    }))?;
+    line.push(b'\n');
+    let mut file = open_audit(path)?;
+    if file.metadata()?.len() + line.len() as u64 > max_file_bytes {
+        drop(file);
+        let mut rotated = path.as_os_str().to_owned();
+        rotated.push(".1");
+        fs::rename(path, rotated)?;
+        file = open_audit(path)?;
+    }
+    file.write_all(&line)
+}
+
+/// Opens the log for append (`O_NOFOLLOW`), refusing a foreign-owned or non-`0600` file.
+fn open_audit(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != euid() || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "audit log must be a regular 0600 file owned by the current user",
+        ));
+    }
+    Ok(file)
+}
+
+fn rpc_error(id: Value, code: i32, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}

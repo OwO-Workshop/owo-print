@@ -1,0 +1,741 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tool catalog shape and `PrintService` dispatch: read tools, approval-only physical tools,
+//! file-argument confinement, immutable staged uploads, and secret hygiene.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{Cursor, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use common::{SimBackend, TestDir, TestResult, fleet};
+use owo_print_cli::catalog;
+use owo_print_cli::ipc::{PeerCredentials, ServiceHandler, ToolCallResult};
+use owo_print_cli::paths::Paths;
+use owo_print_cli::service::{BACKEND_NOT_CONNECTED, PrintService, load_fleet};
+use owo_print_core::{
+    ApprovalId, FleetConfig, GcodeState, LightMode, NozzleState, PrinterCommand, PrinterId,
+    PrinterTelemetry, SpeedProfile,
+};
+use owo_print_slicer::{
+    ModelInfo, SliceOutput, SliceRequest, SlicedArchiveManifest, SlicerBackend, SlicerError,
+    SlicerKind, SlicerProbe,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+const READ_TOOLS: [&str; 8] = [
+    "owo_print_list_printers",
+    "owo_print_get_status",
+    "owo_print_get_ams_vortek",
+    "owo_print_get_camera_snapshot",
+    "owo_print_list_files",
+    "owo_print_slice_model",
+    "owo_print_inspect_3mf",
+    "owo_print_get_approval",
+];
+
+const PHYSICAL_TOOLS: [&str; 8] = [
+    "owo_print_upload_and_start_print",
+    "owo_print_pause_print",
+    "owo_print_resume_print",
+    "owo_print_stop_print",
+    "owo_print_set_temps",
+    "owo_print_set_chamber_light",
+    "owo_print_set_speed_profile",
+    "owo_print_send_gcode",
+];
+
+const ACCESS_CODE_SENTINEL: &str = "Zq9Sentl";
+
+fn ok_json(result: &ToolCallResult) -> BoxResult<Value> {
+    let text = &result.content.first().ok_or("empty content")?.text;
+    if result.is_error {
+        return Err(format!("unexpected tool error: {text}").into());
+    }
+    Ok(serde_json::from_str(text)?)
+}
+
+fn err_text(result: &ToolCallResult) -> String {
+    assert!(result.is_error, "expected isError result");
+    result
+        .content
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn h2c_telemetry() -> PrinterTelemetry {
+    PrinterTelemetry {
+        gcode_state: GcodeState::Running,
+        bed_temp_c: Some(55.0),
+        nozzles: vec![NozzleState {
+            index: 0,
+            temp_c: 215.0,
+            target_temp_c: 220.0,
+            nozzle_type: "hardened_steel".to_owned(),
+            nozzle_diameter_mm: 0.4,
+            is_active: true,
+        }],
+        ..PrinterTelemetry::default()
+    }
+}
+
+fn service_with_sim(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
+    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    let sim = Arc::new(SimBackend::new(
+        Some(h2c_telemetry()),
+        vec![0xFF, 0xD8, 0xFF, 0xD9],
+    ));
+    service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, sim.clone());
+    Ok((service, sim))
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> BoxResult<PathBuf> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)?;
+    Ok(path.to_path_buf())
+}
+
+/// Smallest archive `inspect_3mf` accepts: one plate with heater targets in its header.
+fn sliced_archive(nozzle_c: u32) -> BoxResult<Vec<u8>> {
+    let slice_info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<config><plate><metadata key="index" value="1"/></plate></config>"#;
+    let gcode = format!(
+        "; HEADER_BLOCK_START\n; nozzle_temperature = {nozzle_c}\n; bed_temperature = 60\nG28\n"
+    );
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        zip.start_file("Metadata/slice_info.config", SimpleFileOptions::default())?;
+        zip.write_all(slice_info.as_bytes())?;
+        zip.start_file("Metadata/plate_1.gcode", SimpleFileOptions::default())?;
+        zip.write_all(gcode.as_bytes())?;
+        zip.finish()?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// `owo-control` `normalize_wire_tool_name("print", name)` acceptance rules.
+fn passes_owo_control_normalization(name: &str) -> bool {
+    name.strip_prefix("owo_print_").is_some_and(|action| {
+        !action.is_empty()
+            && action
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }) && name.len() <= 64
+}
+
+#[test]
+fn catalog_has_exactly_the_16_wire_names_with_strict_schemas_and_classification() {
+    let tools = catalog::tools();
+    let names: BTreeSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    let expected: BTreeSet<&str> = READ_TOOLS.iter().chain(&PHYSICAL_TOOLS).copied().collect();
+    assert_eq!(tools.len(), 16);
+    assert_eq!(names, expected);
+    for tool in &tools {
+        assert!(
+            passes_owo_control_normalization(&tool.name),
+            "{}",
+            tool.name
+        );
+        assert_eq!(tool.input_schema["type"], json!("object"));
+        assert_eq!(
+            tool.input_schema["additionalProperties"],
+            json!(false),
+            "{}",
+            tool.name
+        );
+        assert!(!tool.destructive, "{} must not be destructive", tool.name);
+        assert_eq!(
+            tool.read_only,
+            READ_TOOLS.contains(&tool.name.as_str()),
+            "{}",
+            tool.name
+        );
+    }
+}
+
+#[test]
+fn physical_tools_only_stage_approvals_and_never_touch_the_printer() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    let calls = [
+        (
+            "owo_print_pause_print",
+            json!({ "printer_id": "h2c-desk" }),
+            false,
+            PrinterCommand::Pause,
+        ),
+        (
+            "owo_print_resume_print",
+            json!({ "printer_id": "h2c-desk" }),
+            false,
+            PrinterCommand::Resume,
+        ),
+        (
+            "owo_print_stop_print",
+            json!({ "printer_id": "h2c-desk" }),
+            true,
+            PrinterCommand::Stop,
+        ),
+        (
+            "owo_print_set_temps",
+            json!({ "printer_id": "h2c-desk", "chamber_c": 45 }),
+            false,
+            PrinterCommand::SetChamberTemp { target_c: 45 },
+        ),
+        (
+            "owo_print_set_chamber_light",
+            json!({ "printer_id": "h2c-desk", "mode": "on" }),
+            false,
+            PrinterCommand::SetLight {
+                node: "chamber_light".to_owned(),
+                mode: LightMode::On,
+            },
+        ),
+        (
+            "owo_print_set_speed_profile",
+            json!({ "printer_id": "h2c-desk", "profile": "sport" }),
+            false,
+            PrinterCommand::SetSpeedProfile(SpeedProfile::Sport),
+        ),
+        (
+            "owo_print_send_gcode",
+            json!({ "printer_id": "h2c-desk", "lines": ["G28"] }),
+            true,
+            PrinterCommand::SendGcodeLine {
+                gcode: "G28".to_owned(),
+                allow_while_running: false,
+            },
+        ),
+    ];
+    for (tool, args, danger, command) in calls {
+        let staged = ok_json(&service.call(tool, args))?;
+        assert_eq!(staged["status"], json!("prompt_user_required"), "{tool}");
+        assert_eq!(staged["can_agent_self_approve"], json!(false));
+        assert_eq!(staged["danger"], json!(danger), "{tool}");
+        let id = staged["approval_id"].as_str().ok_or("no approval id")?;
+        assert!(id.starts_with("apr_") && id.len() == 36);
+
+        let record = service
+            .approvals
+            .get(&ApprovalId::parse(id)?)?
+            .ok_or("record missing")?;
+        assert_eq!(record.action.commands, vec![command], "{tool}");
+        assert!(record.action.current_telemetry.is_some());
+
+        let polled =
+            ok_json(&service.call("owo_print_get_approval", json!({ "approval_id": id })))?;
+        assert_eq!(polled["status"], json!("pending"));
+        assert_eq!(polled["tool"], json!(tool));
+        assert_eq!(polled["can_agent_self_approve"], json!(false));
+    }
+    assert_eq!(
+        sim.mutations(),
+        0,
+        "physical tools must never reach the backend"
+    );
+
+    let unknown = service.call(
+        "owo_print_get_approval",
+        json!({ "approval_id": "apr_0123456789abcdef0123456789abcdef" }),
+    );
+    assert!(err_text(&unknown).contains("unknown approval_id"));
+    let malformed = service.call("owo_print_get_approval", json!({ "approval_id": "apr_x" }));
+    assert!(err_text(&malformed).contains("invalid approval id"));
+    Ok(())
+}
+
+#[test]
+fn resume_card_carries_a_camera_snapshot_and_current_temps_in_summary() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    ok_json(&service.call(
+        "owo_print_resume_print",
+        json!({ "printer_id": "h2c-desk" }),
+    ))?;
+    let temps = ok_json(&service.call(
+        "owo_print_set_temps",
+        json!({ "printer_id": "h2c-desk", "nozzle_c": 230 }),
+    ))?;
+    assert!(
+        temps["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("nozzle 0 215 -> 230 C")
+    );
+    assert_eq!(fs::read_dir(&service.snapshot_dir)?.count(), 1);
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
+fn physical_tools_reject_unsafe_or_malformed_input_before_staging() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    let cases = [
+        // One case each for the core temperature and G-code validators (unit-tested in core).
+        (
+            "owo_print_set_temps",
+            json!({ "printer_id": "h2c-desk", "nozzle_c": 351 }),
+            "exceeds",
+        ),
+        (
+            "owo_print_send_gcode",
+            json!({ "printer_id": "h2c-desk", "lines": ["M303 E0 S200"] }),
+            "hard-blocked",
+        ),
+        // Checks the service owns.
+        (
+            "owo_print_set_temps",
+            json!({ "printer_id": "p1s-shelf", "nozzle_c": 200, "nozzle_index": 1 }),
+            "nozzle_index",
+        ),
+        (
+            "owo_print_set_temps",
+            json!({ "printer_id": "h2c-desk" }),
+            "at least one",
+        ),
+        (
+            "owo_print_set_chamber_light",
+            json!({ "printer_id": "h2c-desk", "mode": "flashing" }),
+            "invalid arguments",
+        ),
+        (
+            "owo_print_set_speed_profile",
+            json!({ "printer_id": "h2c-desk", "profile": "warp" }),
+            "invalid arguments",
+        ),
+        (
+            "owo_print_pause_print",
+            json!({ "printer_id": "h2c-desk", "force": true }),
+            "unknown field",
+        ),
+        (
+            "owo_print_pause_print",
+            json!({ "printer_id": "../etc" }),
+            "printer id",
+        ),
+        (
+            "owo_print_pause_print",
+            json!({ "printer_id": "ghost" }),
+            "unknown printer_id",
+        ),
+        (
+            "owo_print_send_gcode",
+            json!({ "printer_id": "h2c-desk", "lines": ["G28"], "allowlist": ["M303"] }),
+            "unknown field",
+        ),
+        (
+            "owo_print_upload_and_start_print",
+            json!({ "printer_id": "h2c-desk", "file_path": "relative.gcode.3mf" }),
+            "absolute path",
+        ),
+        (
+            "owo_print_upload_and_start_print",
+            json!({ "printer_id": "h2c-desk", "file_path": "/a/../b.gcode.3mf" }),
+            "absolute path",
+        ),
+        (
+            "owo_print_upload_and_start_print",
+            json!({ "printer_id": "h2c-desk", "file_path": "/a/b\u{0}.gcode.3mf" }),
+            "absolute path",
+        ),
+    ];
+    for (tool, args, needle) in cases {
+        let text = err_text(&service.call(tool, args.clone()));
+        assert!(text.contains(needle), "{tool} {args}: {text}");
+    }
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
+fn upload_and_start_stages_an_immutable_hashed_private_copy() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    let archive = sliced_archive(220)?;
+    let source = write_file(&dir.path().join("prints/benchy.gcode.3mf"), &archive)?;
+
+    let staged = ok_json(&service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "file_path": source }),
+    ))?;
+    assert_eq!(staged["status"], json!("prompt_user_required"));
+    let id = ApprovalId::parse(staged["approval_id"].as_str().ok_or("no id")?)?;
+    let record = service.approvals.get(&id)?.ok_or("record missing")?;
+    let upload = record.action.upload.ok_or("no staged upload")?;
+
+    assert_ne!(upload.local_path, source.canonicalize()?);
+    assert!(upload.local_path.starts_with(&service.upload_dir));
+    assert_eq!(upload.target.remote_filename, "benchy.gcode.3mf");
+    assert_eq!(upload.size_bytes, archive.len() as u64);
+    assert_eq!(upload.sha256_hex, sha_hex(&archive));
+    assert_eq!(fs::metadata(&upload.local_path)?.mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&service.upload_dir)?.mode() & 0o777, 0o700);
+    assert!(record.action.camera_snapshot.is_some());
+    match record.action.commands.as_slice() {
+        [PrinterCommand::StartProjectFile(req)] => {
+            assert_eq!(req.file, "benchy.gcode.3mf");
+            assert_eq!(req.plate_index, 1);
+            assert!(!req.use_ams);
+        }
+        other => return Err(format!("unexpected commands {other:?}").into()),
+    }
+
+    fs::write(&source, b"swapped after staging")?;
+    assert_eq!(
+        fs::read(&upload.local_path)?,
+        archive,
+        "staged copy must not follow the source"
+    );
+    assert_eq!(sim.mutations(), 0);
+
+    // A plate header hotter than the printer allows is rejected and its copy removed.
+    let hot = write_file(
+        &dir.path().join("prints/hot.gcode.3mf"),
+        &sliced_archive(400)?,
+    )?;
+    let text = err_text(&service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "p1s-shelf", "file_path": hot }),
+    ));
+    assert!(text.contains("exceeds"), "{text}");
+    assert_eq!(fs::read_dir(&service.upload_dir)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn file_arguments_are_confined_to_home_and_refuse_symlinks() -> TestResult {
+    let home = TestDir::new()?;
+    let outside = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&home)?;
+    let foreign = write_file(&outside.path().join("x.gcode.3mf"), &sliced_archive(220)?)?;
+    let target = write_file(&home.path().join("real.gcode.3mf"), &sliced_archive(220)?)?;
+    let link = home.path().join("link.gcode.3mf");
+    symlink(&target, &link)?;
+
+    for (tool, args, needle) in [
+        (
+            "owo_print_inspect_3mf",
+            json!({ "path": foreign }),
+            "inside the home directory",
+        ),
+        (
+            "owo_print_inspect_3mf",
+            json!({ "path": link }),
+            "not a symlink",
+        ),
+        (
+            "owo_print_inspect_3mf",
+            json!({ "path": home.path() }),
+            "regular file",
+        ),
+        (
+            "owo_print_upload_and_start_print",
+            json!({ "printer_id": "h2c-desk", "file_path": foreign }),
+            "inside the home directory",
+        ),
+        (
+            "owo_print_upload_and_start_print",
+            json!({ "printer_id": "h2c-desk", "file_path": link }),
+            "not a symlink",
+        ),
+    ] {
+        let text = err_text(&service.call(tool, args.clone()));
+        assert!(text.contains(needle), "{tool} {args}: {text}");
+    }
+    let manifest = ok_json(&service.call("owo_print_inspect_3mf", json!({ "path": target })))?;
+    assert_eq!(manifest["plates"][0]["index"], json!(1));
+    Ok(())
+}
+
+type SliceGate = (Mutex<mpsc::Sender<()>>, Mutex<mpsc::Receiver<()>>);
+
+struct RecordingSlicer {
+    requests: Mutex<Vec<SliceRequest>>,
+    /// When set, `slice` reports entry and then blocks until released.
+    gate: Option<SliceGate>,
+}
+
+impl RecordingSlicer {
+    fn recorded(&self) -> BoxResult<Vec<SliceRequest>> {
+        Ok(self.requests.lock().map_err(|_| "poisoned")?.clone())
+    }
+}
+
+fn unused(field: &'static str) -> SlicerError {
+    SlicerError::InvalidArgument {
+        field,
+        reason: "unused".to_owned(),
+    }
+}
+
+impl SlicerBackend for RecordingSlicer {
+    fn probe(&self) -> Result<SlicerProbe, SlicerError> {
+        Err(unused("probe"))
+    }
+
+    fn inspect_model(&self, _model_path: &Path) -> Result<ModelInfo, SlicerError> {
+        Err(unused("inspect"))
+    }
+
+    fn slice(&self, request: &SliceRequest) -> Result<SliceOutput, SlicerError> {
+        if let Some((entered, release)) = &self.gate {
+            entered
+                .lock()
+                .map_err(|_| unused("lock"))?
+                .send(())
+                .map_err(|_| unused("send"))?;
+            release
+                .lock()
+                .map_err(|_| unused("lock"))?
+                .recv()
+                .map_err(|_| unused("recv"))?;
+        }
+        self.requests
+            .lock()
+            .map_err(|_| unused("lock"))?
+            .push(request.clone());
+        Ok(SliceOutput {
+            output_path: request.output_path.clone(),
+            manifest: SlicedArchiveManifest::default(),
+            duration_ms: 7,
+            slicer_kind: SlicerKind::OrcaSlicer,
+        })
+    }
+}
+
+#[test]
+fn slice_output_is_confined_to_the_private_slices_dir_and_never_overwrites() -> TestResult {
+    let dir = TestDir::new()?;
+    let mut service = PrintService::new(FleetConfig::default(), &Paths::rooted_at(dir.path()));
+    let model = write_file(&dir.path().join("models/cube.stl"), b"solid cube")?;
+    let args = |out: &str| json!({ "input_models": [model], "output_path": out });
+    let no_slicer = service.call("owo_print_slice_model", args("cube.gcode.3mf"));
+    assert!(err_text(&no_slicer).contains("OWO_PRINT_SLICER_BIN"));
+
+    let slicer = Arc::new(RecordingSlicer {
+        requests: Mutex::new(Vec::new()),
+        gate: None,
+    });
+    service.slicer = Some(slicer.clone());
+    let out = ok_json(&service.call("owo_print_slice_model", args("cube.gcode.3mf")))?;
+    assert_eq!(out["slicer_kind"], json!("orca-slicer"));
+    let recorded = slicer.recorded()?;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].input_models, vec![model.canonicalize()?]);
+    assert_eq!(
+        recorded[0].output_path,
+        service.slices_dir.join("cube.gcode.3mf")
+    );
+    assert_eq!(fs::metadata(&service.slices_dir)?.mode() & 0o777, 0o700);
+
+    let inside = service.slices_dir.join("two.gcode.3mf");
+    ok_json(&service.call("owo_print_slice_model", args(&inside.to_string_lossy())))?;
+
+    let zshrc = write_file(&dir.path().join(".zshrc"), b"export PATH=keep")?;
+    fs::write(service.slices_dir.join("taken.gcode.3mf"), b"old")?;
+    let elsewhere = dir.path().join("elsewhere.gcode.3mf");
+    for (out, needle) in [
+        (zshrc.to_string_lossy().into_owned(), "directly inside"),
+        (".zshrc".to_owned(), ".gcode.3mf"),
+        ("cube.stl".to_owned(), ".gcode.3mf"),
+        ("taken.gcode.3mf".to_owned(), "already exists"),
+        (elsewhere.to_string_lossy().into_owned(), "directly inside"),
+    ] {
+        let text = err_text(&service.call("owo_print_slice_model", args(&out)));
+        assert!(text.contains(needle), "{out}: {text}");
+    }
+    assert_eq!(fs::read(&zshrc)?, b"export PATH=keep");
+
+    let bad_input = json!({ "input_models": ["/m/../etc/passwd"], "output_path": "x.gcode.3mf" });
+    assert!(err_text(&service.call("owo_print_slice_model", bad_input)).contains("input_models"));
+    assert_eq!(slicer.recorded()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn only_one_slice_runs_at_a_time() -> TestResult {
+    let dir = TestDir::new()?;
+    let mut service = PrintService::new(FleetConfig::default(), &Paths::rooted_at(dir.path()));
+    let model = write_file(&dir.path().join("cube.stl"), b"solid cube")?;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    service.slicer = Some(Arc::new(RecordingSlicer {
+        requests: Mutex::new(Vec::new()),
+        gate: Some((Mutex::new(entered_tx), Mutex::new(release_rx))),
+    }));
+    let service = Arc::new(service);
+
+    let first = {
+        let service = Arc::clone(&service);
+        let args = json!({ "input_models": [model], "output_path": "a.gcode.3mf" });
+        thread::spawn(move || service.call("owo_print_slice_model", args))
+    };
+    entered_rx.recv_timeout(Duration::from_secs(5))?;
+    let second = service.call(
+        "owo_print_slice_model",
+        json!({ "input_models": [model], "output_path": "b.gcode.3mf" }),
+    );
+    assert!(err_text(&second).contains("already running"));
+    release_tx.send(())?;
+    ok_json(&first.join().map_err(|_| "slice thread panicked")?)?;
+    Ok(())
+}
+
+#[test]
+fn live_read_tools_use_the_backend_registry_and_fail_typed_without_one() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+
+    let status =
+        ok_json(&service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" })))?;
+    assert_eq!(status["gcode_state"], json!("running"));
+    assert_eq!(status["bed_temp_c"], json!(55.0));
+    let ams = ok_json(&service.call(
+        "owo_print_get_ams_vortek",
+        json!({ "printer_id": "h2c-desk" }),
+    ))?;
+    assert_eq!(ams["printer_id"], json!("h2c-desk"));
+
+    for tool in [
+        "owo_print_get_status",
+        "owo_print_get_ams_vortek",
+        "owo_print_get_camera_snapshot",
+    ] {
+        let text = err_text(&service.call(tool, json!({ "printer_id": "p1s-shelf" })));
+        assert_eq!(text, BACKEND_NOT_CONNECTED, "{tool}");
+    }
+    let files =
+        err_text(&service.call("owo_print_list_files", json!({ "printer_id": "h2c-desk" })));
+    assert!(files.contains("#23"));
+
+    let listed = ok_json(&service.call("owo_print_list_printers", json!({})))?;
+    assert_eq!(listed["printers"][0]["backend_connected"], json!(true));
+    assert_eq!(listed["printers"][0]["default"], json!(true));
+    assert_eq!(listed["printers"][1]["backend_connected"], json!(false));
+    Ok(())
+}
+
+#[test]
+fn camera_snapshot_is_atomic_0600_unique_and_prunes_stale_frames() -> TestResult {
+    let dir = TestDir::new()?;
+    let (mut service, _sim) = service_with_sim(&dir)?;
+    let stale = write_file(&service.snapshot_dir.join("h2c-desk-old.jpg"), b"old")?;
+    fs::set_permissions(&service.snapshot_dir, fs::Permissions::from_mode(0o700))?;
+    fs::File::options()
+        .write(true)
+        .open(&stale)?
+        .set_modified(SystemTime::now() - Duration::from_secs(700))?;
+
+    let snapshot = json!({ "printer_id": "h2c-desk" });
+    let snap = ok_json(&service.call("owo_print_get_camera_snapshot", snapshot.clone()))?;
+    let again = ok_json(&service.call("owo_print_get_camera_snapshot", snapshot.clone()))?;
+    assert_ne!(snap["path"], again["path"], "names must not collide");
+    assert!(!stale.exists(), "snapshots older than 600 s are pruned");
+    assert_eq!(
+        fs::read_dir(&service.snapshot_dir)?.count(),
+        2,
+        "no temp files left behind"
+    );
+
+    let path = Path::new(snap["path"].as_str().ok_or("no path")?);
+    assert_eq!(fs::read(path)?, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    assert_eq!(fs::metadata(path)?.mode() & 0o777, 0o600);
+    assert_eq!(snap["sha256"], json!(sha_hex(&[0xFF, 0xD8, 0xFF, 0xD9])));
+    assert!(
+        snap["captured_at"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z'))
+    );
+
+    service.max_snapshot_bytes = 3;
+    let capped = err_text(&service.call("owo_print_get_camera_snapshot", snapshot));
+    assert!(capped.contains("snapshot cap"));
+    Ok(())
+}
+
+#[test]
+fn fleet_loader_fails_closed_for_bad_mode_and_public_ips() -> TestResult {
+    let dir = TestDir::new()?;
+    let path = dir.path().join("print.toml");
+    assert_eq!(load_fleet(&path), (FleetConfig::default(), None));
+
+    fs::write(&path, common::FLEET_TOML)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert_eq!(load_fleet(&path).0.printers.len(), 2);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    let (fleet, err) = load_fleet(&path);
+    assert!(fleet.printers.is_empty() && err.is_some());
+
+    fs::write(&path, common::FLEET_TOML.replace("192.168.1.50", "8.8.8.8"))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(load_fleet(&path).0.printers.is_empty());
+    Ok(())
+}
+
+#[test]
+fn access_code_in_print_toml_never_leaks_into_health_or_tool_output() -> TestResult {
+    let dir = TestDir::new()?;
+    let path = dir.path().join("print.toml");
+    // The real leak path: an access code pasted into print.toml. TOML errors quote source
+    // lines, so the reported reason must stay generic.
+    fs::write(
+        &path,
+        format!(
+            "{}access_code = \"{ACCESS_CODE_SENTINEL}\"\n",
+            common::FLEET_TOML
+        ),
+    )?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let (fleet, config_error) = load_fleet(&path);
+    assert!(fleet.printers.is_empty());
+
+    let mut service = PrintService::new(fleet, &Paths::rooted_at(dir.path()));
+    service.config_error = config_error.clone();
+    let peer = PeerCredentials {
+        uid: 0,
+        gid: 0,
+        pid: None,
+        audit_token: None,
+    };
+    let health = serde_json::to_string(&service.health(&peer)?)?;
+    assert!(health.contains("degraded"));
+
+    let mut combined = format!("{config_error:?}{health}");
+    for tool in READ_TOOLS.iter().chain(&PHYSICAL_TOOLS) {
+        for args in [json!({}), json!({ "printer_id": "h2c-desk" })] {
+            let result = service.call(tool, args);
+            combined.extend(result.content.into_iter().map(|c| c.text));
+        }
+    }
+    combined.push_str(&serde_json::to_string(&catalog::tools())?);
+    assert!(!combined.contains(ACCESS_CODE_SENTINEL));
+    Ok(())
+}

@@ -16,10 +16,10 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter, policies, product
 
 ## Workspace Components
 
-- `crates/owo-print-core`: Pure-Rust domain model (`LanIpValidator`, `LanPrinterIp`, `LanGuard`, `LanSocketAddr`, `PrinterId`, `CredentialStore` / `MacOsKeychainStore`, `FleetConfig`, H2C Vortek/AMS domain, `PrinterBackend`; future safety-gate types).
+- `crates/owo-print-core`: Pure-Rust domain model (`LanIpValidator`, `LanPrinterIp`, `LanGuard`, `LanSocketAddr`, `PrinterId`, `CredentialStore` / `MacOsKeychainStore`, `FleetConfig`, H2C Vortek/AMS domain, `PrinterBackend`, `TempCaps` / `GcodeFilter` safety validators, `ApprovalQueue` staging seam for PRINT-07).
 - `crates/owo-print-bambu`: LAN-only Bambu Lab H2C/H2D/X1/P1/A1 MQTT-over-TLS (`:8883`) telemetry & command client (`BambuMqttClient`, sparse delta parser & ACS/Dev Mode rejection detector, pre-flight `ams_mapping`/`gcode_line` guards), Implicit FTPS (`:990`) `.gcode.3mf` uploader with `vsftpd` TLS session reuse (`BambuFtpsUploader`), local camera streamer (`BambuCameraStreamer`: H2C/H2D/X1 RTSPS `:322` + Apple Silicon VideoToolbox decode, P1/A1 `:6000` fallback JPEG-over-TLS), and `PinnedLanCertVerifier` with SHA-256 pinning & signature-verified TOFU capture.
 - `crates/owo-print-slicer`: Pure-Rust headless `OrcaSlicer`/`BambuStudio` CLI runner (`SlicerBackend`, `ArgvBuilder`, `CliSlicerBackend`, build-time `sim` `MockSlicerBackend`, binary discovery) and hardened `.3mf` metadata/thumbnail inspector (`inspect_3mf`).
-- `crates/owo-print-cli`: Native `arm64` CLI binary (`owo-print`, future `owo-printd` daemon & `owo-print mcp` stdio bridge).
+- `crates/owo-print-cli`: Native `arm64` binaries: `owo-print` CLI (incl. `owo-print mcp` stdio bridge) and `owo-printd` Service RPC v1 daemon (`0600` `control.sock`, `services/print.json`, 16 `owo_print_*` tools; physical tools only stage approvals). Live printer backends land in PRINT-06b (#23).
 - `.owo-spec/`: Read-only synced mirror of `OwO-Workshop/owo-spec` verified in CI (`check-owo-spec.yml`).
 
 ## Verification Commands

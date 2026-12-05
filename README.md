@@ -59,10 +59,10 @@ Every tool in **[The OwO Line](https://constdecimalserrno.dev/owo/)** works stan
 
 ## Workspace Layout
 
-- `crates/owo-print-core` — pure-Rust domain primitives (`LanIpValidator`, `LanPrinterIp`, `LanGuard`/`LanSocketAddr`, `PrinterId`, Keychain `CredentialStore`, `FleetConfig`, H2C Vortek/AMS domain, and `PrinterBackend`; upcoming Physical Safety Gate contracts).
+- `crates/owo-print-core` — pure-Rust domain primitives (`LanIpValidator`, `LanPrinterIp`, `LanGuard`/`LanSocketAddr`, `PrinterId`, Keychain `CredentialStore`, `FleetConfig`, H2C Vortek/AMS domain, `PrinterBackend`, `TempCaps`/`GcodeFilter` physical-safety validators, and the `ApprovalQueue` staging seam).
 - `crates/owo-print-bambu` — LAN-only Bambu Lab MQTT-over-TLS (`:8883`) client (`BambuMqttClient`), Implicit FTPS (`:990`) `.gcode.3mf` uploader with `vsftpd` TLS session reuse (`BambuFtpsUploader`), local camera streamer (`BambuCameraStreamer`: RTSPS `:322` with Apple Silicon VideoToolbox decode & P1/A1 `:6000` fallback), H2C Vortek + legacy sparse delta parser, ACS/Developer Mode rejection detection, pre-flight AMS/`gcode_line` guards, and `PinnedLanCertVerifier` (SHA-256 pinning + TOFU capture).
 - `crates/owo-print-slicer` — pure-Rust headless `OrcaSlicer`/`BambuStudio` CLI wrapper (`SlicerBackend`, `ArgvBuilder`, `CliSlicerBackend`, `sim`-gated `MockSlicerBackend`) and hardened `.3mf` metadata/thumbnail inspector (`inspect_3mf`).
-- `crates/owo-print-cli` — native Apple Silicon `owo-print` CLI skeleton (`--version`, `--help`, IP/ID validation helpers; upcoming `owo-printd` LAN daemon and `owo-print mcp` stdio bridge).
+- `crates/owo-print-cli` — native Apple Silicon `owo-print` CLI (`--version`, `--help`, IP/ID validation, `owo-print mcp` stdio bridge) and the `owo-printd` Service RPC v1 daemon exposing the 16 `owo_print_*` tools (physical actions only stage Micro-Approval Cards; live printer backends land in PRINT-06b).
 - `.owo-spec/` — read-only synced mirror of [`OwO-Workshop/owo-spec`](https://github.com/OwO-Workshop/owo-spec) verified in CI (`check-owo-spec.yml`). See [`.owo-spec/products/owo-print.md`](.owo-spec/products/owo-print.md) for the complete product design document.
 
 ## Security & Physical Safety Guarantees

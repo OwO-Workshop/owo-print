@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::env;
+use std::io;
 use std::process::ExitCode;
 
+use owo_print_cli::mcp::McpBridge;
+use owo_print_cli::paths::Paths;
 use owo_print_core::{LanIpValidator, PrinterId};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -18,6 +23,7 @@ OPTIONS:
 COMMANDS:
   validate-ip <IPV4>         Validate a pinned RFC 1918 / link-local LAN printer IP
   validate-id <PRINTER_ID>   Validate a canonical printer profile ID
+  mcp                        Serve owo_print_* MCP over stdio (bridges to owo-printd)
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,7 +60,27 @@ where
     }
 }
 
+fn run_mcp() -> ExitCode {
+    let served = Paths::from_env()
+        .map_err(|err| err.to_string())
+        .and_then(|paths| {
+            McpBridge::new(&paths)
+                .serve(io::stdin().lock(), io::stdout().lock())
+                .map_err(|err| err.to_string())
+        });
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    if env::args().skip(1).eq(["mcp"]) {
+        return run_mcp();
+    }
     match run_args(env::args()) {
         CommandOutput::Ok(out) => {
             print!("{out}");
