@@ -408,7 +408,7 @@ fn oversize_part_fails_before_any_slice() -> TestResult {
 }
 
 #[test]
-fn machine_preset_volume_replaces_the_table_and_bad_presets_stop_the_slice() -> TestResult {
+fn machine_preset_volume_bounds_the_fit_and_bad_presets_stop_the_slice() -> TestResult {
     let root = TestTempDir::new("preset-volume")?;
     let (pad, terminal) = hardware_fixture(root.path())?;
     let machine = root.path().join("small.json");
