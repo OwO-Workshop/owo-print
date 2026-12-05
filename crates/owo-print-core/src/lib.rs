@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rust domain primitives, fail-closed LAN firewall guards, Keychain credentials,
-//! configuration schemas, and backend traits for OwO Print.
+//! configuration schemas, physical-safety validators, the approval staging seam, and backend
+//! traits for OwO Print.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod approval;
 pub mod backend;
 pub mod config;
 pub mod credentials;
@@ -13,7 +15,13 @@ pub mod error;
 pub mod lan_guard;
 pub mod lan_ip;
 pub mod printer_id;
+pub mod safety;
 
+pub use approval::{
+    APPROVAL_ID_PREFIX, ApprovalId, ApprovalQueue, ApprovalRecord, ApprovalStatus,
+    CameraSnapshotRef, DEFAULT_APPROVAL_TTL_SECS, InMemoryApprovalQueue, MAX_APPROVAL_RECORDS,
+    MAX_APPROVAL_TTL_SECS, MIN_APPROVAL_TTL_SECS, StagedAction, StagedUpload, UnixMsClock,
+};
 pub use backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
 pub use config::{CameraProtocol, FleetConfig, MAX_CONFIG_TOML_BYTES, PrinterProfile};
 #[cfg(target_os = "macos")]
@@ -34,3 +42,6 @@ pub use error::PrintError;
 pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};
 pub use lan_ip::{LanIpError, LanIpValidator, LanPrinterIp};
 pub use printer_id::{PrinterId, PrinterIdError};
+pub use safety::{
+    GCODE_HARD_BLOCKLIST, GcodeFilter, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES, TempCaps,
+};
