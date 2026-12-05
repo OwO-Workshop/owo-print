@@ -330,38 +330,16 @@ impl ApprovalQueue for InMemoryApprovalQueue {
     fn stage(&self, action: StagedAction) -> Result<ApprovalRecord, PrintError> {
         let now = (self.clock)();
         let mut records = self.lock()?;
-        let pending = records
-            .values()
-            .filter(|r| r.status == ApprovalStatus::Pending && now < r.expires_at_unix_ms)
-            .count();
-        if pending >= MAX_PENDING_APPROVALS {
-            return Err(PrintError::SafetyRejected(format!(
-                "too many pending approvals (max {MAX_PENDING_APPROVALS}); resolve some in owo ui print"
-            )));
-        }
+        ensure_pending_capacity(records.values(), now)?;
         if records.len() >= MAX_APPROVAL_RECORDS {
-            // An approved card with no outcome is mid-dispatch; evicting it would lose the
-            // only record that the printer acted.
-            records.retain(|_, r| {
-                (r.status == ApprovalStatus::Pending && now < r.expires_at_unix_ms)
-                    || (r.status == ApprovalStatus::Approved && r.outcome.is_none())
-            });
+            records.retain(|_, r| r.is_live(now));
         }
         if records.len() >= MAX_APPROVAL_RECORDS {
             return Err(PrintError::SafetyRejected(format!(
                 "too many pending approvals (max {MAX_APPROVAL_RECORDS})"
             )));
         }
-        let record = ApprovalRecord {
-            id: ApprovalId::generate()?,
-            action,
-            status: ApprovalStatus::Pending,
-            staged_at_unix_ms: now,
-            expires_at_unix_ms: now.saturating_add(self.ttl_secs * 1000),
-            manual_plate_checked: false,
-            resolved_at_unix_ms: None,
-            outcome: None,
-        };
+        let record = ApprovalRecord::pending(action, now, self.ttl_secs)?;
         records.insert(record.id.clone(), record.clone());
         Ok(record)
     }
@@ -370,7 +348,7 @@ impl ApprovalQueue for InMemoryApprovalQueue {
         let now = (self.clock)();
         let mut records = self.lock()?;
         Ok(records.get_mut(id).map(|record| {
-            expire(record, now);
+            record.expire(now);
             record.clone()
         }))
     }
@@ -381,7 +359,7 @@ impl ApprovalQueue for InMemoryApprovalQueue {
         let mut all: Vec<ApprovalRecord> = records
             .values_mut()
             .map(|record| {
-                expire(record, now);
+                record.expire(now);
                 record.clone()
             })
             .collect();
@@ -402,22 +380,105 @@ impl ApprovalQueue for InMemoryApprovalQueue {
         let record = records
             .get_mut(id)
             .ok_or_else(|| PrintError::SafetyRejected(format!("unknown approval_id '{id}'")))?;
-        expire(record, now);
-        match record.status {
+        record.apply_decision(decision, manual_plate_checked, now, revalidate)?;
+        Ok(record.clone())
+    }
+
+    fn record_outcome(&self, id: &ApprovalId, outcome: String) -> Result<(), PrintError> {
+        let mut records = self.lock()?;
+        records
+            .get_mut(id)
+            .ok_or_else(|| not_approved(id))?
+            .set_outcome(outcome)
+    }
+}
+
+/// Fails closed with [`PrintError::SafetyRejected`] once `records` hold
+/// [`MAX_PENDING_APPROVALS`] unexpired pending cards.
+pub fn ensure_pending_capacity<'a>(
+    records: impl IntoIterator<Item = &'a ApprovalRecord>,
+    now: u64,
+) -> Result<(), PrintError> {
+    let pending = records
+        .into_iter()
+        .filter(|r| r.status == ApprovalStatus::Pending && now < r.expires_at_unix_ms)
+        .count();
+    if pending >= MAX_PENDING_APPROVALS {
+        return Err(PrintError::SafetyRejected(format!(
+            "too many pending approvals (max {MAX_PENDING_APPROVALS}); resolve some in owo ui print"
+        )));
+    }
+    Ok(())
+}
+
+/// Error for an outcome recorded on a card that is missing or not approved.
+fn not_approved(id: &ApprovalId) -> PrintError {
+    PrintError::SafetyRejected(format!(
+        "approval '{id}' is not approved; no outcome recorded"
+    ))
+}
+
+impl ApprovalRecord {
+    /// A fresh [`ApprovalStatus::Pending`] record for `action`, expiring `ttl_secs` after `now`.
+    ///
+    /// Fails with [`PrintError::Io`] if no id can be generated.
+    pub fn pending(action: StagedAction, now: u64, ttl_secs: u64) -> Result<Self, PrintError> {
+        Ok(Self {
+            id: ApprovalId::generate()?,
+            action,
+            status: ApprovalStatus::Pending,
+            staged_at_unix_ms: now,
+            expires_at_unix_ms: now.saturating_add(ttl_secs.saturating_mul(1000)),
+            manual_plate_checked: false,
+            resolved_at_unix_ms: None,
+            outcome: None,
+        })
+    }
+
+    /// Marks a lapsed pending card [`ApprovalStatus::Expired`].
+    pub fn expire(&mut self, now: u64) {
+        if self.status == ApprovalStatus::Pending && now >= self.expires_at_unix_ms {
+            self.status = ApprovalStatus::Expired;
+        }
+    }
+
+    /// Pending and unexpired, or approved with no outcome yet (mid-dispatch). Evicting a
+    /// mid-dispatch card would lose the only record that the printer acted.
+    #[must_use]
+    pub fn is_live(&self, now: u64) -> bool {
+        (self.status == ApprovalStatus::Pending && now < self.expires_at_unix_ms)
+            || (self.status == ApprovalStatus::Approved && self.outcome.is_none())
+    }
+
+    /// The decision rules behind [`ApprovalQueue::resolve`], applied to this record at `now`.
+    ///
+    /// On error the record may still have changed (now `Expired` or `Denied`), so a store
+    /// must persist it either way.
+    pub fn apply_decision(
+        &mut self,
+        decision: ApprovalDecision,
+        manual_plate_checked: bool,
+        now: u64,
+        revalidate: Revalidate<'_>,
+    ) -> Result<(), PrintError> {
+        self.expire(now);
+        match self.status {
             ApprovalStatus::Pending => {}
             ApprovalStatus::Expired => {
                 return Err(PrintError::SafetyRejected(format!(
-                    "approval '{id}' expired; nothing was sent to the printer"
+                    "approval '{}' expired; nothing was sent to the printer",
+                    self.id
                 )));
             }
             ApprovalStatus::Approved | ApprovalStatus::Denied => {
                 return Err(PrintError::SafetyRejected(format!(
-                    "approval '{id}' was already resolved; approvals are single-use"
+                    "approval '{}' was already resolved; approvals are single-use",
+                    self.id
                 )));
             }
         }
         if decision == ApprovalDecision::Approve
-            && record.action.needs_manual_plate_check()
+            && self.action.needs_manual_plate_check()
             && !manual_plate_checked
         {
             return Err(PrintError::SafetyRejected(
@@ -425,40 +486,29 @@ impl ApprovalQueue for InMemoryApprovalQueue {
                     .to_owned(),
             ));
         }
-        record.resolved_at_unix_ms = Some(now);
-        record.manual_plate_checked = manual_plate_checked;
+        self.resolved_at_unix_ms = Some(now);
+        self.manual_plate_checked = manual_plate_checked;
         if decision == ApprovalDecision::Deny {
-            record.status = ApprovalStatus::Denied;
-            record.outcome = Some("denied by user; nothing was sent to the printer".to_owned());
-            return Ok(record.clone());
+            self.status = ApprovalStatus::Denied;
+            self.outcome = Some("denied by user; nothing was sent to the printer".to_owned());
+            return Ok(());
         }
-        if let Err(err) = revalidate(record) {
-            record.status = ApprovalStatus::Denied;
-            record.outcome = Some(format!("rejected at approval: {err}"));
+        if let Err(err) = revalidate(self) {
+            self.status = ApprovalStatus::Denied;
+            self.outcome = Some(format!("rejected at approval: {err}"));
             return Err(err);
         }
-        record.status = ApprovalStatus::Approved;
-        Ok(record.clone())
+        self.status = ApprovalStatus::Approved;
+        Ok(())
     }
 
-    fn record_outcome(&self, id: &ApprovalId, outcome: String) -> Result<(), PrintError> {
-        let mut records = self.lock()?;
-        match records.get_mut(id) {
-            Some(record) if record.status == ApprovalStatus::Approved => {
-                record.outcome = Some(outcome);
-                Ok(())
-            }
-            _ => Err(PrintError::SafetyRejected(format!(
-                "approval '{id}' is not approved; no outcome recorded"
-            ))),
+    /// Stores the dispatch result; fails unless the card is [`ApprovalStatus::Approved`].
+    pub fn set_outcome(&mut self, outcome: String) -> Result<(), PrintError> {
+        if self.status != ApprovalStatus::Approved {
+            return Err(not_approved(&self.id));
         }
-    }
-}
-
-/// Marks a lapsed pending card [`ApprovalStatus::Expired`].
-fn expire(record: &mut ApprovalRecord, now: u64) {
-    if record.status == ApprovalStatus::Pending && now >= record.expires_at_unix_ms {
-        record.status = ApprovalStatus::Expired;
+        self.outcome = Some(outcome);
+        Ok(())
     }
 }
 

@@ -21,7 +21,8 @@ pub use approval::{
     APPROVAL_ID_PREFIX, ApprovalDecision, ApprovalId, ApprovalQueue, ApprovalRecord,
     ApprovalStatus, CAMERA_UNAVAILABLE_BANNER, CameraSnapshotRef, DEFAULT_APPROVAL_TTL_SECS,
     InMemoryApprovalQueue, MAX_APPROVAL_RECORDS, MAX_APPROVAL_TTL_SECS, MAX_PENDING_APPROVALS,
-    MIN_APPROVAL_TTL_SECS, Revalidate, StagedAction, StagedUpload, UnixMsClock, system_unix_ms,
+    MIN_APPROVAL_TTL_SECS, Revalidate, StagedAction, StagedUpload, UnixMsClock,
+    ensure_pending_capacity, system_unix_ms,
 };
 pub use backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
 pub use config::{
