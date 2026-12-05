@@ -652,7 +652,8 @@ fn a_corrupt_queue_file_blocks_adhoc_starts_and_names_the_file_and_the_fix() -> 
     assert!(start.is_err_and(|e| named(&e)), "fail closed");
     assert!(service.watch_plates().is_err_and(|e| named(&e)));
     // Without the plate states, the reaper can't tell a printing printer: it drops nobody.
-    service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" }));
+    let status = service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" }));
+    assert!(!status.is_error, "connects and stamps the printer");
     assert!(
         service
             .disconnect_idle(Duration::ZERO)
