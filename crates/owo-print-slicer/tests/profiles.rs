@@ -3,7 +3,7 @@
 //! Strict slicer preset loader against the bundled `profiles/h2c` presets and hostile files.
 
 use std::fs::{self, DirBuilder};
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,10 +90,13 @@ fn bundled_h2c_machine_volume_is_what_both_nozzles_reach() -> TestResult {
     let mut settings = machine.clone();
     settings.extend(bundled("process")?);
     assert_eq!(
-        check_presets(&settings, &bundled("filament")?)?,
+        check_presets(&settings, &bundled("filament")?)?.build_volume_mm,
         Some([300.0, 320.0, 320.0])
     );
-    assert_eq!(check_presets(&bundled("process")?, &[])?, None);
+    assert_eq!(
+        check_presets(&bundled("process")?, &[])?.build_volume_mm,
+        None
+    );
     Ok(())
 }
 
@@ -109,6 +112,18 @@ fn malformed_presets_fail_closed() -> TestResult {
         ("no-name.json", r#"{"type":"process"}"#),
         ("blank-name.json", r#"{"type":"process","name":"  "}"#),
         ("ctrl-name.json", r#"{"type":"process","name":"a\u0007b"}"#),
+        ("c1-name.json", r#"{"type":"process","name":"a\u0085b"}"#),
+        ("rlo-name.json", r#"{"type":"process","name":"a\u202Eb"}"#),
+        (
+            "isolate-name.json",
+            r#"{"type":"process","name":"a\u2066b"}"#,
+        ),
+        ("rlm-name.json", r#"{"type":"process","name":"a\u200Fb"}"#),
+        ("alm-name.json", r#"{"type":"process","name":"a\u061Cb"}"#),
+        (
+            "bidi-inherits.json",
+            r#"{"type":"process","name":"x","inherits":"a\u202Db"}"#,
+        ),
         (
             "blank-inherits.json",
             r#"{"type":"process","name":"x","inherits":""}"#,
@@ -220,5 +235,44 @@ fn presets_in_the_wrong_slot_are_refused() -> TestResult {
     assert!(rejected(check_presets(&[], &machine)));
     let two_machines = [machine.clone(), machine].concat();
     assert!(rejected(check_presets(&two_machines, &[])));
+    Ok(())
+}
+
+#[test]
+fn checked_presets_are_private_copies_a_later_swap_cannot_reach() -> TestResult {
+    let dir = TestTempDir::new("staged")?;
+    let process = write(&dir, "process.json", r#"{"type":"process","name":"p"}"#)?;
+    let filament = write(&dir, "pla.json", r#"{"type":"filament","name":"f"}"#)?;
+    let checked = check_presets(
+        std::slice::from_ref(&process),
+        std::slice::from_ref(&filament),
+    )?;
+    let [staged_process] = checked.settings_files.as_slice() else {
+        return Err("one settings copy expected".into());
+    };
+    let [staged_filament] = checked.filament_files.as_slice() else {
+        return Err("one filament copy expected".into());
+    };
+    fs::write(
+        &process,
+        r#"{"type":"process","name":"p","post_process":["/bin/sh"]}"#,
+    )?;
+    assert_eq!(
+        fs::read(staged_process)?,
+        br#"{"type":"process","name":"p"}"#
+    );
+    assert_eq!(fs::read(staged_filament)?, fs::read(&filament)?);
+    for copy in [staged_process, staged_filament] {
+        assert_ne!(copy.parent(), Some(dir.path.as_path()));
+        assert_eq!(
+            fs::symlink_metadata(copy)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let parent = copy.parent().ok_or("copy has no parent")?;
+        assert_eq!(fs::metadata(parent)?.permissions().mode() & 0o777, 0o700);
+    }
+    let staged = staged_process.clone();
+    drop(checked);
+    assert!(!staged.exists(), "copies are removed on drop");
     Ok(())
 }

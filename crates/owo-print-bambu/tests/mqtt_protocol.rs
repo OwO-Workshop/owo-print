@@ -865,11 +865,12 @@ fn separator_only_vortek_labels_are_kept_not_emptied() -> Result<(), PrintError>
             .vortek
             .ok_or_else(|| PrintError::ProtocolError("expected vortek state".to_owned()))?;
         let kept = raw.trim().to_owned();
-        assert_eq!(
-            vortek.holder_state,
-            VortekHolderState::Unknown(kept.clone())
+        assert!(
+            matches!(&vortek.holder_state, VortekHolderState::Unknown(l) if l.as_str() == kept)
         );
-        assert_eq!(vortek.holder_position, VortekHolderPosition::Unknown(kept));
+        assert!(
+            matches!(&vortek.holder_position, VortekHolderPosition::Unknown(l) if l.as_str() == kept)
+        );
     }
     Ok(())
 }
@@ -880,20 +881,20 @@ fn trailing_separator_vortek_labels_resolve_to_known_variants() -> Result<(), Pr
         (
             "Picking hotend-",
             "Position A_",
-            VortekHolderState::PickingHotend,
-            VortekHolderPosition::PositionA,
+            Some(VortekHolderState::PickingHotend),
+            Some(VortekHolderPosition::PositionA),
         ),
         (
             "-Lifting  rack_ ",
             " position-b - ",
-            VortekHolderState::LiftingRack,
-            VortekHolderPosition::PositionB,
+            Some(VortekHolderState::LiftingRack),
+            Some(VortekHolderPosition::PositionB),
         ),
         (
             "Calibrating rack-",
             "Park left_",
-            VortekHolderState::Unknown("calibrating_rack".to_owned()),
-            VortekHolderPosition::Unknown("park_left".to_owned()),
+            VortekHolderState::parse("calibrating_rack"),
+            VortekHolderPosition::parse("park_left"),
         ),
     ] {
         let payload = serde_json::to_vec(&json!({
@@ -910,8 +911,8 @@ fn trailing_separator_vortek_labels_resolve_to_known_variants() -> Result<(), Pr
         let vortek = tel
             .vortek
             .ok_or_else(|| PrintError::ProtocolError("expected vortek state".to_owned()))?;
-        assert_eq!(vortek.holder_state, state, "{raw_state:?}");
-        assert_eq!(vortek.holder_position, pos, "{raw_pos:?}");
+        assert_eq!(Some(vortek.holder_state), state, "{raw_state:?}");
+        assert_eq!(Some(vortek.holder_position), pos, "{raw_pos:?}");
     }
     Ok(())
 }

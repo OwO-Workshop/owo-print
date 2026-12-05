@@ -38,7 +38,7 @@ pub use credentials::{
 };
 pub use domain::{
     AMS_SLOTS_PER_UNIT, AmsMapping, AmsSlotRef, AmsUnit, CameraFrame, CameraFrameFormat,
-    EXTERNAL_SPOOL_TRAY_ID, FilamentTray, GcodeState, HmsAlert, HmsSeverity,
+    EXTERNAL_SPOOL_TRAY_ID, FilamentTray, GcodeState, HmsAlert, HmsSeverity, HolderLabel,
     LEGACY_UNUSED_AMS_INDEX, LightMode, LightStates, MAX_TELEMETRY_AGE, NozzleState,
     PrinterCommand, PrinterModel, PrinterTelemetry, ProjectFileRequest, SpeedProfile,
     UNUSED_AMS_SLOT_REF, UploadTarget, UploadedProjectFile, VORTEK_MAX_SLOT, VORTEK_MIN_SLOT,

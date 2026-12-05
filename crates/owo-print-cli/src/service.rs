@@ -603,10 +603,14 @@ impl PrintService {
             all("input_models", &args.input_models)?,
             self.slice_output(&args.output_path)?,
         );
-        request.settings_files = all("settings_files", &args.settings_files)?;
-        request.filament_files = all("filament_files", &args.filament_files)?;
-        check_presets(&request.settings_files, &request.filament_files)
-            .map_err(|err| err.to_string())?;
+        // Held until the slice is done; the slicer reads these checked copies.
+        let presets = check_presets(
+            &all("settings_files", &args.settings_files)?,
+            &all("filament_files", &args.filament_files)?,
+        )
+        .map_err(|err| err.to_string())?;
+        request.settings_files.clone_from(&presets.settings_files);
+        request.filament_files.clone_from(&presets.filament_files);
         let _one_slice = self.slice_guard()?;
         let output = slicer.slice(&request).map_err(|err| err.to_string())?;
         Ok(json!({

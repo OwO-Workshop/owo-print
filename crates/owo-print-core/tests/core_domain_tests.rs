@@ -778,8 +778,8 @@ fn full_h2c_telemetry_and_domain_serde_roundtrip() -> Result<(), Box<dyn std::er
                 wear: Some(0.12),
                 status: "ready".to_owned(),
             }],
-            holder_state: VortekHolderState::Unknown("calibrating_rack".to_owned()),
-            holder_position: VortekHolderPosition::Unknown("park_left".to_owned()),
+            holder_state: VortekHolderState::parse("calibrating_rack").ok_or("state")?,
+            holder_position: VortekHolderPosition::parse("park_left").ok_or("position")?,
         }),
         ams_units: make_ams_units(),
         vt_tray: Some(FilamentTray {
@@ -996,10 +996,10 @@ fn vortek_holder_parse_fails_closed_on_blank_labels() {
         VortekHolderPosition::parse("center"),
         Some(VortekHolderPosition::Centre)
     );
-    assert_eq!(
+    assert!(matches!(
         VortekHolderState::parse(" park "),
-        Some(VortekHolderState::Unknown("park".to_owned()))
-    );
+        Some(VortekHolderState::Unknown(label)) if label.as_str() == "park"
+    ));
 }
 
 #[test]

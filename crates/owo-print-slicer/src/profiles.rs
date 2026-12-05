@@ -3,12 +3,15 @@
 //! Strict loader for the slicer preset JSON files `cad_to_plate` hands to `--load-settings` and
 //! `--load-filaments`, and the machine preset's printable volume for the pre-slice fit check.
 
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::backend::StagingDir;
 use crate::cad::read_capped_file;
-use crate::discovery::has_control_or_nul;
 use crate::error::PlateError;
 
 /// Maximum accepted preset size; upstream machine presets with embedded G-code are under
@@ -42,6 +45,31 @@ pub struct Preset {
     pub build_volume_mm: Option<[f64; 3]>,
 }
 
+/// Presets that passed [`check_presets`], as private copies of the exact bytes checked.
+///
+/// The copies sit in an owned `0700` dir, removed when this is dropped; keep it alive until
+/// the slice is done and hand the slicer these paths, never the originals.
+pub struct CheckedPresets {
+    /// The machine preset's build volume, if it gives one.
+    pub build_volume_mm: Option<[f64; 3]>,
+    /// Copies of the settings files, in order.
+    pub settings_files: Vec<PathBuf>,
+    /// Copies of the filament files, in order.
+    pub filament_files: Vec<PathBuf>,
+    /// Holds the copies; `None` when there are no presets.
+    _staging: Option<StagingDir>,
+}
+
+impl std::fmt::Debug for CheckedPresets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckedPresets")
+            .field("build_volume_mm", &self.build_volume_mm)
+            .field("settings_files", &self.settings_files)
+            .field("filament_files", &self.filament_files)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Builds a [`PlateError::InvalidPreset`].
 fn invalid(path: &Path, detail: impl Into<String>) -> PlateError {
     PlateError::InvalidPreset {
@@ -56,12 +84,16 @@ fn invalid(path: &Path, detail: impl Into<String>) -> PlateError {
 /// object whose values are all strings or arrays of strings (the slicers' preset shape) and
 /// no `post_process` or `*_gcode` key, with
 /// `type` of `machine` / `process` / `filament`, a `name`, and an optional `inherits`, each
-/// 1..=256 bytes without control characters. A machine preset that gives `printable_area` /
+/// 1..=256 bytes without control (C0, DEL, C1) or bidi formatting characters. A machine preset that gives `printable_area` /
 /// `printable_height` must give both, well formed. Fails with `InvalidPreset`, `UnsafePath`, `FileTooLarge` or `Io`.
 pub fn load_preset(path: &Path) -> Result<Preset, PlateError> {
-    let bytes = read_capped_file(path, MAX_PRESET_BYTES)?;
+    parse_preset(path, &read_capped_file(path, MAX_PRESET_BYTES)?)
+}
+
+/// [`load_preset`] on bytes already read from `path`.
+fn parse_preset(path: &Path, bytes: &[u8]) -> Result<Preset, PlateError> {
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|err| invalid(path, err.to_string()))?;
+        serde_json::from_slice(bytes).map_err(|err| invalid(path, err.to_string()))?;
     let Value::Object(fields) = value else {
         return Err(invalid(path, "not a JSON object"));
     };
@@ -99,14 +131,44 @@ pub fn load_preset(path: &Path) -> Result<Preset, PlateError> {
 }
 
 /// Loads every preset of a slice: `settings` must be machine or process presets with at most
-/// one machine, `filaments` filament presets. Returns the machine preset's build volume, if any.
+/// one machine, `filaments` filament presets.
+///
+/// Each file is read once and its checked bytes copied (`0600`, `create_new`) into a private
+/// staging dir, so a file swapped after the check never reaches the slicer.
 pub fn check_presets(
     settings: &[PathBuf],
     filaments: &[PathBuf],
-) -> Result<Option<[f64; 3]>, PlateError> {
+) -> Result<CheckedPresets, PlateError> {
+    if settings.is_empty() && filaments.is_empty() {
+        return Ok(CheckedPresets {
+            build_volume_mm: None,
+            settings_files: Vec::new(),
+            filament_files: Vec::new(),
+            _staging: None,
+        });
+    }
+    let staging = StagingDir::create(None)?;
+    let stage = |path: &Path, dest: PathBuf| -> Result<(Preset, PathBuf), PlateError> {
+        let bytes = read_capped_file(path, MAX_PRESET_BYTES)?;
+        let preset = parse_preset(path, &bytes)?;
+        let io = |source| PlateError::Io {
+            path: dest.clone(),
+            source,
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&dest)
+            .map_err(io)?;
+        file.write_all(&bytes).map_err(io)?;
+        Ok((preset, dest))
+    };
     let mut volume = None;
-    for path in settings {
-        let preset = load_preset(path)?;
+    let mut settings_files = Vec::with_capacity(settings.len());
+    for (idx, path) in settings.iter().enumerate() {
+        let (preset, copy) = stage(path, staging.path().join(format!("settings-{idx}.json")))?;
+        settings_files.push(copy);
         match preset.kind {
             PresetKind::Machine if volume.is_some() => {
                 return Err(invalid(path, "a second machine preset"));
@@ -118,12 +180,24 @@ pub fn check_presets(
             }
         }
     }
-    for path in filaments {
-        if load_preset(path)?.kind != PresetKind::Filament {
-            return Err(invalid(path, "not a filament preset"));
-        }
-    }
-    Ok(volume)
+    let filament_files = filaments
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| {
+            let (preset, copy) = stage(path, staging.path().join(format!("filament-{idx}.json")))?;
+            if preset.kind == PresetKind::Filament {
+                Ok(copy)
+            } else {
+                Err(invalid(path, "not a filament preset"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CheckedPresets {
+        build_volume_mm: volume,
+        settings_files,
+        filament_files,
+        _staging: Some(staging),
+    })
 }
 
 /// Keys that make the slicer run a program (`post_process`) or emit raw G-code, which would
@@ -141,7 +215,13 @@ fn is_preset_value(value: &Value) -> bool {
     }
 }
 
-/// Reads an optional name-like string field, rejecting blank, oversize or control characters.
+/// Bidi embeddings, overrides, isolates and marks, which can make a name display as another.
+fn is_bidi_format(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Reads an optional name-like string field, rejecting blank, oversize, control (C0, DEL, C1)
+/// or bidi formatting characters.
 fn preset_name(
     path: &Path,
     fields: &Map<String, Value>,
@@ -155,12 +235,14 @@ fn preset_name(
         .filter(|s| {
             !s.trim().is_empty()
                 && s.len() <= MAX_PRESET_NAME_LEN
-                && !has_control_or_nul(std::ffi::OsStr::new(s))
+                && !s.chars().any(|c| c.is_control() || is_bidi_format(c))
         })
         .ok_or_else(|| {
             invalid(
                 path,
-                format!("'{key}' must be 1..={MAX_PRESET_NAME_LEN} bytes"),
+                format!(
+                    "'{key}' must be 1..={MAX_PRESET_NAME_LEN} bytes without control or bidi characters"
+                ),
             )
         })?;
     Ok(Some(name.to_owned()))
