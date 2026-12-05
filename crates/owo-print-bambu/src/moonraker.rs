@@ -927,9 +927,10 @@ impl PrinterBackend for MoonrakerBackend {
 
     /// Polls the first enabled webcam's JPEG snapshot about once a second over pinned TLS.
     ///
-    /// Fails before returning when the webcam is not TLS, not on this printer, missing, or its
-    /// first snapshot fails (see [`Inner::snapshot`]). After that a failed snapshot is sent down
-    /// the stream and ends it; dropping the receiver ends it too.
+    /// Fails before returning when the webcam is not TLS, not on this printer, missing, its
+    /// first snapshot fails (see [`Inner::snapshot`]), or opening takes longer than
+    /// [`CAMERA_OPEN_TIMEOUT`]. After that a failed snapshot is sent down the stream and ends
+    /// it; dropping the receiver ends it too.
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
         let open = async {
             let (at, path) = self.inner.webcam().await?;

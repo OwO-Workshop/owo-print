@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Offline integration tests for the LAN-only Moonraker (Klipper) client against a loopback
-//! HTTPS mock: pinned and TOFU TLS, the optional `X-Api-Key`, telemetry polling, commands, and
-//! the `.gcode` upload, print start and `gcodes` listing.
+//! HTTPS mock: pinned and TOFU TLS, the optional `X-Api-Key`, telemetry polling, commands, the
+//! `.gcode` upload, print start and `gcodes` listing, and webcam snapshots over TLS.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
