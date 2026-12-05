@@ -202,9 +202,12 @@ fn a_hung_script_is_killed_at_the_timeout() -> TestResult {
 fn a_grandchild_holding_the_pipes_cannot_outlast_the_timeout() -> TestResult {
     let ws = Workspace::new("orphan")?;
     let script = ws.script("orphan.py", "/bin/sleep 20 &\nexit 0\n")?;
+    let runner = Build123dRunner::new(&ws.python())?;
+    // Warm up: macOS can stall the first exec of a fresh file past the 2 s cap below.
+    runner.run(&ws.script("warm.py", "exit 0\n")?, &ws.out())?;
 
     let started = Instant::now();
-    let err = Build123dRunner::new(&ws.python())?
+    let err = runner
         .with_timeout(Duration::from_secs(2))
         .run(&script, &ws.out())
         .err()
