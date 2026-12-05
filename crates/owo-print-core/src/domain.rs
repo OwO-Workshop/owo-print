@@ -185,6 +185,26 @@ pub struct NozzleState {
     pub is_active: bool,
 }
 
+/// Trimmed, non-blank Vortek holder label kept in an `Unknown` variant; private so `""`,
+/// which could not deserialize back, cannot be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderLabel(String);
+
+impl HolderLabel {
+    /// Trims `raw`; `None` when nothing is left.
+    #[must_use]
+    pub fn new(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| Self(trimmed.to_owned()))
+    }
+
+    /// The label text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Mechanical state of the H2C Vortek hotend holder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum VortekHolderState {
@@ -195,7 +215,7 @@ pub enum VortekHolderState {
     LiftingRack,
     PickingHotend,
     LockingHotend,
-    Unknown(String),
+    Unknown(HolderLabel),
 }
 
 impl VortekHolderState {
@@ -209,7 +229,7 @@ impl VortekHolderState {
             Self::LiftingRack => "lifting_rack",
             Self::PickingHotend => "picking_hotend",
             Self::LockingHotend => "locking_hotend",
-            Self::Unknown(raw) => raw.as_str(),
+            Self::Unknown(label) => label.as_str(),
         }
     }
 
@@ -226,7 +246,7 @@ impl VortekHolderState {
             "lifting_rack" => Self::LiftingRack,
             "picking_hotend" => Self::PickingHotend,
             "locking_hotend" => Self::LockingHotend,
-            _ => Self::Unknown(trimmed.to_owned()),
+            _ => Self::Unknown(HolderLabel::new(trimmed)?),
         })
     }
 }
@@ -258,7 +278,7 @@ pub enum VortekHolderPosition {
     PositionB,
     #[default]
     Centre,
-    Unknown(String),
+    Unknown(HolderLabel),
 }
 
 impl VortekHolderPosition {
@@ -269,7 +289,7 @@ impl VortekHolderPosition {
             Self::PositionA => "position_a",
             Self::PositionB => "position_b",
             Self::Centre => "centre",
-            Self::Unknown(raw) => raw.as_str(),
+            Self::Unknown(label) => label.as_str(),
         }
     }
 
@@ -283,7 +303,7 @@ impl VortekHolderPosition {
             "position_a" => Self::PositionA,
             "position_b" => Self::PositionB,
             "centre" | "center" => Self::Centre,
-            _ => Self::Unknown(trimmed.to_owned()),
+            _ => Self::Unknown(HolderLabel::new(trimmed)?),
         })
     }
 }

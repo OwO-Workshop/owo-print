@@ -336,11 +336,18 @@ fn print_toml_presets_feed_the_slice() -> TestResult {
     ok_json(&service.call("owo_print_cad_to_plate", coupon_args(&dir, "p.gcode.3mf")))?;
     let recorded = slicer.recorded()?;
     let request = recorded.first().ok_or("no slice")?;
-    assert_eq!(
-        request.settings_files,
-        vec![machine.canonicalize()?, process.canonicalize()?]
-    );
-    assert_eq!(request.filament_files, vec![filament.canonicalize()?]);
+    // The slicer gets private copies of the checked presets, removed once the slice is done.
+    let sources = [machine, process, filament];
+    let copies = [
+        request.settings_files.clone(),
+        request.filament_files.clone(),
+    ]
+    .concat();
+    assert_eq!(copies.len(), sources.len());
+    for (copy, source) in copies.iter().zip(&sources) {
+        assert_ne!(copy, &source.canonicalize()?);
+        assert!(!copy.exists(), "{} outlived the slice", copy.display());
+    }
 
     service.fleet.slicer.default_filament_profile = Some("junk.json".to_owned());
     assert!(

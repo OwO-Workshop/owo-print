@@ -17,7 +17,7 @@ use crate::model_settings::{
     PartFilament, build_objects, match_part_filaments, model_settings_config,
     stage_with_model_settings,
 };
-use crate::profiles::check_presets;
+use crate::profiles::{CheckedPresets, check_presets};
 use crate::vortek::{
     LoadedTray, PrinterToolheadTopology, SlotMappingPlan, SlotOverride, plan_filament_slots,
     plate_filaments,
@@ -119,8 +119,11 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
         if request.inputs.is_empty() {
             return Err(PlateError::NoInputs);
         }
+        // Held until the slice is done; the slicer reads these checked copies.
+        let presets = check_presets(&request.settings_files, &request.filament_files)?;
         // The smaller of preset and table per axis, so a preset can't widen the real bed.
-        let volume = check_presets(&request.settings_files, &request.filament_files)?
+        let volume = presets
+            .build_volume_mm
             .map_or(request.build_volume_mm, |preset| {
                 [0, 1, 2].map(|i| preset[i].min(request.build_volume_mm[i]))
             });
@@ -132,7 +135,7 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
 
         // Held until the slice is done; dropping it removes the staged copies.
         let (_staging, models) = stage_part_filaments(request, &parts)?;
-        self.slice_and_plan(request, parts, models)
+        self.slice_and_plan(request, &presets, parts, models)
     }
 
     /// Slices `models` (one per part, in order), retrying with STL fallbacks when allowed,
@@ -140,12 +143,16 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
     fn slice_and_plan(
         &self,
         request: &CadToPlateRequest,
+        presets: &CheckedPresets,
         parts: Vec<ResolvedPart>,
         models: Vec<PathBuf>,
     ) -> Result<PrintJobPlan, PlateError> {
         let has_fallback = parts.iter().any(|p| p.stl_fallback.is_some());
         let (output, stl_fallback_used) =
-            match self.backend.slice(&slice_request(request, models.clone())) {
+            match self
+                .backend
+                .slice(&slice_request(request, presets, models.clone()))
+            {
                 Ok(output) => (output, false),
                 Err(err) if !request.allow_stl_fallback || !has_fallback => return Err(err.into()),
                 Err(step) => {
@@ -154,7 +161,10 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
                         .zip(models)
                         .map(|(p, model)| p.stl_fallback.clone().unwrap_or(model))
                         .collect();
-                    match self.backend.slice(&slice_request(request, fallback)) {
+                    match self
+                        .backend
+                        .slice(&slice_request(request, presets, fallback))
+                    {
                         Ok(output) => (output, true),
                         Err(stl) => {
                             return Err(PlateError::StlFallbackFailed {
@@ -246,11 +256,15 @@ fn plan_plate(
     Ok((plate.clone(), slot_plan))
 }
 
-/// The slice request for one attempt: CAD-aware placement flags plus the request's presets.
-fn slice_request(request: &CadToPlateRequest, models: Vec<PathBuf>) -> SliceRequest {
+/// The slice request for one attempt: CAD-aware placement flags plus the checked presets.
+fn slice_request(
+    request: &CadToPlateRequest,
+    presets: &CheckedPresets,
+    models: Vec<PathBuf>,
+) -> SliceRequest {
     let mut slice = SliceRequest::new(models, request.output_path.clone());
-    slice.settings_files.clone_from(&request.settings_files);
-    slice.filament_files.clone_from(&request.filament_files);
+    slice.settings_files.clone_from(&presets.settings_files);
+    slice.filament_files.clone_from(&presets.filament_files);
     slice.orient = Some(request.auto_orient);
     slice.arrange = Some(true);
     slice.ensure_on_bed = true;

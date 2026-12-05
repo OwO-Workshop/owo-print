@@ -544,6 +544,24 @@ fn slice_output_is_confined_to_the_private_slices_dir_and_never_overwrites() -> 
         "a scripted preset never reached the slicer"
     );
 
+    let preset = write_file(
+        &dir.path().join("presets/ok.json"),
+        br#"{"type":"process","name":"x"}"#,
+    )?;
+    let mut checked = args("checked.gcode.3mf");
+    checked["settings_files"] = json!([preset]);
+    ok_json(&service.call("owo_print_slice_model", checked))?;
+    let recorded = slicer.recorded()?;
+    let [copy] = recorded[2].settings_files.as_slice() else {
+        return Err("one settings file expected".into());
+    };
+    assert_ne!(
+        copy,
+        &preset.canonicalize()?,
+        "the slicer gets the checked copy"
+    );
+    assert!(!copy.exists(), "the copy is removed after the slice");
+
     let zshrc = write_file(&dir.path().join(".zshrc"), b"export PATH=keep")?;
     fs::write(service.slices_dir.join("taken.gcode.3mf"), b"old")?;
     let elsewhere = dir.path().join("elsewhere.gcode.3mf");
@@ -561,7 +579,7 @@ fn slice_output_is_confined_to_the_private_slices_dir_and_never_overwrites() -> 
 
     let bad_input = json!({ "input_models": ["/m/../etc/passwd"], "output_path": "x.gcode.3mf" });
     assert!(err_text(&service.call("owo_print_slice_model", bad_input)).contains("input_models"));
-    assert_eq!(slicer.recorded()?.len(), 2);
+    assert_eq!(slicer.recorded()?.len(), 3);
     Ok(())
 }
 

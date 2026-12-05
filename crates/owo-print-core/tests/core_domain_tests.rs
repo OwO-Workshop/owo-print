@@ -10,8 +10,8 @@ use owo_print_core::credentials::AccessCode;
 use owo_print_core::{
     AmsMapping, AmsSlotRef, AmsUnit, CameraFrameFormat, CredentialStore, DEFAULT_KEYCHAIN_SERVICE,
     EXTERNAL_SPOOL_TRAY_ID, FilamentTray, FleetConfig, GcodeState, HmsAlert, HmsSeverity,
-    InMemoryCredentialStore, LEGACY_UNUSED_AMS_INDEX, LanGuard, LanIp, LanPrinterIp, LightMode,
-    LightStates, MAX_CONFIG_TOML_BYTES, MAX_PRINTER_SERIAL_LEN, MIN_PRINTER_SERIAL_LEN,
+    HolderLabel, InMemoryCredentialStore, LEGACY_UNUSED_AMS_INDEX, LanGuard, LanIp, LanPrinterIp,
+    LightMode, LightStates, MAX_CONFIG_TOML_BYTES, MAX_PRINTER_SERIAL_LEN, MIN_PRINTER_SERIAL_LEN,
     NozzleState, PrintError, PrinterBackendKind, PrinterCommand, PrinterId, PrinterModel,
     PrinterTelemetry, ProjectFileRequest, SlicerBackendKind, SpeedProfile, UNUSED_AMS_SLOT_REF,
     VORTEK_MAX_SLOT, VORTEK_MIN_SLOT, VortekHolderPosition, VortekHolderState, VortekRackState,
@@ -778,8 +778,8 @@ fn full_h2c_telemetry_and_domain_serde_roundtrip() -> Result<(), Box<dyn std::er
                 wear: Some(0.12),
                 status: "ready".to_owned(),
             }],
-            holder_state: VortekHolderState::Unknown("calibrating_rack".to_owned()),
-            holder_position: VortekHolderPosition::Unknown("park_left".to_owned()),
+            holder_state: VortekHolderState::parse("calibrating_rack").ok_or("state")?,
+            holder_position: VortekHolderPosition::parse("park_left").ok_or("position")?,
         }),
         ams_units: make_ams_units(),
         vt_tray: Some(FilamentTray {
@@ -983,7 +983,7 @@ fn telemetry_age_is_none_until_stamped_then_elapsed() -> Result<(), serde_json::
 }
 
 #[test]
-fn vortek_holder_parse_fails_closed_on_blank_labels() {
+fn vortek_holder_parse_fails_closed_on_blank_labels() -> Result<(), Box<dyn std::error::Error>> {
     for raw in ["", " ", "\t\n"] {
         assert_eq!(VortekHolderState::parse(raw), None, "state {raw:?}");
         assert_eq!(VortekHolderPosition::parse(raw), None, "position {raw:?}");
@@ -998,8 +998,18 @@ fn vortek_holder_parse_fails_closed_on_blank_labels() {
     );
     assert_eq!(
         VortekHolderState::parse(" park "),
-        Some(VortekHolderState::Unknown("park".to_owned()))
+        Some(VortekHolderState::Unknown(
+            HolderLabel::new(" park ").ok_or("label refused")?
+        ))
     );
+    for raw in ["", " ", "\t\n"] {
+        assert_eq!(HolderLabel::new(raw), None, "label {raw:?}");
+    }
+    assert_eq!(
+        HolderLabel::new(" park ").as_ref().map(HolderLabel::as_str),
+        Some("park")
+    );
+    Ok(())
 }
 
 #[test]
