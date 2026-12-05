@@ -36,13 +36,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// Tools that run directly without staging an approval.
-const READ_TOOLS: [&str; 8] = [
+const READ_TOOLS: [&str; 9] = [
     "owo_print_list_printers",
     "owo_print_get_status",
     "owo_print_get_ams_vortek",
     "owo_print_get_camera_snapshot",
     "owo_print_list_files",
     "owo_print_slice_model",
+    "owo_print_cad_to_plate",
     "owo_print_inspect_3mf",
     "owo_print_get_approval",
 ];
@@ -120,7 +121,7 @@ fn catalog_has_exactly_the_22_wire_names_with_strict_schemas_and_classification(
         .chain(&QUEUE_TOOLS)
         .copied()
         .collect();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 23);
     assert_eq!(names, expected);
     for tool in &tools {
         assert!(

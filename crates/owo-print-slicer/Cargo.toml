@@ -17,8 +17,13 @@ sim = []
 
 [dependencies]
 md-5.workspace = true
+owo-print-core.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+# Turns on `sim` for this crate's own integration tests, so `MockSlicerBackend` runs in CI.
+owo-print-slicer = { workspace = true, features = ["sim"] }

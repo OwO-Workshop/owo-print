@@ -131,7 +131,7 @@ pub struct PrintService {
     /// Per-printer camera workers every snapshot reads from.
     cameras: CameraWorkers,
     /// Held for the length of a slice so only one slicer process runs at a time.
-    slice_lock: Mutex<()>,
+    pub(crate) slice_lock: Mutex<()>,
     /// Held while an approved card dispatches, so dispatches never interleave.
     pub(crate) dispatch_lock: Mutex<()>,
     /// Process start, for `health` uptime.
@@ -283,6 +283,7 @@ impl PrintService {
                 Ok(json!({ "printer_id": profile.id, "files": files }))
             }
             "owo_print_slice_model" => self.slice_model(parse(arguments)?),
+            "owo_print_cad_to_plate" => self.cad_to_plate(arguments),
             "owo_print_inspect_3mf" => {
                 let path = self.input_file("path", &parse::<InspectArgs>(arguments)?.path)?;
                 let manifest = inspect_3mf(&path).map_err(|err| err.to_string())?;
@@ -454,7 +455,7 @@ impl PrintService {
 
     /// Resolves a slice destination: a bare `.gcode.3mf` name or a path directly inside the
     /// private `slices/` dir, which must not exist yet.
-    fn slice_output(&self, raw: &str) -> Result<PathBuf, String> {
+    pub(crate) fn slice_output(&self, raw: &str) -> Result<PathBuf, String> {
         ensure_private_dir(&self.slices_dir).map_err(|err| err.to_string())?;
         let name = if raw.contains('/') {
             let path = local_path("output_path", raw)?;

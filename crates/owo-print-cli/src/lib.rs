@@ -4,6 +4,8 @@
 
 pub mod approval_store;
 pub mod approve;
+pub mod cad_cmd;
+mod cad_tools;
 pub mod camera;
 pub mod catalog;
 pub mod daemon;

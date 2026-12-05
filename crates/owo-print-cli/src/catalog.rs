@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The 22 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
+//! The 23 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
 //!
 //! Read tools are `read_only: true, destructive: false`. Physical tools are
 //! `read_only: false, destructive: false`: calling one only stages a Micro-Approval Card. The
@@ -112,6 +112,26 @@ pub fn tools() -> Vec<ServiceToolDef> {
                     "filament_files": paths(0),
                 }),
                 &["input_models", "output_path"],
+            ),
+            true,
+        ),
+        tool(
+            "owo_print_cad_to_plate",
+            "build123d .step/.stl files or owo-hardware manifest parts -> fit-checked, sliced plate (CAD orientation kept) with a Vortek/AMS slot plan from live telemetry. Never starts a print: pass start_print_args to owo_print_upload_and_start_print to stage a human Micro-Approval Card.",
+            schema(
+                json!({
+                    "printer_id": printer_id(),
+                    "output_path": path(),
+                    "models": paths(0),
+                    "manifest": path(),
+                    "parts": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 128 }, "maxItems": MAX_SLICE_FILES },
+                    "slots": { "type": "array", "items": { "type": "string", "pattern": "^[0-9]{1,3}=(ams[0-9]{1,3}:[0-9]|ext|nozzle:[0-9])$" }, "maxItems": MAX_SLICE_FILES },
+                    "settings_files": paths(0),
+                    "filament_files": paths(0),
+                    "auto_orient": { "type": "boolean" },
+                    "allow_stl_fallback": { "type": "boolean" },
+                }),
+                &["printer_id", "output_path"],
             ),
             true,
         ),
