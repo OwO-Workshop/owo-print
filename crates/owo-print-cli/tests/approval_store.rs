@@ -13,11 +13,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{BoxResult, TestDir, TestResult, service_with_sim, sliced_archive, write_file};
+use owo_print_bambu::{ReportOutcome, apply_report_patch};
 use owo_print_cli::approval_store::{FileApprovalQueue, RESOLVED_RETENTION_SECS};
 use owo_print_cli::paths::Paths;
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalQueue, ApprovalRecord, ApprovalStatus,
     MAX_PENDING_APPROVALS, PrintError, PrinterCommand, PrinterId, StagedAction,
+    VortekHolderPosition, VortekHolderState,
 };
 use serde_json::{Value, json};
 
@@ -414,5 +416,71 @@ fn racing_approvals_from_two_instances_dispatch_once() -> TestResult {
         wins += usize::from(handle.join().map_err(|_| "resolver thread panicked")?);
     }
     assert_eq!(wins, 1);
+    Ok(())
+}
+
+#[test]
+fn card_with_separator_only_vortek_labels_reads_back() -> TestResult {
+    let home = TestDir::new()?;
+    let dir = store_dir(&home);
+    let payload = serde_json::to_vec(&json!({
+        "print": { "vortek": { "holder_state": "-", "holder_position": "_" } }
+    }))?;
+    let ReportOutcome::TelemetryUpdated(tel) = apply_report_patch(None, &payload)? else {
+        return Err("expected TelemetryUpdated".into());
+    };
+    let mut staged = action()?;
+    staged.current_telemetry = Some(*tel);
+    let queue = FileApprovalQueue::new(dir, 180);
+    let id = queue.stage(staged)?.id;
+
+    let record = queue.get(&id)?.ok_or("card did not read back")?;
+    let vortek = record
+        .action
+        .current_telemetry
+        .and_then(|t| t.vortek)
+        .ok_or("vortek state lost")?;
+    assert_eq!(
+        vortek.holder_state,
+        VortekHolderState::Unknown("-".to_owned())
+    );
+    assert_eq!(
+        vortek.holder_position,
+        VortekHolderPosition::Unknown("_".to_owned())
+    );
+    let listed: Vec<ApprovalId> = queue.list()?.into_iter().map(|r| r.id).collect();
+    assert_eq!(listed, vec![id]);
+    Ok(())
+}
+
+#[test]
+fn stale_temp_cards_are_pruned_and_nothing_else_is_touched() -> TestResult {
+    let home = TestDir::new()?;
+    let dir = store_dir(&home);
+    let queue = FileApprovalQueue::new(dir.clone(), 180);
+    let id = queue.stage(action()?)?.id;
+    let stale = dir.join(format!("{id}.json.4242.tmp"));
+    write_file(&stale, b"{ half a card")?;
+    let outside = home.path().join("outside.tmp");
+    write_file(&outside, b"keep")?;
+    let link = dir.join(format!("{}.json.7.tmp", ApprovalId::generate()?));
+    symlink(&outside, &link)?;
+    let keep = [
+        dir.join("notes.tmp"),
+        dir.join(format!("{id}.json.tmp")),
+        dir.join(format!("{id}.json.12x.tmp")),
+        dir.join("apr_not-an-id.json.1.tmp"),
+    ];
+    for path in &keep {
+        write_file(path, b"keep")?;
+    }
+
+    assert_eq!(queue.list()?.len(), 1);
+    assert!(!stale.exists());
+    assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+    assert_eq!(fs::read(&outside)?, b"keep");
+    for path in &keep {
+        assert!(path.exists(), "{} was removed", path.display());
+    }
     Ok(())
 }
