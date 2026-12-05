@@ -166,7 +166,8 @@ impl BambuFtpsUploader {
             .await
     }
 
-    /// Validates `local_path` for `plate_index` and `target`, then uploads over Implicit FTPS (`:990`).
+    /// Opens `local_path` once (no symlink, no `..`), then uploads it as
+    /// [`Self::upload_open_3mf`] does.
     pub async fn upload_3mf_for_plate(
         &self,
         local_path: &Path,
@@ -184,6 +185,10 @@ impl BambuFtpsUploader {
 
     /// Validates the open `file` for `plate_index` and `target`, then uploads exactly its
     /// bytes over Implicit FTPS (`:990`); nothing is reopened by path.
+    ///
+    /// Returns the remote path and the SHA-256 of the bytes streamed. Fails before any socket
+    /// I/O on a bad target, a non-regular file or an archive without that plate; after, on a
+    /// login, TLS pin, PASV or transfer failure.
     pub async fn upload_open_3mf(
         &self,
         file: std::fs::File,

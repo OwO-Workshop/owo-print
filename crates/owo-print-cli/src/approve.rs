@@ -230,12 +230,15 @@ impl PrintService {
 
     /// Re-checks everything staging checked, against the current fleet and live telemetry.
     ///
-    /// Runs under the queue lock. Fails with the reason when a required bed frame is missing
-    /// under `[safety].require_live_bed_frame`, the printer left the fleet, moved IP or changed
-    /// backend kind (or the card has none), live telemetry is missing or older than [`MAX_TELEMETRY_AGE`], a heater target, nozzle
-    /// index, G-code payload, light node or AMS mapping is out of bounds, the card's upload
-    /// and start don't pair, or the frozen copy changed. Returns the verified upload snapshot
-    /// for a start card (see `snapshot_upload`), `None` otherwise.
+    /// Runs under the queue lock. Returns the verified upload snapshot for a start card (see
+    /// `snapshot_upload`), `None` otherwise.
+    ///
+    /// Fails with the reason when a required bed frame is missing under
+    /// `[safety].require_live_bed_frame`, the printer left the fleet, moved IP or changed backend
+    /// kind (or the card has none), live telemetry is missing or older than
+    /// [`MAX_TELEMETRY_AGE`], a heater target, nozzle index, G-code payload, light node or AMS
+    /// mapping is out of bounds, the card's upload and start don't pair, or the frozen copy
+    /// changed.
     fn revalidate(&self, record: &ApprovalRecord) -> Result<Option<fs::File>, String> {
         let action = &record.action;
         let profile = self.printer(action.printer_id.as_str())?;
@@ -388,7 +391,12 @@ impl PrintService {
     /// while copying it into a `0600` snapshot unlinked before any byte is written.
     ///
     /// The upload streams from this handle, never from a path, so an edit to the frozen file
-    /// after the check cannot change what reaches the printer.
+    /// after the check cannot change what reaches the printer. Returns the snapshot positioned
+    /// at its end; backends upload from byte 0.
+    ///
+    /// Fails when the copy is outside `uploads/`, the snapshot can't be created or unlinked,
+    /// the frozen file is unreadable (symlink, not regular, over 512 MiB), or its sha256 or
+    /// size differs from the card's.
     fn snapshot_upload(&self, upload: &StagedUpload) -> Result<fs::File, String> {
         if !self.in_upload_dir(upload) {
             return Err("staged upload is outside the private uploads dir".to_owned());
