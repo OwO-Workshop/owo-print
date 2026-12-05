@@ -20,13 +20,18 @@ const SECRET: &str = "Zq7Kx9Wp";
 
 /// One `print.toml` under a private test dir, an in-memory store, and a count of prompts.
 struct Fixture {
+    /// Owns the private dir; dropping it leaves the files for post-mortem.
     _dir: TestDir,
+    /// `print.toml` inside the dir; absent until a command writes it.
     config: PathBuf,
+    /// Stands in for the Keychain.
     store: Arc<InMemoryCredentialStore>,
+    /// Times the Access Code prompt ran; proves validation happens before it.
     prompts: Cell<usize>,
 }
 
 impl Fixture {
+    /// Fresh private dir, no `print.toml`, empty store.
     fn new() -> std::io::Result<Self> {
         let dir = TestDir::new()?;
         let config = dir.path().join("print.toml");
@@ -55,16 +60,20 @@ impl Fixture {
         )
     }
 
+    /// Writes `raw` as a `0600` `print.toml`, as a human editing it by hand would.
     fn write(&self, raw: &str) -> std::io::Result<()> {
         fs::write(&self.config, raw)?;
         fs::set_permissions(&self.config, fs::Permissions::from_mode(0o600))
     }
 
+    /// Current `print.toml` text; fails if it does not exist.
     fn read(&self) -> std::io::Result<String> {
         fs::read_to_string(&self.config)
     }
 }
 
+/// A valid `fleet add` (no Access Code); tests overwrite single slots: 1 id, 3 ip, 5 serial,
+/// 7 model, 9 label.
 const ADD_H2C: [&str; 10] = [
     "add",
     "h2c-desk",
@@ -78,6 +87,7 @@ const ADD_H2C: [&str; 10] = [
     "Desk H2C",
 ];
 
+/// Permission bits of `path`.
 fn mode(path: &Path) -> std::io::Result<u32> {
     Ok(fs::metadata(path)?.permissions().mode() & 0o777)
 }

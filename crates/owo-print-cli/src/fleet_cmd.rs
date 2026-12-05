@@ -74,7 +74,8 @@ pub fn run(args: &[String], env: FleetEnv<'_>) -> Result<String, String> {
 /// Reads one Access Code from fd 0: a hidden prompt on a terminal, else one line of piped input.
 ///
 /// Reads the fd directly into a zeroized buffer, bypassing std's stdin buffer, so no unzeroized
-/// copy of the code is left behind.
+/// copy of the code is left behind. Fails on a terminal error, a line over 63 bytes, a read
+/// error, or a code `AccessCode` rejects; the terminal mode is restored in every case.
 pub fn prompt_access_code() -> Result<AccessCode, String> {
     let hidden = EchoOff::on_stdin_tty().map_err(|err| format!("terminal: {err}"))?;
     if hidden.is_some() {
@@ -245,7 +246,9 @@ fn lock_path(config: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Takes the `print.toml` lock without waiting.
+/// Takes the `print.toml` lock without waiting; the lock holds until the returned file drops.
+///
+/// Fails when another fleet command holds it, or when the lock file or its dir is refused.
 fn lock(config: &Path) -> Result<std::fs::File, String> {
     try_lock_exclusive(&lock_path(config))
         .map_err(|err| format!("print.toml lock: {err}"))?
@@ -292,7 +295,7 @@ fn find<'a>(fleet: &'a FleetConfig, id: &str) -> Result<&'a PrinterProfile, Stri
         .ok_or_else(|| "no such printer in print.toml (see `owo-print fleet list`)".to_owned())
 }
 
-/// One line per printer, `*` marking the default.
+/// One line per printer, `*` marking the default. Never creates `print.toml`.
 fn list(config: &Path) -> Result<String, String> {
     let (fleet, _) = load(config)?;
     if fleet.printers.is_empty() {
@@ -376,7 +379,9 @@ fn add(args: AddArgs, env: FleetEnv<'_>) -> Result<String, String> {
     ))
 }
 
-/// Points `default_printer` at an existing printer.
+/// Points `default_printer` at an existing printer, under the lock.
+///
+/// Fails if `id` is not configured, the file is invalid, or the write fails.
 fn set_default(config: &Path, id: &str) -> Result<String, String> {
     let _lock = lock(config)?;
     let (fleet, mut doc) = load(config)?;
@@ -390,7 +395,10 @@ fn set_default(config: &Path, id: &str) -> Result<String, String> {
 }
 
 /// Connects to one printer through its backend (strict `LanGuard` inside) and waits for the
-/// first telemetry report, bounded by `[daemon].connect_timeout_ms`.
+/// first telemetry report, bounded by `[daemon].connect_timeout_ms`, then disconnects.
+///
+/// Fails for an unknown `id`, a backend that cannot be built, or a failed or timed-out probe
+/// (the Klipper stub always fails with `not implemented`).
 fn test(config: &Path, id: &str, credentials: Arc<dyn CredentialStore>) -> Result<String, String> {
     let (fleet, _) = load(config)?;
     let profile = find(&fleet, id)?;
