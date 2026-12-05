@@ -19,22 +19,23 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 /// A ring frame younger than this is served without waiting for the next one.
-pub const FRAME_FRESH: Duration = Duration::from_secs(1);
+const FRAME_FRESH: Duration = Duration::from_secs(1);
 
 /// A worker stops its stream once no frame has been asked for in this long.
-pub const CAMERA_IDLE_STOP: Duration = Duration::from_secs(30);
+const CAMERA_IDLE_STOP: Duration = Duration::from_secs(30);
 
 /// First retry delay after a failed camera open; doubles per failure up to [`BACKOFF_MAX`].
-pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
+const BACKOFF_MIN: Duration = Duration::from_secs(1);
 
 /// Longest retry delay after repeated failures.
-pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-/// Longest a worker waits for the stream to open or for its next frame.
-const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a worker waits for the stream to open or for its next frame; under the service's
+/// 10 s snapshot wait so the first caller sees the real open error, not a timeout.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// A failed open or stream, and when the next attempt may run.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Failure {
     /// Error text returned to callers until `retry_at`.
     message: String,
@@ -47,7 +48,7 @@ struct Failure {
 }
 
 /// One printer's camera state, shared between its worker and its callers.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct State {
     /// The 1-frame ring: latest validated JPEG and when it arrived.
     frame: Option<(Arc<CameraFrame>, Instant)>,
@@ -94,8 +95,9 @@ impl CameraWorkers {
 
     /// The latest JPEG frame for `printer`, starting its worker with `open` when none runs.
     ///
-    /// Returns a ring frame younger than [`FRAME_FRESH`] at once, the cached error while a
-    /// failure's backoff runs, and otherwise waits up to `wait` for the next frame or failure.
+    /// Returns a ring frame younger than [`FRAME_FRESH`] at once, and the cached error while a
+    /// failure's backoff or its retry runs, so only the caller that starts a retry waits; others
+    /// wait up to `wait` for the next frame or failure.
     /// Must be called inside a tokio runtime, which the worker is spawned on.
     pub async fn frame<F, Fut>(
         &self,
@@ -118,7 +120,7 @@ impl CameraWorkers {
             {
                 early = Some(Ok(Arc::clone(frame)));
             } else if let Some(f) = &s.failure
-                && asked < f.retry_at
+                && (asked < f.retry_at || s.running)
             {
                 early = Some(Err(retry_message(f, asked)));
             } else if !s.running {
@@ -228,7 +230,12 @@ where
     let mut got_frame = false;
     loop {
         let frame = match timeout(STREAM_TIMEOUT, stream.recv()).await {
-            Err(_) => return Err("camera sent no frame for 10 s".to_owned()),
+            Err(_) => {
+                return Err(format!(
+                    "camera sent no frame for {} s",
+                    STREAM_TIMEOUT.as_secs()
+                ));
+            }
             Ok(None) if got_frame => return Ok(Ended::Closed),
             Ok(None) => return Err("camera stream closed before the first frame".to_owned()),
             Ok(Some(frame)) => frame.map_err(|err| err.to_string())?,
@@ -373,8 +380,9 @@ mod tests {
                 .all(|e| e.as_ref().is_err_and(|m| m.contains("camera offline")))
         );
         assert!(
-            errors[1..]
+            errors
                 .iter()
+                .skip(1)
                 .all(|e| e.as_ref().is_err_and(|m| m.contains("retry in")))
         );
         Ok(())
@@ -393,7 +401,9 @@ mod tests {
         let backoffs = rt.block_on(async {
             let mut seen = Vec::new();
             for _ in 0..7 {
-                let _ = workers.frame(&printer, fail, WAIT).await;
+                if workers.frame(&printer, fail, WAIT).await.is_ok() {
+                    return Err("offline camera yielded a frame".to_owned());
+                }
                 let slot = workers.slot(&printer)?;
                 let backoff = slot.borrow().failure.as_ref().map(|f| f.backoff);
                 seen.push(backoff);
@@ -408,6 +418,39 @@ mod tests {
         })?;
         let secs: Vec<u64> = backoffs.iter().flatten().map(Duration::as_secs).collect();
         assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30]);
+        Ok(())
+    }
+
+    #[test]
+    fn callers_during_a_retry_get_the_cached_error_at_once() -> TestResult {
+        let rt = rt()?;
+        let workers = CameraWorkers::default();
+        let printer = id()?;
+        let fail = || {
+            std::future::ready(Err::<CameraFrameStream, _>(PrintError::ProtocolError(
+                "offline".to_owned(),
+            )))
+        };
+        let joined = rt.block_on(async {
+            let first = workers.frame(&printer, fail, WAIT).await;
+            assert!(first.is_err());
+            workers.slot(&printer)?.send_modify(|s| {
+                if let Some(f) = s.failure.as_mut() {
+                    f.retry_at = Instant::now();
+                }
+            });
+            // This caller starts a retry whose open never finishes, then gives up waiting.
+            let hang = || std::future::pending::<Result<CameraFrameStream, PrintError>>();
+            let starter = workers
+                .frame(&printer, hang, Duration::from_millis(50))
+                .await;
+            assert!(starter.is_err());
+            let started = Instant::now();
+            let joined = workers.frame(&printer, fail, WAIT).await;
+            Ok::<_, String>((joined, started.elapsed()))
+        })?;
+        assert!(joined.0.is_err_and(|m| m.contains("offline")));
+        assert!(joined.1 < Duration::from_secs(1), "joiner must not wait");
         Ok(())
     }
 

@@ -1048,8 +1048,8 @@ impl VideoDepacketizer {
 /// than the negotiated RTP channel are skipped. The task sends at most one error, then ends on EOF,
 /// that error, a dead decoder, or a dropped receiver, killing the decoder and closing TLS. Fails
 /// with `LanLiveviewDisabled` when the port refuses, `TlsPinMismatch` on a pin mismatch, and
-/// `ProtocolError` on any other connect, handshake or RTSP failure, a decoder spawn failure, or
-/// an HEVC stream with no decoder.
+/// `DecoderMissing` when the decoder binary is not found, and `ProtocolError` on any other
+/// connect, handshake or RTSP failure, a decoder spawn failure, or an HEVC stream with no decoder.
 pub(crate) async fn start_rtsps_stream(
     config: &BambuCameraConfig,
     access_code: AccessCode,
@@ -1581,8 +1581,8 @@ fn spawn_videotoolbox_decoder(
         Ok(child) => child,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(PrintError::DecoderMissing(format!(
-                "'{}' not found; install it with `brew install ffmpeg` to get JPEG frames from \
-                 H2C/H2D/X1 RTSPS cameras",
+                "'{}' not found; install it with `brew install ffmpeg` (or put it on \
+                 owo-printd's PATH) to get JPEG frames from H2C/H2D/X1 RTSPS cameras",
                 binary_path.display()
             )));
         }
