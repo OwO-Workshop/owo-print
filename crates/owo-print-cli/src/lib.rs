@@ -2,6 +2,7 @@
 
 //! `owo-printd` Service RPC v1 daemon and `owo-print mcp` stdio bridge for OwO Print.
 
+pub mod approve;
 pub mod catalog;
 pub mod daemon;
 pub mod descriptor;

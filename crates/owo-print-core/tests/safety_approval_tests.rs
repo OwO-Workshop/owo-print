@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Physical-safety validators (`safety`) and the PRINT-07 approval staging seam (`approval`).
+//! Physical-safety validators (`safety`) and the Micro-Approval Card queue (`approval`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use std::sync::atomic::AtomicUsize;
+
 use owo_print_core::{
-    APPROVAL_ID_PREFIX, ApprovalId, ApprovalQueue, ApprovalStatus, DEFAULT_APPROVAL_TTL_SECS,
-    GcodeFilter, InMemoryApprovalQueue, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES, PrintError,
-    PrinterCommand, PrinterId, PrinterModel, StagedAction, TempCaps,
+    APPROVAL_ID_PREFIX, ApprovalDecision, ApprovalId, ApprovalQueue, ApprovalRecord,
+    ApprovalStatus, CameraSnapshotRef, DEFAULT_APPROVAL_TTL_SECS, GcodeFilter,
+    InMemoryApprovalQueue, MAX_APPROVAL_RECORDS, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES,
+    MAX_PENDING_APPROVALS, PrintError, PrinterCommand, PrinterId, PrinterModel, StagedAction,
+    TempCaps,
 };
 
 /// Owns `raw` as the `Vec<String>` the G-code filter takes.
@@ -306,6 +310,9 @@ fn sample_action() -> Result<StagedAction, PrintError> {
         danger: false,
         camera_snapshot: None,
         current_telemetry: None,
+        printer_lan_ip: "192.168.1.50".parse()?,
+        camera_required: false,
+        camera_error: None,
     })
 }
 
@@ -364,5 +371,261 @@ fn approval_status_serializes_snake_case() -> Result<(), serde_json::Error> {
         serde_json::to_string(&ApprovalStatus::Expired)?,
         "\"expired\""
     );
+    Ok(())
+}
+
+/// Queue on a settable clock starting at 1_000_000 ms with a 60 s TTL.
+fn clocked_queue() -> (InMemoryApprovalQueue, Arc<AtomicU64>) {
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let clock_now = Arc::clone(&now);
+    let queue =
+        InMemoryApprovalQueue::with_clock(60, Arc::new(move || clock_now.load(Ordering::SeqCst)));
+    (queue, now)
+}
+
+/// Re-validation hook that always passes and counts its calls.
+fn passing(calls: &AtomicUsize) -> impl Fn(&ApprovalRecord) -> Result<(), PrintError> + '_ {
+    move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn approve_is_single_use_and_a_replay_fails_closed() -> Result<(), PrintError> {
+    let (queue, _now) = clocked_queue();
+    let calls = AtomicUsize::new(0);
+    let id = queue.stage(sample_action()?)?.id;
+
+    let approved = queue.resolve(&id, ApprovalDecision::Approve, false, &passing(&calls))?;
+    assert_eq!(approved.status, ApprovalStatus::Approved);
+    assert_eq!(approved.resolved_at_unix_ms, Some(1_000_000));
+
+    for decision in [ApprovalDecision::Approve, ApprovalDecision::Deny] {
+        assert!(is_safety_rejected(&queue.resolve(
+            &id,
+            decision,
+            true,
+            &passing(&calls)
+        )));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        queue.get(&id)?.map(|r| r.status),
+        Some(ApprovalStatus::Approved)
+    );
+    Ok(())
+}
+
+#[test]
+fn deny_never_revalidates_and_cannot_be_re_approved() -> Result<(), PrintError> {
+    let (queue, _now) = clocked_queue();
+    let calls = AtomicUsize::new(0);
+    let id = queue.stage(sample_action()?)?.id;
+
+    let denied = queue.resolve(&id, ApprovalDecision::Deny, false, &passing(&calls))?;
+    assert_eq!(denied.status, ApprovalStatus::Denied);
+    assert!(is_safety_rejected(&queue.resolve(
+        &id,
+        ApprovalDecision::Approve,
+        true,
+        &passing(&calls)
+    )));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn expired_card_fails_closed_and_is_marked_expired() -> Result<(), PrintError> {
+    let (queue, now) = clocked_queue();
+    let calls = AtomicUsize::new(0);
+    let id = queue.stage(sample_action()?)?.id;
+
+    now.store(1_060_000, Ordering::SeqCst);
+    assert!(is_safety_rejected(&queue.resolve(
+        &id,
+        ApprovalDecision::Approve,
+        true,
+        &passing(&calls)
+    )));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        queue.get(&id)?.map(|r| r.status),
+        Some(ApprovalStatus::Expired)
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_id_is_rejected() -> Result<(), PrintError> {
+    let (queue, _now) = clocked_queue();
+    let calls = AtomicUsize::new(0);
+    assert!(
+        queue
+            .resolve(
+                &ApprovalId::generate()?,
+                ApprovalDecision::Approve,
+                true,
+                &passing(&calls)
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn camera_unavailable_requires_the_manual_plate_check() -> Result<(), PrintError> {
+    let (queue, _now) = clocked_queue();
+    let calls = AtomicUsize::new(0);
+    let mut action = sample_action()?;
+    action.camera_required = true;
+    action.camera_error = Some("timed out waiting for a camera frame".to_owned());
+    assert_eq!(action.camera_status(), "unavailable");
+    assert!(action.needs_manual_plate_check());
+    let id = queue.stage(action)?.id;
+
+    assert!(is_safety_rejected(&queue.resolve(
+        &id,
+        ApprovalDecision::Approve,
+        false,
+        &passing(&calls)
+    )));
+    assert_eq!(
+        queue.get(&id)?.map(|r| r.status),
+        Some(ApprovalStatus::Pending),
+        "a missing plate check must leave the card for the human to retry"
+    );
+    let approved = queue.resolve(&id, ApprovalDecision::Approve, true, &passing(&calls))?;
+    assert_eq!(approved.status, ApprovalStatus::Approved);
+    assert!(approved.manual_plate_checked);
+    Ok(())
+}
+
+#[test]
+fn camera_status_reflects_snapshot_and_requirement() -> Result<(), PrintError> {
+    let mut action = sample_action()?;
+    assert_eq!(action.camera_status(), "not_required");
+    assert!(!action.needs_manual_plate_check());
+    action.camera_required = true;
+    action.camera_snapshot = Some(CameraSnapshotRef {
+        path: "/x.jpg".into(),
+        sha256_hex: "0".repeat(64),
+        captured_at_unix_ms: 1,
+        width: None,
+        height: None,
+    });
+    assert_eq!(action.camera_status(), "fresh");
+    assert!(!action.needs_manual_plate_check());
+    Ok(())
+}
+
+#[test]
+fn failed_revalidation_consumes_the_card_as_denied() -> Result<(), PrintError> {
+    let (queue, _now) = clocked_queue();
+    let id = queue.stage(sample_action()?)?.id;
+    let tampered = |_: &ApprovalRecord| -> Result<(), PrintError> {
+        Err(PrintError::SafetyRejected("sha256 mismatch".to_owned()))
+    };
+    assert!(is_safety_rejected(&queue.resolve(
+        &id,
+        ApprovalDecision::Approve,
+        true,
+        &tampered
+    )));
+    let record = queue
+        .get(&id)?
+        .ok_or(PrintError::SafetyRejected("gone".to_owned()))?;
+    assert_eq!(record.status, ApprovalStatus::Denied);
+    assert!(
+        record
+            .outcome
+            .as_deref()
+            .is_some_and(|o| o.contains("sha256 mismatch"))
+    );
+    Ok(())
+}
+
+#[test]
+fn outcome_is_recorded_only_on_approved_cards() -> Result<(), PrintError> {
+    let (queue, _now) = clocked_queue();
+    let calls = AtomicUsize::new(0);
+    let pending = queue.stage(sample_action()?)?.id;
+    assert!(
+        queue
+            .record_outcome(&pending, "dispatched".to_owned())
+            .is_err()
+    );
+
+    let id = queue.stage(sample_action()?)?.id;
+    queue.resolve(&id, ApprovalDecision::Approve, false, &passing(&calls))?;
+    queue.record_outcome(&id, "dispatched 1 command".to_owned())?;
+    assert_eq!(
+        queue.get(&id)?.and_then(|r| r.outcome),
+        Some("dispatched 1 command".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn list_reports_every_card_with_expiry_applied() -> Result<(), PrintError> {
+    let (queue, now) = clocked_queue();
+    let first = queue.stage(sample_action()?)?.id;
+    now.store(1_030_000, Ordering::SeqCst);
+    let second = queue.stage(sample_action()?)?.id;
+    now.store(1_060_000, Ordering::SeqCst);
+    let cards = queue.list()?;
+    assert_eq!(cards.len(), 2);
+    let status = |id: &ApprovalId| cards.iter().find(|c| &c.id == id).map(|c| c.status);
+    assert_eq!(status(&first), Some(ApprovalStatus::Expired));
+    assert_eq!(status(&second), Some(ApprovalStatus::Pending));
+    Ok(())
+}
+
+#[test]
+fn pending_cards_are_capped() -> Result<(), PrintError> {
+    let (queue, _now) = clocked_queue();
+    let calls = AtomicUsize::new(0);
+    let ids = (0..MAX_PENDING_APPROVALS)
+        .map(|_| queue.stage(sample_action()?).map(|r| r.id))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(is_safety_rejected(&queue.stage(sample_action()?)));
+    let first = ids
+        .first()
+        .ok_or(PrintError::SafetyRejected("none".to_owned()))?;
+    queue.resolve(first, ApprovalDecision::Deny, false, &passing(&calls))?;
+    queue.stage(sample_action()?)?;
+    Ok(())
+}
+
+#[test]
+fn approval_decision_serializes_snake_case() -> Result<(), serde_json::Error> {
+    assert_eq!(
+        serde_json::from_str::<ApprovalDecision>("\"approve\"")?,
+        ApprovalDecision::Approve
+    );
+    assert_eq!(
+        serde_json::from_str::<ApprovalDecision>("\"deny\"")?,
+        ApprovalDecision::Deny
+    );
+    Ok(())
+}
+
+#[test]
+fn eviction_keeps_an_approved_card_that_is_still_dispatching() -> Result<(), PrintError> {
+    let (queue, _now) = clocked_queue();
+    let calls = AtomicUsize::new(0);
+    let dispatching = queue.stage(sample_action()?)?.id;
+    queue.resolve(
+        &dispatching,
+        ApprovalDecision::Approve,
+        false,
+        &passing(&calls),
+    )?;
+    for _ in 1..MAX_APPROVAL_RECORDS {
+        let id = queue.stage(sample_action()?)?.id;
+        queue.resolve(&id, ApprovalDecision::Deny, false, &passing(&calls))?;
+    }
+    queue.stage(sample_action()?)?;
+    queue.record_outcome(&dispatching, "dispatched".to_owned())?;
     Ok(())
 }

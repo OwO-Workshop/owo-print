@@ -2,9 +2,8 @@
 
 //! Pure physical-safety validators: per-model heater bounds and the fail-closed G-code filter.
 //!
-//! Runs before a physical action is staged for human approval and again before dispatch
-//! (`PRINT-07`), so an approved card can never carry an out-of-bounds heater target or a
-//! blocklisted G-code command.
+//! Runs when a physical action is staged and again when a human approves it, so an approved
+//! card can never carry an out-of-bounds heater target or a blocklisted G-code command.
 
 use std::collections::BTreeSet;
 

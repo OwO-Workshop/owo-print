@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rust domain primitives, fail-closed LAN firewall guards, Keychain credentials,
-//! configuration schemas, physical-safety validators, the approval staging seam, and backend
+//! configuration schemas, physical-safety validators, the Micro-Approval Card queue, and backend
 //! traits for OwO Print.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -18,10 +18,10 @@ pub mod printer_id;
 pub mod safety;
 
 pub use approval::{
-    APPROVAL_ID_PREFIX, ApprovalId, ApprovalQueue, ApprovalRecord, ApprovalStatus,
-    CameraSnapshotRef, DEFAULT_APPROVAL_TTL_SECS, InMemoryApprovalQueue, MAX_APPROVAL_RECORDS,
-    MAX_APPROVAL_TTL_SECS, MIN_APPROVAL_TTL_SECS, StagedAction, StagedUpload, UnixMsClock,
-    system_unix_ms,
+    APPROVAL_ID_PREFIX, ApprovalDecision, ApprovalId, ApprovalQueue, ApprovalRecord,
+    ApprovalStatus, CAMERA_UNAVAILABLE_BANNER, CameraSnapshotRef, DEFAULT_APPROVAL_TTL_SECS,
+    InMemoryApprovalQueue, MAX_APPROVAL_RECORDS, MAX_APPROVAL_TTL_SECS, MAX_PENDING_APPROVALS,
+    MIN_APPROVAL_TTL_SECS, Revalidate, StagedAction, StagedUpload, UnixMsClock, system_unix_ms,
 };
 pub use backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
 pub use config::{CameraProtocol, FleetConfig, MAX_CONFIG_TOML_BYTES, PrinterProfile};

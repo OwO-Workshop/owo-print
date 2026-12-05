@@ -3,8 +3,9 @@
 //! `owo-printd` Service RPC v1 handler: dispatches the 16 `owo_print_*` tools.
 //!
 //! Read tools run directly. Physical tools validate their input and then only call
-//! [`ApprovalQueue::stage`]; nothing here ever calls `PrinterBackend::send_command` or
-//! `upload_3mf` (dispatch after human approval is `PRINT-07`, #3).
+//! [`ApprovalQueue::stage`]; nothing reachable from a tool call ever calls
+//! `PrinterBackend::send_command` or `upload_3mf`. Dispatch happens only after a human
+//! approves, in [`crate::approve`].
 //!
 //! File arguments are confined: inputs must be regular non-symlink files inside the home
 //! root, slice outputs land only in the private `slices/` dir and never overwrite.
@@ -21,9 +22,9 @@ use std::time::{Duration, Instant};
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
     DEFAULT_APPROVAL_TTL_SECS, FleetConfig, GcodeFilter, InMemoryApprovalQueue, LightMode,
-    MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId, PrinterModel, PrinterProfile,
-    PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps,
-    UploadTarget, system_unix_ms,
+    MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId,
+    PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction,
+    StagedUpload, TempCaps, UploadTarget, system_unix_ms,
 };
 use owo_print_slicer::{
     MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, inspect_3mf,
@@ -50,6 +51,9 @@ pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Snapshots older than this are pruned before a new one is written.
 pub const SNAPSHOT_RETENTION: Duration = Duration::from_secs(600);
+
+/// Staged upload copies older than this belong to expired cards and are pruned.
+const UPLOAD_RETENTION: Duration = Duration::from_secs(MAX_APPROVAL_TTL_SECS + 60);
 
 /// How long a snapshot waits for the first camera frame before failing the tool call.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,6 +117,8 @@ pub struct PrintService {
     pub max_snapshot_bytes: usize,
     /// Held for the length of a slice so only one slicer process runs at a time.
     slice_lock: Mutex<()>,
+    /// Held while an approved card dispatches, so dispatches never interleave.
+    pub(crate) dispatch_lock: Mutex<()>,
     /// Process start, for `health` uptime.
     started: Instant,
 }
@@ -134,6 +140,7 @@ impl PrintService {
             upload_dir: paths.upload_dir(),
             max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             slice_lock: Mutex::new(()),
+            dispatch_lock: Mutex::new(()),
             started: Instant::now(),
         }
     }
@@ -250,7 +257,7 @@ impl PrintService {
     }
 
     /// Looks up a fleet profile; errors on an invalid or unknown printer id.
-    fn printer(&self, raw_id: &str) -> Result<&PrinterProfile, String> {
+    pub(crate) fn printer(&self, raw_id: &str) -> Result<&PrinterProfile, String> {
         let id = PrinterId::parse(raw_id).map_err(|err| err.to_string())?;
         self.fleet
             .printers
@@ -267,7 +274,7 @@ impl PrintService {
     }
 
     /// Last telemetry the backend has seen; `None` without a backend or before the first report.
-    fn latest_telemetry(&self, id: &PrinterId) -> Option<PrinterTelemetry> {
+    pub(crate) fn latest_telemetry(&self, id: &PrinterId) -> Option<PrinterTelemetry> {
         self.backends
             .get(id)
             .and_then(|b| b.telemetry_receiver().borrow().clone())
@@ -419,6 +426,8 @@ impl PrintService {
                 path,
                 sha256_hex,
                 captured_at_unix_ms,
+                width: frame.width,
+                height: frame.height,
             },
             meta,
         ))
@@ -478,6 +487,9 @@ impl PrintService {
             "printer_id": record.action.printer_id,
             "summary": record.action.summary,
             "danger": record.action.danger,
+            "camera_status": record.action.camera_status(),
+            "requires_manual_plate_check": record.action.needs_manual_plate_check(),
+            "outcome": record.outcome,
             "staged_at": utc_rfc3339(record.staged_at_unix_ms),
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
             "can_agent_self_approve": false,
@@ -524,10 +536,22 @@ impl PrintService {
     /// upload dir, hashing as it goes, so later edits to `source` cannot change what prints.
     fn copy_for_upload(&self, source: &Path, file_name: &str) -> Result<StagedUpload, String> {
         ensure_private_dir(&self.upload_dir).map_err(|err| err.to_string())?;
+        // Older copies belong to cards past the longest TTL that nobody resolved.
+        prune_older_than(&self.upload_dir, UPLOAD_RETENTION);
         let dest = self
             .upload_dir
             .join(format!("{}-{file_name}", unique_stem()));
-        let copied = copy_hashed(source, &dest, MAX_ARCHIVE_FILE_BYTES);
+        let copied = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&dest)
+            .and_then(|mut out| {
+                let done = copy_hashed(source, &mut out, MAX_ARCHIVE_FILE_BYTES)?;
+                out.sync_all()?;
+                Ok(done)
+            });
         let (sha256_hex, size_bytes) = match copied {
             Ok(done) => done,
             Err(err) => {
@@ -699,17 +723,24 @@ impl PrintService {
         self.stage(action(tool, profile, vec![cmd], summary, danger), snapshot)
     }
 
-    /// Adds the card context (optional bed snapshot, current telemetry) and stages `action`.
+    /// Adds the card context (bed snapshot when required, current telemetry) and stages
+    /// `action`.
+    ///
+    /// A required snapshot that fails still stages the card, marked camera-unavailable, so
+    /// the human must confirm a manual build plate check before approving.
     fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
-        if with_snapshot && self.backends.contains_key(&action.printer_id) {
+        if with_snapshot {
+            action.camera_required = true;
             let profile = self.printer(action.printer_id.as_str())?;
             match self.capture_snapshot(profile) {
                 Ok((snapshot, _)) => action.camera_snapshot = Some(snapshot),
-                // The card UI also shows the live feed, so a missing still must not block staging.
-                Err(err) => eprintln!(
-                    "owo-printd: card snapshot skipped for {}: {err}",
-                    action.printer_id
-                ),
+                Err(err) => {
+                    eprintln!(
+                        "owo-printd: camera unavailable for {}: {err}",
+                        action.printer_id
+                    );
+                    action.camera_error = Some(err);
+                }
             }
         }
         action.current_telemetry = self.latest_telemetry(&action.printer_id);
@@ -725,7 +756,9 @@ impl PrintService {
             "ui_command": "owo ui print",
             "summary": record.action.summary,
             "danger": record.action.danger,
+            "camera_status": record.action.camera_status(),
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
+            "expires_at_secs": record.expires_at_unix_ms / 1000,
         }))
     }
 }
@@ -747,6 +780,9 @@ fn action(
         danger,
         camera_snapshot: None,
         current_telemetry: None,
+        printer_lan_ip: profile.lan_ip,
+        camera_required: false,
+        camera_error: None,
     }
 }
 
@@ -783,12 +819,16 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Copies at most `max_bytes` from `source` (`O_NOFOLLOW`) into a new `0600` `dest`,
-/// returning `(sha256 hex, size)`.
+/// Copies at most `max_bytes` from `source` (`O_NOFOLLOW`) into `out`, returning
+/// `(sha256 hex, size)`; pass `io::sink()` to only hash.
 ///
-/// Fails if `source` is a symlink or not a regular file, `dest` exists, or the file is larger
-/// than `max_bytes`; a partial `dest` is left for the caller to remove.
-fn copy_hashed(source: &Path, dest: &Path, max_bytes: u64) -> io::Result<(String, u64)> {
+/// Fails if `source` is a symlink or not a regular file, or the file is larger than
+/// `max_bytes`; partial output is left for the caller to remove.
+pub(crate) fn copy_hashed(
+    source: &Path,
+    out: &mut impl Write,
+    max_bytes: u64,
+) -> io::Result<(String, u64)> {
     let src = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -799,12 +839,6 @@ fn copy_hashed(source: &Path, dest: &Path, max_bytes: u64) -> io::Result<(String
             "not a regular file",
         ));
     }
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dest)?;
     let mut reader = src.take(max_bytes + 1);
     let mut hasher = Sha256::new();
     let mut size = 0u64;
@@ -825,7 +859,6 @@ fn copy_hashed(source: &Path, dest: &Path, max_bytes: u64) -> io::Result<(String
             "file too large",
         ));
     }
-    out.sync_all()?;
     Ok((hex(&hasher.finalize()), size))
 }
 
@@ -1064,7 +1097,9 @@ fn local_path(field: &str, raw: &str) -> Result<PathBuf, String> {
 }
 
 /// Keeps thumbnail metadata but drops PNG bytes so responses stay under the 1 MiB frame cap.
-fn without_thumbnail_bytes(mut manifest: SlicedArchiveManifest) -> SlicedArchiveManifest {
+pub(crate) fn without_thumbnail_bytes(
+    mut manifest: SlicedArchiveManifest,
+) -> SlicedArchiveManifest {
     for thumb in manifest
         .plates
         .iter_mut()
