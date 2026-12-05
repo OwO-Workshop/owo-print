@@ -447,6 +447,7 @@ fn public_and_non_lan_printer_ips_never_load_or_stage() -> TestResult {
 fn camera_unavailable_card_requires_the_manual_plate_check() -> TestResult {
     let dir = TestDir::new()?;
     let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    service.fleet.safety.require_live_bed_frame = false;
     let sim = Arc::new(SimBackend::new(Some(common::h2c_telemetry()), Vec::new()));
     service
         .backends
@@ -494,7 +495,8 @@ fn camera_unavailable_card_requires_the_manual_plate_check() -> TestResult {
 #[test]
 fn resume_without_a_backend_is_staged_camera_unavailable() -> TestResult {
     let dir = TestDir::new()?;
-    let service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    service.fleet.safety.require_live_bed_frame = false;
     let staged = ok_json(&service.call(
         "owo_print_resume_print",
         json!({ "printer_id": "h2c-desk" }),
@@ -511,6 +513,65 @@ fn resume_without_a_backend_is_staged_camera_unavailable() -> TestResult {
         ApprovalStatus::Pending,
         "a missing backend must leave the card for a retry"
     );
+    Ok(())
+}
+
+#[test]
+fn require_live_bed_frame_refuses_to_stage_without_a_frame() -> TestResult {
+    let dir = TestDir::new()?;
+    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    assert!(
+        service.fleet.safety.require_live_bed_frame,
+        "schema default"
+    );
+    let sim = Arc::new(SimBackend::new(Some(common::h2c_telemetry()), Vec::new()));
+    service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, sim.clone());
+    let source = write_file(
+        &dir.path().join("prints/benchy.gcode.3mf"),
+        &sliced_archive(220)?,
+    )?;
+
+    let start = service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "file_path": source }),
+    );
+    let resume = service.call(
+        "owo_print_resume_print",
+        json!({ "printer_id": "p1s-shelf" }),
+    );
+    for result in [start, resume] {
+        let text = &result.content.first().ok_or("empty content")?.text;
+        assert!(result.is_error, "staged without a live bed frame: {text}");
+        assert!(text.contains("require_live_bed_frame"), "{text}");
+    }
+    assert!(service.approvals.list()?.is_empty());
+    assert_eq!(
+        fs::read_dir(&service.upload_dir)?.count(),
+        0,
+        "the refused start's frozen copy must be deleted"
+    );
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
+fn require_live_bed_frame_overrides_the_manual_plate_check_at_approve() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    let mut action = raw_action(vec![PrinterCommand::Resume])?;
+    action.camera_required = true;
+    action.camera_error = Some("camera offline".to_owned());
+    let id = stage_raw(&service, action)?;
+
+    let err = service
+        .resolve_approval(id.as_str(), ApprovalDecision::Approve, true)
+        .err()
+        .ok_or("approved without a live bed frame")?;
+    assert!(err.contains("require_live_bed_frame"), "{err}");
+    assert_eq!(status(&service, &id)?, ApprovalStatus::Denied);
+    assert_eq!(sim.mutations(), 0);
     Ok(())
 }
 

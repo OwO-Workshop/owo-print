@@ -119,11 +119,20 @@ impl PrintService {
 
     /// Re-checks everything staging checked, against the current fleet and live telemetry.
     ///
-    /// Runs under the queue lock. Fails with the reason when the printer left the fleet or
+    /// Runs under the queue lock. Fails with the reason when a required bed frame is missing
+    /// under `[safety].require_live_bed_frame`, the printer left the fleet or
     /// moved IP, a heater target, nozzle index, G-code payload, light node or AMS mapping is
     /// out of bounds, the card's upload and start don't pair, or the frozen copy changed.
     fn revalidate(&self, record: &ApprovalRecord) -> Result<(), String> {
         let action = &record.action;
+        // Catches cards staged before the setting changed; staging already refuses these.
+        if self.fleet.safety.require_live_bed_frame && action.needs_manual_plate_check() {
+            return Err(
+                "no live bed frame and [safety].require_live_bed_frame is true; a \
+                        manual plate check cannot stand in"
+                    .to_owned(),
+            );
+        }
         let profile = self.printer(action.printer_id.as_str())?;
         if profile.lan_ip != action.printer_lan_ip {
             return Err(format!(

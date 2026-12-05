@@ -113,7 +113,7 @@ pub struct SafetyConfig {
     pub require_approval_for_physical_actions: bool,
     /// Lifetime of a staged Micro-Approval Card, `30..=600` s.
     pub approval_ttl_secs: u64,
-    /// Parsed and validated but not enforced yet; PRINT-07 owns the camera gate.
+    /// Start and resume need a live bed frame; a manual plate check can't stand in.
     pub require_live_bed_frame: bool,
 }
 
