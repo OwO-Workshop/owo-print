@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::approval_store::FileApprovalQueue;
+use crate::approve::needs_live_bed_frame;
 use crate::camera::CameraWorkers;
 use crate::catalog::{self, MAX_PATH_ARG_BYTES, MAX_SLICE_FILES};
 use crate::descriptor::SERVICE_NAME;
@@ -820,8 +821,9 @@ impl PrintService {
     /// Adds the card context (bed snapshot when required, current telemetry) and stages
     /// `action`.
     ///
-    /// A required snapshot that fails still stages the card, marked camera-unavailable, so
-    /// the human must confirm a manual build plate check before approving.
+    /// A required snapshot that fails on a start or resume stages nothing under
+    /// `[safety].require_live_bed_frame` (the start's frozen copy is deleted); otherwise the card is marked camera-unavailable
+    /// and the human must confirm a manual build plate check before approving.
     pub(crate) fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
         if with_snapshot {
             action.camera_required = true;
@@ -833,6 +835,17 @@ impl PrintService {
                         "owo-printd: camera unavailable for {}: {err}",
                         action.printer_id
                     );
+                    if self.fleet.safety.require_live_bed_frame && needs_live_bed_frame(&action) {
+                        if let Some(upload) = &action.upload
+                            && let Err(rm) = fs::remove_file(&upload.local_path)
+                        {
+                            eprintln!("owo-printd: could not remove refused upload copy: {rm}");
+                        }
+                        return Err(format!(
+                            "camera unavailable ({err}) and [safety].require_live_bed_frame is \
+                             true; nothing was staged"
+                        ));
+                    }
                     action.camera_error = Some(err);
                 }
             }

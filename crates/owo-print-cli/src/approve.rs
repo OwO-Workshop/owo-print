@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalRecord, ApprovalStatus, CAMERA_UNAVAILABLE_BANNER,
-    LanGuard, PrintError, PrinterCommand, PrinterModel, StagedUpload, TempCaps,
+    LanGuard, PrintError, PrinterCommand, PrinterModel, StagedAction, StagedUpload, TempCaps,
 };
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde_json::{Value, json};
@@ -119,7 +119,8 @@ impl PrintService {
 
     /// Re-checks everything staging checked, against the current fleet and live telemetry.
     ///
-    /// Runs under the queue lock. Fails with the reason when the printer left the fleet or
+    /// Runs under the queue lock. Fails with the reason when a required bed frame is missing
+    /// under `[safety].require_live_bed_frame`, the printer left the fleet or
     /// moved IP, a heater target, nozzle index, G-code payload, light node or AMS mapping is
     /// out of bounds, the card's upload and start don't pair, or the frozen copy changed.
     fn revalidate(&self, record: &ApprovalRecord) -> Result<(), String> {
@@ -224,6 +225,17 @@ impl PrintService {
                 | PrinterCommand::Stop
                 | PrinterCommand::SetSpeedProfile(_) => {}
             }
+        }
+        // Read from the commands, not the stored flag, so a tampered card can't skip it.
+        if self.fleet.safety.require_live_bed_frame
+            && needs_live_bed_frame(action)
+            && action.camera_snapshot.is_none()
+        {
+            return Err(
+                "no live bed frame and [safety].require_live_bed_frame is true; \
+                        a manual plate check cannot stand in"
+                    .to_owned(),
+            );
         }
         match (&action.upload, starts) {
             (None, 0) => Ok(()),
@@ -395,4 +407,15 @@ impl PrintService {
             "can_agent_self_approve": false,
         })
     }
+}
+
+/// Start and resume put a print on the plate, so `[safety].require_live_bed_frame` covers
+/// them; a plate-clear card is the human's own attestation and keeps the manual check.
+pub(crate) fn needs_live_bed_frame(action: &StagedAction) -> bool {
+    action.commands.iter().any(|c| {
+        matches!(
+            c,
+            PrinterCommand::Resume | PrinterCommand::StartProjectFile(_)
+        )
+    })
 }

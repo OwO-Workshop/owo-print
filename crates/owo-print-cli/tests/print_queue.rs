@@ -344,7 +344,9 @@ fn get_status_moves_a_finished_queued_job_to_awaiting_plate_clear() -> TestResul
 #[test]
 fn an_offline_printer_can_still_have_its_plate_cleared() -> TestResult {
     let dir = TestDir::new()?;
-    let (service, _sim) = setup(&dir)?;
+    let (mut service, _sim) = setup(&dir)?;
+    // Staging the offline start needs the manual-plate-check fallback (#38).
+    service.fleet.safety.require_live_bed_frame = false;
     let file = dir
         .path()
         .join("prints/one.gcode.3mf")
@@ -352,6 +354,8 @@ fn an_offline_printer_can_still_have_its_plate_cleared() -> TestResult {
         .to_string();
     queue(&service, &["add", &file, "--printer", "p1s-shelf"])?;
     queue(&service, &["start", "--printer", "p1s-shelf"])?;
+    // A plate-clear card is the human's own attestation, so the setting doesn't cover it.
+    service.fleet.safety.require_live_bed_frame = true;
     let clear = queue(&service, &["confirm-clear", "--printer", "p1s-shelf"])?;
     assert_eq!(clear["camera_status"], "unavailable");
     service.resolve_approval(&approval_id(&clear)?, ApprovalDecision::Approve, true)?;
