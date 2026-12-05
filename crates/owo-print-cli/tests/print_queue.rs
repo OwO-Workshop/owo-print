@@ -26,8 +26,10 @@ use owo_print_core::{
 };
 use serde_json::{Value, json};
 
+/// Placeholder 64-hex digest for jobs enqueued straight into the store (never hashed).
 const SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+/// The fixture fleet's default printer, `h2c-desk`.
 fn h2c() -> BoxResult<PrinterId> {
     Ok(PrinterId::parse("h2c-desk")?)
 }
@@ -54,17 +56,20 @@ fn queue(service: &PrintService, args: &[&str]) -> Result<Value, String> {
     serde_json::from_str(&out).map_err(|err| err.to_string())
 }
 
+/// `owo-print queue add <home>/prints/<name>` on the default printer; returns the tool payload.
 fn add(service: &PrintService, dir: &TestDir, name: &str) -> Result<Value, String> {
     let file = dir.path().join("prints").join(name);
     queue(service, &["add", &file.display().to_string()])
 }
 
+/// `h2c-desk`'s plate state as persisted in the service's `queue.json`.
 fn plate(service: &PrintService) -> BoxResult<PlateReadiness> {
     Ok(QueueStore::new(service.queue_file.clone())
         .load()?
         .plate(&h2c()?))
 }
 
+/// The `approval_id` of a staged-card payload; errors when it is missing.
 fn approval_id(card: &Value) -> BoxResult<String> {
     Ok(card["approval_id"]
         .as_str()
@@ -80,6 +85,7 @@ fn set_state(sim: &SimBackend, state: GcodeState) {
     }));
 }
 
+/// Permission bits (`mode & 0o777`) of `path`.
 fn mode(path: &Path) -> std::io::Result<u32> {
     Ok(fs::metadata(path)?.mode() & 0o777)
 }

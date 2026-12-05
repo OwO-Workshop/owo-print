@@ -8,14 +8,18 @@ use owo_print_core::{
     GcodeState, JobEnd, JobId, MAX_QUEUED_JOBS, PlateReadiness, PrintError, PrintQueue, PrinterId,
 };
 
+/// Test return type, so failures propagate with `?` instead of panicking.
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Placeholder 64-hex digest; the core queue only checks its shape.
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// The `h2c-desk` printer id every test queues for.
 fn h2c() -> Result<PrinterId, PrintError> {
     Ok(PrinterId::parse("h2c-desk")?)
 }
 
+/// Enqueues `/home/<title>.gcode.3mf` for `printer` at `t = 1000`; returns its id.
 fn add(q: &mut PrintQueue, printer: &PrinterId, title: &str) -> Result<JobId, PrintError> {
     q.enqueue(
         printer.clone(),
