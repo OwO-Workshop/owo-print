@@ -74,12 +74,14 @@ impl FileApprovalQueue {
         }
     }
 
-    /// Requires a private `0700` dir, then takes `LOCK_EX` on a `0600` non-symlink lock file.
+    /// Requires a private `0700` dir, takes `LOCK_EX` on a `0600` non-symlink lock file, then
+    /// prunes temp cards a crashed write left behind.
     ///
     /// Each call opens its own fd, so threads of one process exclude each other as well as
     /// other processes (BSD `flock` locks per open file description).
     ///
-    /// Fails with [`PrintError::Io`] when the dir or lock file is refused or `flock` fails.
+    /// Fails with [`PrintError::Io`] when the dir or lock file is refused, `flock` fails, or
+    /// the dir can't be listed for pruning.
     fn lock(&self) -> Result<QueueLock, PrintError> {
         ensure_private_dir(&self.dir)?;
         let path = self.dir.join(LOCK_FILE);
