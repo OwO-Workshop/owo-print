@@ -85,13 +85,25 @@ impl PrintService {
                 if !self.backends.contains_key(&action.printer_id) {
                     return Err(BACKEND_NOT_CONNECTED.to_owned());
                 }
-                // Reconnects an idle-disconnected printer so revalidate sees a fresh report.
-                // shortcut: stale-but-present telemetry is not refreshed and the card is denied;
-                // send a pushall and wait here if quiet idle printers trip it.
-                if needs_fresh_telemetry(&action)
-                    && self.latest_telemetry(&action.printer_id).is_none()
-                {
-                    self.telemetry(self.printer(action.printer_id.as_str())?)?;
+                // Reconnects an idle-disconnected printer (a failed reconnect leaves the card
+                // pending), or asks a quiet one for a full report; one that stays silent is
+                // denied by revalidate, with the cause logged.
+                if needs_fresh_telemetry(&action) {
+                    let profile = self.printer(action.printer_id.as_str())?;
+                    match self.latest_telemetry(&action.printer_id) {
+                        None => {
+                            self.telemetry(profile)?;
+                        }
+                        Some(t)
+                            if t.received_at
+                                .is_none_or(|at| at.elapsed() > MAX_TELEMETRY_AGE) =>
+                        {
+                            if let Err(err) = self.refresh_telemetry(profile) {
+                                eprintln!("owo-printd: stale telemetry not refreshed: {err}");
+                            }
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
             plate_lock = self.check_plate(&id)?;

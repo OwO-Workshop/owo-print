@@ -108,6 +108,8 @@ pub struct SimBackend {
     pub connects: AtomicUsize,
     /// `disconnect` calls seen.
     pub disconnects: AtomicUsize,
+    /// Answer `PushAll` with a freshly stamped report, like a live printer; else stay silent.
+    pub answers_pushall: AtomicBool,
 }
 
 impl SimBackend {
@@ -123,13 +125,16 @@ impl SimBackend {
             files: vec!["benchy.gcode.3mf".to_owned()],
             connects: AtomicUsize::new(0),
             disconnects: AtomicUsize::new(0),
+            answers_pushall: AtomicBool::new(false),
         }
     }
 
-    /// Commands plus uploads seen so far; `usize::MAX` if the command lock is poisoned, so a
-    /// "no mutation" assert fails loudly.
+    /// Commands other than the read-only `PushAll`, plus uploads, seen so far; `usize::MAX` if
+    /// the command lock is poisoned, so a "no mutation" assert fails loudly.
     pub fn mutations(&self) -> usize {
-        self.commands.lock().map_or(usize::MAX, |c| c.len()) + self.uploads.load(Ordering::SeqCst)
+        self.commands.lock().map_or(usize::MAX, |c| {
+            c.iter().filter(|c| **c != PrinterCommand::PushAll).count()
+        }) + self.uploads.load(Ordering::SeqCst)
     }
 }
 
@@ -154,6 +159,13 @@ impl PrinterBackend for SimBackend {
     }
 
     async fn send_command(&self, cmd: PrinterCommand) -> Result<(), PrintError> {
+        if cmd == PrinterCommand::PushAll && self.answers_pushall.load(Ordering::SeqCst) {
+            self.telemetry.send_modify(|t| {
+                if let Some(t) = t {
+                    t.stamp_received();
+                }
+            });
+        }
         self.commands
             .lock()
             .map_err(|_| PrintError::ProtocolError("poisoned".to_owned()))?

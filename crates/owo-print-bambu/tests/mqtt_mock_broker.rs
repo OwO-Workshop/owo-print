@@ -382,6 +382,63 @@ async fn a_dropped_session_clears_telemetry_so_stale_data_is_never_served() -> R
     Ok(())
 }
 
+/// The approve path's refresh: a pushall on a live session publishes the request, and the
+/// printer's reply restamps the cached telemetry after the request was sent.
+#[tokio::test]
+async fn pushall_on_a_live_session_restamps_telemetry_with_the_reply() -> Result<(), PrintError> {
+    let mut broker = MockTlsMqttBroker::start().await?;
+    let config = BambuMqttConfig::new(
+        broker.addr,
+        TEST_SERIAL,
+        PrinterModel::H2C,
+        Some(broker.cert_sha256_hex.clone()),
+    )?;
+    let client = BambuMqttClient::new(config, test_credentials()?)?;
+    let mut telemetry_rx = client.telemetry_receiver();
+    client.connect().await?;
+    for _ in 0..3 {
+        broker.next_event().await?;
+    }
+    let topic = format!("device/{TEST_SERIAL}/report");
+    let report = serde_json::to_vec(&json!({
+        "print": { "command": "push_status", "gcode_state": "IDLE", "bed_temper": 25.5 }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    broker.publish_report(&topic, report.clone()).await?;
+    timeout(
+        TEST_TIMEOUT,
+        telemetry_rx.wait_for(|t| t.as_ref().is_some_and(|t| t.received_at.is_some())),
+    )
+    .await
+    .map_err(|_| PrintError::ProtocolError("no stamped telemetry".to_owned()))?
+    .map_err(|_| PrintError::ProtocolError("telemetry channel dropped".to_owned()))?;
+
+    let sent = std::time::Instant::now();
+    client.send_command(PrinterCommand::PushAll).await?;
+    let BrokerEvent::Publish { payload, .. } = broker.next_event().await? else {
+        return Err(PrintError::ProtocolError(
+            "expected the pushall publish".to_owned(),
+        ));
+    };
+    let parsed: serde_json::Value = serde_json::from_slice(&payload)
+        .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    assert_eq!(parsed["pushing"]["command"], json!("pushall"));
+    broker.publish_report(&topic, report).await?;
+    timeout(
+        TEST_TIMEOUT,
+        telemetry_rx.wait_for(|t| {
+            t.as_ref()
+                .and_then(|t| t.received_at)
+                .is_some_and(|at| at >= sent)
+        }),
+    )
+    .await
+    .map_err(|_| PrintError::ProtocolError("pushall reply did not restamp".to_owned()))?
+    .map_err(|_| PrintError::ProtocolError("telemetry channel dropped".to_owned()))?;
+    client.disconnect().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn reconnect_automatically_resubscribes_and_sends_pushall() -> Result<(), PrintError> {
     let mut broker = MockTlsMqttBroker::start().await?;

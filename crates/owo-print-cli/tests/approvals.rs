@@ -529,9 +529,11 @@ fn age_live_telemetry(sim: &SimBackend, age: Option<Duration>) -> BoxResult<()> 
 }
 
 #[test]
-fn stale_or_unstamped_live_telemetry_denies_at_approve() -> TestResult {
+fn stale_or_unstamped_live_telemetry_denies_at_approve_when_pushall_gets_no_reply() -> TestResult {
     let dir = TestDir::new()?;
-    let (service, sim) = service_with_sim(&dir)?;
+    let (mut service, sim) = service_with_sim(&dir)?;
+    // Bounds the pushall wait, so the silent printer costs 200 ms per card.
+    service.fleet.daemon.connect_timeout_ms = 200;
     for age in [Some(MAX_TELEMETRY_AGE + Duration::from_secs(1)), None] {
         let id = stage(
             &service,
@@ -547,6 +549,35 @@ fn stale_or_unstamped_live_telemetry_denies_at_approve() -> TestResult {
         assert_eq!(status(&service, &id)?, ApprovalStatus::Denied);
     }
     assert_eq!(sim.mutations(), 0);
+    let commands = sim.commands.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(commands, vec![PrinterCommand::PushAll; 2]);
+    Ok(())
+}
+
+#[test]
+fn quiet_printer_is_approved_after_its_pushall_reply() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    sim.answers_pushall.store(true, Ordering::SeqCst);
+    for age in [Some(MAX_TELEMETRY_AGE + Duration::from_secs(1)), None] {
+        let id = stage(
+            &service,
+            "owo_print_send_gcode",
+            json!({ "printer_id": "h2c-desk", "lines": ["G28"] }),
+        )?;
+        age_live_telemetry(&sim, age)?;
+        let card = service.resolve_approval(id.as_str(), ApprovalDecision::Approve, false)?;
+        assert_eq!(card["status"], json!("approved"), "{card}");
+    }
+    let commands = sim.commands.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| **c == PrinterCommand::PushAll)
+            .count(),
+        2
+    );
+    assert_eq!(sim.mutations(), 2);
     Ok(())
 }
 
