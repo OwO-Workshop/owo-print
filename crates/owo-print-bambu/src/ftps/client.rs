@@ -227,16 +227,19 @@ impl BambuFtpsUploader {
         let mut data_tls = self.open_data_channel(&mut session, "NLST\r\n").await?;
 
         let mut raw = Vec::new();
-        let cap = u64::try_from(FTPS_MAX_LIST_BYTES)
-            .map_err(|_| PrintError::ProtocolError("FTPS list cap overflows u64".to_owned()))?;
         let read = timeout(
             self.config.io_timeout,
-            (&mut data_tls).take(cap + 1).read_to_end(&mut raw),
+            (&mut data_tls)
+                .take(FTPS_MAX_LIST_BYTES as u64 + 1)
+                .read_to_end(&mut raw),
         )
         .await
         .map_err(|_| PrintError::ProtocolError("FTPS NLST data read timed out".to_owned()))?;
         drop(data_tls);
-        if let Err(err) = read {
+        // A server closing without TLS close_notify still ends the listing; 226 confirms it.
+        if let Err(err) = read
+            && err.kind() != std::io::ErrorKind::UnexpectedEof
+        {
             return Err(surface_control_rejection_or(&mut session.ctrl, err.into()).await);
         }
         if raw.len() > FTPS_MAX_LIST_BYTES {
@@ -460,7 +463,7 @@ struct ControlSession {
 fn printable_names(listing: &str) -> Vec<String> {
     let mut names: Vec<String> = listing
         .lines()
-        .filter_map(|line| line.trim_end_matches('\r').rsplit('/').next())
+        .filter_map(|line| line.rsplit('/').next())
         .filter(|name| {
             !name.is_empty()
                 && name.len() <= MAX_REMOTE_SEGMENT_LEN

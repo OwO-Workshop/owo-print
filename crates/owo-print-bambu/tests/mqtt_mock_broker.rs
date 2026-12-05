@@ -822,3 +822,31 @@ async fn bambu_lan_backend_connects_lazily_and_streams_live_telemetry() -> Resul
     assert!(backend.telemetry_receiver().borrow().is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn tofu_pin_survives_disconnect_so_a_swapped_cert_fails_the_next_connect()
+-> Result<(), PrintError> {
+    let mut broker = MockTlsMqttBroker::start().await?;
+    let initial_sha = broker.cert_sha256_hex.clone();
+    let config = BambuMqttConfig::new(broker.addr, TEST_SERIAL, PrinterModel::H2C, None)?;
+    let client = BambuMqttClient::new(config, test_credentials()?)?;
+
+    client.connect().await?;
+    for _ in 0..3 {
+        broker.next_event().await?;
+    }
+    client.disconnect().await?;
+
+    let swapped_sha = broker.rotate_certificate()?;
+    broker.drop_active_connection().await?;
+    let err = timeout(TEST_TIMEOUT, client.connect())
+        .await
+        .map_err(|_| PrintError::ProtocolError("reconnect timed out".to_owned()))?;
+    let Err(PrintError::TlsPinMismatch { expected, actual }) = err else {
+        return Err(PrintError::ProtocolError(format!(
+            "expected TlsPinMismatch on reconnect, got {err:?}"
+        )));
+    };
+    assert_eq!((expected, actual), (initial_sha, swapped_sha));
+    Ok(())
+}

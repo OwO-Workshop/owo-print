@@ -392,7 +392,7 @@ impl PrintService {
                     "lan_ip": p.lan_ip,
                     "backend": p.backend,
                     "default": self.fleet.default_printer.as_ref() == Some(&p.id),
-                    "backend_connected": self.backends.contains_key(&p.id),
+                    "backend_registered": self.backends.contains_key(&p.id),
                     "gcode_state": self.latest_telemetry(&p.id).map(|t| t.gcode_state),
                 })
             })
@@ -853,8 +853,9 @@ impl PrintService {
     }
 }
 
-/// The shared multi-thread runtime, built on first use.
-fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+/// The shared multi-thread runtime, built on first use. Anything that drives a backend
+/// (connect, commands, uploads) must run on it so MQTT event loops outlive the call.
+pub fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()

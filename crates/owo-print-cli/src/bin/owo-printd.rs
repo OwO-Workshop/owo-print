@@ -41,6 +41,12 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let paths = Paths::from_env().map_err(|err| err.to_string())?;
     let (fleet, config_error) = load_fleet(&paths.print_config());
+    // shortcut: [daemon].socket_path is not honoured yet; flag it rather than bind silently elsewhere.
+    let config_error = config_error.or_else(|| {
+        fleet.daemon.socket_path.as_ref().map(|_| {
+            "[daemon].socket_path is not supported yet; using the default socket".to_owned()
+        })
+    });
     if let Some(ref err) = config_error {
         eprintln!("owo-printd: {err}");
     }

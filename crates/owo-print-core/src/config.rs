@@ -59,7 +59,7 @@ pub enum PrinterBackendKind {
 }
 
 /// Headless slicer CLI named by `[slicer].backend`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SlicerBackendKind {
     #[default]
@@ -114,8 +114,10 @@ impl Default for SafetyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
+    /// Not honoured yet: `owo-printd` reports health degraded when it is set.
     pub socket_path: Option<String>,
-    /// Idle seconds before a printer connection is dropped; `0` keeps it open.
+    /// Idle seconds before a printer's MQTT connection is dropped; `0` keeps it open.
+    /// (The schema describes daemon auto-exit; owo-printd never auto-exits.)
     pub idle_timeout_secs: u64,
     pub camera_frame_max_bytes: u64,
     pub connect_timeout_ms: u64,
@@ -234,9 +236,9 @@ fn to_profile(id: PrinterId, p: PrinterProfileToml) -> Result<PrinterProfile, St
     }
     if p.label
         .as_ref()
-        .is_some_and(|l| l.is_empty() || l.len() > 64)
+        .is_some_and(|l| l.is_empty() || l.chars().count() > 64)
     {
-        return Err(err("label must be 1..=64 bytes"));
+        return Err(err("label must be 1..=64 characters"));
     }
     if let Some(ref acct) = p.keychain_account {
         let ok = acct.len() <= 64
@@ -250,6 +252,12 @@ fn to_profile(id: PrinterId, p: PrinterProfileToml) -> Result<PrinterProfile, St
         if !ok {
             return Err(err(
                 "keychain_account must match ^[a-z0-9][a-z0-9._-]{0,63}$",
+            ));
+        }
+        // The Keychain store keys items with the serial rule, so stricter than the schema.
+        if validate_printer_serial(acct).is_err() {
+            return Err(err(
+                "keychain_account must also be 4..=64 of [a-z0-9_-] (Keychain item key rule)",
             ));
         }
     }

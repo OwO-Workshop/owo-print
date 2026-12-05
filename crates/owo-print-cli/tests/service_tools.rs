@@ -597,9 +597,9 @@ fn live_read_tools_use_the_backend_registry_and_fail_typed_without_one() -> Test
     assert_eq!(no_backend, BACKEND_NOT_CONNECTED);
 
     let listed = ok_json(&service.call("owo_print_list_printers", json!({})))?;
-    assert_eq!(listed["printers"][0]["backend_connected"], json!(true));
+    assert_eq!(listed["printers"][0]["backend_registered"], json!(true));
     assert_eq!(listed["printers"][0]["default"], json!(true));
-    assert_eq!(listed["printers"][1]["backend_connected"], json!(false));
+    assert_eq!(listed["printers"][1]["backend_registered"], json!(false));
     Ok(())
 }
 

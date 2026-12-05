@@ -3,7 +3,6 @@
 //! `BambuLanBackend`: one `PrinterBackend` composed of the LAN MQTT (`:8883`), Implicit FTPS
 //! (`:990`) and local camera (`:322` / `:6000`) clients for a single printer.
 
-use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,27 +14,22 @@ use owo_print_core::{
 };
 use tokio::sync::watch;
 
-use crate::camera::{BambuCameraConfig, BambuCameraStreamer, resolve_camera_protocol};
+use crate::camera::{
+    BAMBU_LEGACY_CAMERA_PORT, BAMBU_RTSPS_PORT, BambuCameraConfig, BambuCameraStreamer,
+    resolve_camera_protocol,
+};
 use crate::ftps::{BambuFtpsConfig, BambuFtpsUploader};
 use crate::mqtt::client::{BambuMqttClient, BambuMqttConfig};
 
 /// LAN-only Bambu Lab printer: telemetry and commands over MQTT, files over FTPS, frames from
 /// the local camera. The Access Code is read from the `CredentialStore` per connection.
+///
+/// `Debug` shows the composed clients, which redact their own credentials.
+#[derive(Debug)]
 pub struct BambuLanBackend {
     mqtt: BambuMqttClient,
     ftps: BambuFtpsUploader,
     camera: BambuCameraStreamer,
-}
-
-/// Names the composed clients only; they redact their own credentials.
-impl fmt::Debug for BambuLanBackend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BambuLanBackend")
-            .field("mqtt", &self.mqtt)
-            .field("ftps", &self.ftps)
-            .field("camera", &self.camera)
-            .finish()
-    }
 }
 
 impl BambuLanBackend {
@@ -70,9 +64,15 @@ impl BambuLanBackend {
         }
         let guard = LanGuard::strict();
         let pin = profile.tls_cert_sha256.clone();
-        let camera_port = profile.camera_port.unwrap_or_else(|| {
-            resolve_camera_protocol(&profile.model, CameraProtocol::Auto).default_port()
-        });
+        // A standard camera port names its transport; any other port keeps the model's.
+        let camera_mode = match profile.camera_port {
+            Some(BAMBU_RTSPS_PORT) => CameraProtocol::Rtsps322,
+            Some(BAMBU_LEGACY_CAMERA_PORT) => CameraProtocol::LegacyJpeg6000,
+            _ => CameraProtocol::Auto,
+        };
+        let camera_port = profile
+            .camera_port
+            .unwrap_or_else(|| resolve_camera_protocol(&profile.model, camera_mode).default_port());
         let credentials: Arc<dyn CredentialStore> = match profile.keychain_account {
             Some(ref account) => Arc::new(AccountAlias {
                 inner: credentials,
@@ -96,7 +96,7 @@ impl BambuLanBackend {
                 guard.socket_addr(profile.lan_ip, camera_port)?,
                 profile.serial.clone(),
                 profile.model.clone(),
-                CameraProtocol::Auto,
+                camera_mode,
                 pin,
             )?,
             credentials,
@@ -193,6 +193,7 @@ mod tests {
         assert!(debug.contains("port: 8883"), "{debug}");
         assert!(debug.contains("port: 990"), "{debug}");
         assert!(debug.contains("port: 6000"), "{debug}");
+        assert!(debug.contains("LegacyJpeg6000"), "{debug}");
         assert!(!debug.contains("12345678"));
 
         let alias = AccountAlias {

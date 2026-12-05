@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use owo_print_core::{
@@ -151,6 +151,9 @@ pub struct BambuMqttClient {
     error_tx: watch::Sender<Option<MqttSessionError>>,
     lifecycle_lock: AsyncMutex<()>,
     session: Mutex<Option<ActiveSession>>,
+    /// Fingerprint seen on the first successful handshake; with no static pin, later
+    /// `connect` calls pin to it (TOFU), so a cert swapped between sessions fails closed.
+    tofu_fingerprint: Mutex<Option<String>>,
 }
 
 impl fmt::Debug for BambuMqttClient {
@@ -186,6 +189,7 @@ impl BambuMqttClient {
             error_tx,
             lifecycle_lock: AsyncMutex::new(()),
             session: Mutex::new(None),
+            tofu_fingerprint: Mutex::new(None),
         })
     }
 
@@ -217,8 +221,16 @@ impl BambuMqttClient {
                 ))
             })?;
 
+        let tofu_pin = self
+            .tofu_fingerprint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let verifier = Arc::new(PinnedLanCertVerifier::from_optional_pin(
-            self.config.tls_cert_sha256.as_deref(),
+            self.config
+                .tls_cert_sha256
+                .as_deref()
+                .or(tofu_pin.as_deref()),
         )?);
         let tls_config = build_lan_tls_config(Arc::clone(&verifier))?;
 
@@ -248,6 +260,12 @@ impl BambuMqttClient {
 
         // Perform initial handshake synchronously so TLS pin mismatches and auth errors fail fast.
         await_initial_connack(&mut eventloop, &verifier).await?;
+        if let Some(fp) = verifier.captured_fingerprint_hex() {
+            *self
+                .tofu_fingerprint
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(fp);
+        }
 
         subscribe_and_pushall(
             &client,
