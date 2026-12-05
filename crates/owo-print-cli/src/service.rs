@@ -10,7 +10,7 @@
 //! File arguments are confined: inputs must be regular non-symlink files inside the home
 //! root, slice outputs land only in the private `slices/` dir and never overwrite.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -135,9 +135,12 @@ pub struct PrintService {
     slice_lock: Mutex<()>,
     /// Held while an approved card dispatches, so dispatches never interleave.
     pub(crate) dispatch_lock: Mutex<()>,
-    /// Printers an approved start has taken the plate on and is still dispatching to; no
-    /// plate-clear card may be staged for them meanwhile. Written under the `queue.json` lock.
-    pub(crate) starts_in_flight: Mutex<BTreeSet<PrinterId>>,
+    /// Printers an approved start took the plate on: `None` while dispatching, then when the
+    /// dispatch succeeded, until the plate watch sees the plate change. No plate-clear card is
+    /// staged for them meanwhile ([`crate::queue_tools::START_REPORT_GRACE`]). Inserted under
+    /// the `queue.json` lock; in-process only, so approval and staging must both run in
+    /// `owo-printd`.
+    starts_in_flight: Mutex<BTreeMap<PrinterId, Option<Instant>>>,
     /// Process start, for `health` uptime.
     started: Instant,
 }
@@ -168,7 +171,7 @@ impl PrintService {
             queue_file: paths.queue_file(),
             slice_lock: Mutex::new(()),
             dispatch_lock: Mutex::new(()),
-            starts_in_flight: Mutex::new(BTreeSet::new()),
+            starts_in_flight: Mutex::new(BTreeMap::new()),
             started: Instant::now(),
         }
     }
@@ -386,9 +389,9 @@ impl PrintService {
         Ok(())
     }
 
-    /// The printers in [`Self::starts_in_flight`]. A poisoned lock still yields the set, so a
-    /// printer is never silently dropped from it.
-    pub(crate) fn in_flight(&self) -> MutexGuard<'_, BTreeSet<PrinterId>> {
+    /// [`Self::starts_in_flight`]. A poisoned lock still yields the map: an error here would
+    /// strand a printer in it or let a plate-clear through.
+    pub(crate) fn in_flight(&self) -> MutexGuard<'_, BTreeMap<PrinterId, Option<Instant>>> {
         self.starts_in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

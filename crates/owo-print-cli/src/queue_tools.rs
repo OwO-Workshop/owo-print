@@ -8,6 +8,7 @@
 //! ([`PrintService::clear_plate`]), so no agent can unlock the next job.
 
 use std::io;
+use std::time::Duration;
 
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalRecord, GcodeState, JobId, MAX_TELEMETRY_AGE,
@@ -36,6 +37,10 @@ struct AddArgs {
     /// Display title; the file name when absent.
     title: Option<String>,
 }
+
+/// How long after a successful start dispatch a plate-clear card stays refused while the
+/// printer has not reported the print; past it, a start the printer dropped can be cleared.
+pub const START_REPORT_GRACE: Duration = Duration::from_secs(300);
 
 /// One plate-watch sweep.
 #[derive(Debug, Default)]
@@ -119,10 +124,17 @@ impl PrintService {
         let _ = self.call("owo_print_get_status", json!({ "printer_id": profile.id }));
         let lock = store.lock()?;
         // Checked under the queue lock, the lock an approved start marks it under.
-        if self.in_flight().contains(&profile.id) {
+        let waiting = self
+            .in_flight()
+            .get(&profile.id)
+            .is_some_and(|at| at.is_none_or(|at| at.elapsed() < START_REPORT_GRACE));
+        if waiting {
             return Err(format!(
-                "a print start to '{}' is still in flight; stage the plate-clear card once it ends",
-                profile.id
+                "a print start to '{}' is in flight or not reported by the printer yet; stage \
+                 the plate-clear card once the printer reports it (or {} s after dispatch if it \
+                 never starts)",
+                profile.id,
+                START_REPORT_GRACE.as_secs()
             ));
         }
         let mut queue = lock.load()?;
@@ -226,7 +238,12 @@ impl PrintService {
         let observed = store.try_lock().and_then(|lock| match lock {
             Some(lock) => lock
                 .update(|q| Ok(q.observe(id, state, system_unix_ms() / 1000)))
-                .map(|_| ()),
+                .map(|changed| {
+                    // The printer reported the start (or its end): a plate-clear may follow.
+                    if changed {
+                        self.in_flight().remove(id);
+                    }
+                }),
             None => Ok(()),
         });
         if let Err(err) = observed {

@@ -706,9 +706,11 @@ fn a_plate_clear_cannot_be_staged_while_a_start_is_still_uploading() -> TestResu
         while sim.uploads.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(sim.uploads.load(Ordering::SeqCst), 1, "upload in flight");
+        let uploading = sim.uploads.load(Ordering::SeqCst);
         let mid = queue(&service, &["confirm-clear", "--printer", "h2c-desk"]);
+        // Released before any assert, so a failure can't leave the approval thread spinning.
         sim.hold_upload.store(false, Ordering::SeqCst);
+        assert_eq!(uploading, 1, "upload in flight");
         let approved = approving.join().map_err(|_| "approval thread panicked")?;
         assert!(approved.is_ok(), "{approved:?}");
         assert!(
@@ -775,7 +777,12 @@ fn the_plate_watch_returns_an_offline_printing_printers_error_for_the_daemon_to_
     let second = service.watch_plates()?;
     assert_eq!(first.fed, 0);
     assert_eq!(first.printer_errors.len(), 1);
-    assert!(first.printer_errors[0].contains("p1s-shelf"));
+    assert!(
+        first
+            .printer_errors
+            .first()
+            .is_some_and(|e| e.contains("p1s-shelf"))
+    );
     assert_eq!(
         first.printer_errors, second.printer_errors,
         "stable text dedupes"
@@ -784,5 +791,26 @@ fn the_plate_watch_returns_an_offline_printing_printers_error_for_the_daemon_to_
     let joined = |s: &owo_print_cli::queue_tools::PlateSweep| Some(s.printer_errors.join("; "));
     assert!(new_error(&mut last, joined(&first)).is_some());
     assert_eq!(new_error(&mut last, joined(&second)), None, "logged once");
+    Ok(())
+}
+
+#[test]
+fn a_plate_clear_waits_until_the_printer_reports_a_dispatched_start() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    let adhoc = adhoc_start(&service, &dir, "one.gcode.3mf")?;
+    service.resolve_approval(&approval_id(&adhoc)?, ApprovalDecision::Approve, false)?;
+    // Dispatched, but the printer still reports IDLE (or its link dropped): no clear yet.
+    let early = queue(&service, &["confirm-clear", "--printer", "h2c-desk"]);
+    assert!(early.is_err_and(|e| e.contains("not reported")));
+    set_state(&sim, GcodeState::Running);
+    assert_eq!(service.watch_plates()?.fed, 1);
+    let mid = queue(&service, &["confirm-clear", "--printer", "h2c-desk"]);
+    assert!(mid.is_err_and(|e| e.contains("still printing")));
+    set_state(&sim, GcodeState::Finish);
+    service.watch_plates()?;
+    let clear = queue(&service, &["confirm-clear", "--printer", "h2c-desk"])?;
+    service.resolve_approval(&approval_id(&clear)?, ApprovalDecision::Approve, false)?;
+    assert_eq!(plate(&service)?, PlateReadiness::Ready);
     Ok(())
 }
