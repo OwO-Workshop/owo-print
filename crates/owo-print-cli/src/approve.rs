@@ -85,8 +85,9 @@ impl PrintService {
                 if !self.backends.contains_key(&action.printer_id) {
                     return Err(BACKEND_NOT_CONNECTED.to_owned());
                 }
-                // Reconnects an idle-disconnected printer, or asks a quiet one for a full report,
-                // so revalidate sees fresh telemetry; a printer that stays silent is denied there.
+                // Reconnects an idle-disconnected printer (a failed reconnect leaves the card
+                // pending), or asks a quiet one for a full report; one that stays silent is
+                // denied by revalidate, with the cause logged.
                 if needs_fresh_telemetry(&action) {
                     let profile = self.printer(action.printer_id.as_str())?;
                     match self.latest_telemetry(&action.printer_id) {

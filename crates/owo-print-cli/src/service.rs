@@ -392,32 +392,41 @@ impl PrintService {
     /// Sends `pushall` and waits for a report stamped after it, so a quiet printer's stale
     /// telemetry is refreshed.
     ///
-    /// The wait is bounded by `[daemon].connect_timeout_ms`. Errors when the send fails, the
-    /// channel closes, or no fresh report arrives in time.
+    /// Send plus wait are bounded by `[daemon].connect_timeout_ms`, and the printer is stamped as
+    /// used so the idle reaper leaves it connected. Errors when the send fails, the channel
+    /// closes, or no fresh report arrives in time.
     pub(crate) fn refresh_telemetry(&self, profile: &PrinterProfile) -> Result<(), String> {
         let backend = Arc::clone(self.backend(profile)?);
+        self.last_used
+            .lock()
+            .map_err(|_| "last-use lock poisoned".to_owned())?
+            .insert(profile.id.clone(), Instant::now());
         let limit = Duration::from_millis(self.fleet.daemon.connect_timeout_ms);
         runtime()?.block_on(async move {
-            let mut rx = backend.telemetry_receiver();
-            let sent = Instant::now();
-            backend
-                .send_command(PrinterCommand::PushAll)
+            let refresh = async {
+                let mut rx = backend.telemetry_receiver();
+                let sent = Instant::now();
+                backend
+                    .send_command(PrinterCommand::PushAll)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                rx.wait_for(|t| {
+                    t.as_ref()
+                        .and_then(|t| t.received_at)
+                        .is_some_and(|at| at >= sent)
+                })
                 .await
-                .map_err(|err| err.to_string())?;
-            let fresh = rx.wait_for(|t| {
-                t.as_ref()
-                    .and_then(|t| t.received_at)
-                    .is_some_and(|at| at >= sent)
-            });
-            match tokio::time::timeout(limit, fresh).await {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(_)) => Err("telemetry channel closed".to_owned()),
-                Err(_) => Err(format!(
+                .map(|_| ())
+                .map_err(|_| "telemetry channel closed".to_owned())
+            };
+            // The send is inside the bound too: a full MQTT request queue would block it.
+            tokio::time::timeout(limit, refresh).await.map_err(|_| {
+                format!(
                     "no report from '{}' within {} ms of pushall",
                     profile.id,
                     limit.as_millis()
-                )),
-            }
+                )
+            })?
         })
     }
 
