@@ -484,3 +484,46 @@ fn stale_temp_cards_are_pruned_and_nothing_else_is_touched() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn cards_from_trailing_separator_and_unknown_vortek_labels_read_back() -> TestResult {
+    let home = TestDir::new()?;
+    let queue = FileApprovalQueue::new(store_dir(&home), 180);
+    for (raw_state, raw_pos, state, pos) in [
+        (
+            "Picking hotend-",
+            "Position A_",
+            VortekHolderState::PickingHotend,
+            VortekHolderPosition::PositionA,
+        ),
+        (
+            "Calibrating rack_",
+            "Park left-",
+            VortekHolderState::Unknown("calibrating_rack".to_owned()),
+            VortekHolderPosition::Unknown("park_left".to_owned()),
+        ),
+    ] {
+        let payload = serde_json::to_vec(&json!({
+            "print": { "vortek": { "holder_state": raw_state, "holder_position": raw_pos } }
+        }))?;
+        let ReportOutcome::TelemetryUpdated(tel) = apply_report_patch(None, &payload)? else {
+            return Err("expected TelemetryUpdated".into());
+        };
+        let staged_vortek = tel.vortek.clone().ok_or("vortek state missing")?;
+        assert_eq!(staged_vortek.holder_state, state);
+        assert_eq!(staged_vortek.holder_position, pos);
+        let mut staged = action()?;
+        staged.current_telemetry = Some(*tel);
+        let id = queue.stage(staged)?.id;
+
+        let record = queue.get(&id)?.ok_or("card did not read back")?;
+        let read_back = record
+            .action
+            .current_telemetry
+            .and_then(|t| t.vortek)
+            .ok_or("vortek state lost")?;
+        assert_eq!(read_back, staged_vortek);
+    }
+    assert_eq!(queue.list()?.len(), 2);
+    Ok(())
+}

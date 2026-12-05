@@ -563,16 +563,20 @@ fn sync_active_nozzle_flags(state: &mut PrinterTelemetry) {
 fn merge_vortek_section(state: &mut PrinterTelemetry, vortek_obj: &Map<String, Value>) {
     let rack = state.vortek.get_or_insert_with(VortekRackState::default);
 
-    if let Some(raw_state) = vortek_obj.get("holder_state").and_then(Value::as_str)
-        && !raw_state.trim().is_empty()
+    if let Some(state) = vortek_obj
+        .get("holder_state")
+        .and_then(Value::as_str)
+        .and_then(|raw| VortekHolderState::parse(&normalize_vortek_label(raw)))
     {
-        rack.holder_state = VortekHolderState::parse(&normalize_vortek_label(raw_state));
+        rack.holder_state = state;
     }
 
-    if let Some(raw_pos) = vortek_obj.get("holder_position").and_then(Value::as_str)
-        && !raw_pos.trim().is_empty()
+    if let Some(pos) = vortek_obj
+        .get("holder_position")
+        .and_then(Value::as_str)
+        .and_then(|raw| VortekHolderPosition::parse(&normalize_vortek_label(raw)))
     {
-        rack.holder_position = VortekHolderPosition::parse(&normalize_vortek_label(raw_pos));
+        rack.holder_position = pos;
     }
 
     if let Some(slots_arr) = vortek_obj.get("slots").and_then(Value::as_array) {
@@ -780,7 +784,8 @@ fn parse_hms_alert(obj: &Map<String, Value>) -> Option<HmsAlert> {
 }
 
 /// Normalizes H2C Vortek human-readable wire labels (e.g., `"Picking hotend"`, `"Position A"`)
-/// into `snake_case` expected by `owo_print_core` parsers. A separator-only label (`"-"`, `"_"`)
+/// into `snake_case` expected by `owo_print_core` parsers, dropping leading and trailing
+/// separators (`"Picking hotend-"` is `picking_hotend`). A separator-only label (`"-"`, `"_"`)
 /// is returned trimmed rather than emptied, since an empty holder label fails to deserialize.
 fn normalize_vortek_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -795,6 +800,9 @@ fn normalize_vortek_label(raw: &str) -> String {
             out.push(ch.to_ascii_lowercase());
             prev_underscore = false;
         }
+    }
+    if out.ends_with('_') {
+        out.pop();
     }
     if out.is_empty() {
         return raw.trim().to_owned();

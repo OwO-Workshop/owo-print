@@ -875,6 +875,48 @@ fn separator_only_vortek_labels_are_kept_not_emptied() -> Result<(), PrintError>
 }
 
 #[test]
+fn trailing_separator_vortek_labels_resolve_to_known_variants() -> Result<(), PrintError> {
+    for (raw_state, raw_pos, state, pos) in [
+        (
+            "Picking hotend-",
+            "Position A_",
+            VortekHolderState::PickingHotend,
+            VortekHolderPosition::PositionA,
+        ),
+        (
+            "-Lifting  rack_ ",
+            " position-b - ",
+            VortekHolderState::LiftingRack,
+            VortekHolderPosition::PositionB,
+        ),
+        (
+            "Calibrating rack-",
+            "Park left_",
+            VortekHolderState::Unknown("calibrating_rack".to_owned()),
+            VortekHolderPosition::Unknown("park_left".to_owned()),
+        ),
+    ] {
+        let payload = serde_json::to_vec(&json!({
+            "print": {
+                "vortek": { "holder_state": raw_state, "holder_position": raw_pos }
+            }
+        }))
+        .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+        let ReportOutcome::TelemetryUpdated(tel) = apply_report_patch(None, &payload)? else {
+            return Err(PrintError::ProtocolError(
+                "expected TelemetryUpdated".to_owned(),
+            ));
+        };
+        let vortek = tel
+            .vortek
+            .ok_or_else(|| PrintError::ProtocolError("expected vortek state".to_owned()))?;
+        assert_eq!(vortek.holder_state, state, "{raw_state:?}");
+        assert_eq!(vortek.holder_position, pos, "{raw_pos:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn temp_commands_path_traversal_and_oversized_reports_are_handled_safely() -> Result<(), PrintError>
 {
     assert_eq!(

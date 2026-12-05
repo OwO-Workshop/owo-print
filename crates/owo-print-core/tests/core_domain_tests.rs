@@ -981,3 +981,50 @@ fn telemetry_age_is_none_until_stamped_then_elapsed() -> Result<(), serde_json::
     );
     Ok(())
 }
+
+#[test]
+fn vortek_holder_parse_fails_closed_on_blank_labels() {
+    for raw in ["", " ", "\t\n"] {
+        assert_eq!(VortekHolderState::parse(raw), None, "state {raw:?}");
+        assert_eq!(VortekHolderPosition::parse(raw), None, "position {raw:?}");
+    }
+    assert_eq!(
+        VortekHolderState::parse(" Picking_Hotend "),
+        Some(VortekHolderState::PickingHotend)
+    );
+    assert_eq!(
+        VortekHolderPosition::parse("center"),
+        Some(VortekHolderPosition::Centre)
+    );
+    assert_eq!(
+        VortekHolderState::parse(" park "),
+        Some(VortekHolderState::Unknown("park".to_owned()))
+    );
+}
+
+#[test]
+fn every_parsed_vortek_holder_label_round_trips_through_serde()
+-> Result<(), Box<dyn std::error::Error>> {
+    let labels = [
+        "idle",
+        "centering_hotend",
+        "unlocking_hotend",
+        "lifting_rack",
+        "picking_hotend",
+        "locking_hotend",
+        "position_a",
+        "position_b",
+        "centre",
+        "calibrating_rack",
+        "-",
+    ];
+    for raw in labels {
+        let state = VortekHolderState::parse(raw).ok_or("state parse failed")?;
+        let back: VortekHolderState = serde_json::from_str(&serde_json::to_string(&state)?)?;
+        assert_eq!(back, state);
+        let pos = VortekHolderPosition::parse(raw).ok_or("position parse failed")?;
+        let back: VortekHolderPosition = serde_json::from_str(&serde_json::to_string(&pos)?)?;
+        assert_eq!(back, pos);
+    }
+    Ok(())
+}
