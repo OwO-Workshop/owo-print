@@ -67,6 +67,10 @@ pub enum PrintError {
     #[error("print queue: {0}")]
     Queue(String),
 
+    /// Camera decoder binary (`ffmpeg`) is not installed, so RTSPS video cannot become JPEG.
+    #[error("camera decoder missing: {0}")]
+    DecoderMissing(String),
+
     /// Underlying file or socket I/O failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
