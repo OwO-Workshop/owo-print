@@ -666,7 +666,11 @@ fn daemon_socket_path_moves_bind_descriptor_and_bridge() -> TestResult {
     )?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
     let configured = with_configured_socket(Paths::rooted_at(dir.path()))?;
-    assert_eq!(configured.socket(), expected, "mcp and queue dial the daemon's socket");
+    assert_eq!(
+        configured.socket(),
+        expected,
+        "mcp and queue dial the daemon's socket"
+    );
 
     let unset = Paths::rooted_at(dir.path()).with_socket_path(None)?;
     assert_eq!(unset.socket(), Paths::rooted_at(dir.path()).socket());

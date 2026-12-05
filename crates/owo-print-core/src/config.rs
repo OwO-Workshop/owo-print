@@ -134,7 +134,8 @@ impl Default for SafetyConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
     /// Moves the control socket; `owo-printd` and `owo-print mcp` refuse a relative, `..`
-    /// or symlinked path (`Paths::with_socket_path`).
+    /// or symlinked path (`Paths::with_socket_path`). Only the socket's own dir is held to
+    /// `0700`, so keep it under a tree other users can't write.
     pub socket_path: Option<String>,
     /// Idle seconds before a printer's MQTT connection is dropped; `0` keeps it open.
     /// (The schema describes daemon auto-exit; owo-printd never auto-exits.)
