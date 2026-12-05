@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! LAN-only Bambu Lab MQTT-over-TLS (`:8883`), Implicit FTPS (`:990`), local camera
-//! (`:322` RTSPS / `:6000` legacy JPEG-over-TLS) transports, and pinned TLS verifier.
+//! (`:322` RTSPS / `:6000` legacy JPEG-over-TLS) transports, pinned TLS verifier, and the
+//! Klipper Moonraker HTTPS (`:7130`) backend that reuses it.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod backend;
 pub mod camera;
 pub mod ftps;
+pub mod moonraker;
 pub mod mqtt;
 pub mod tls;
 mod transport;
@@ -31,6 +33,7 @@ pub use ftps::{
     validate_3mf_file,
 };
 
+pub use moonraker::{MOONRAKER_TLS_PORT, MoonrakerBackend};
 pub use mqtt::client::{BambuMqttClient, BambuMqttConfig, MqttSessionError};
 pub use mqtt::commands::{build_command_bytes, build_command_json, validate_ams_mapping_preflight};
 pub use mqtt::schema::{

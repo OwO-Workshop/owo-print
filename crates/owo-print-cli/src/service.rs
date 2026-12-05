@@ -19,14 +19,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
-use owo_print_bambu::BambuLanBackend;
+use owo_print_bambu::{BambuLanBackend, MoonrakerBackend};
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
-    CredentialStore, FleetConfig, GcodeFilter, KlipperMoonrakerStub, LightMode,
-    MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrintError, PrintQueue, PrinterBackend,
-    PrinterBackendKind, PrinterCommand, PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry,
-    ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget,
-    system_unix_ms,
+    CredentialStore, FleetConfig, GcodeFilter, LightMode, MAX_APPROVAL_TTL_SECS,
+    MAX_CONFIG_TOML_BYTES, PrintError, PrintQueue, PrinterBackend, PrinterBackendKind,
+    PrinterCommand, PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest,
+    SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget, system_unix_ms,
 };
 use owo_print_slicer::{
     MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, inspect_3mf,
@@ -169,19 +168,16 @@ impl PrintService {
         }
     }
 
-    /// Registers a lazy [`BambuLanBackend`] for every `bambu-lan` printer, reading Access
-    /// Codes from `credentials` only when a connection is made.
+    /// Registers a lazy backend for every printer ([`backend_for_profile`]), reading secrets
+    /// from `credentials` only when a connection is made.
     ///
     /// Returns one message per printer left without a backend; messages never carry secrets.
-    pub fn register_bambu_backends(
-        &mut self,
-        credentials: Arc<dyn CredentialStore>,
-    ) -> Vec<String> {
+    pub fn register_backends(&mut self, credentials: Arc<dyn CredentialStore>) -> Vec<String> {
         let mut skipped = Vec::new();
         for profile in &self.fleet.printers {
-            match BambuLanBackend::from_profile(profile, Arc::clone(&credentials)) {
+            match backend_for_profile(profile, Arc::clone(&credentials)) {
                 Ok(backend) => {
-                    self.backends.insert(profile.id.clone(), Arc::new(backend));
+                    self.backends.insert(profile.id.clone(), backend);
                 }
                 Err(err) => skipped.push(format!("printer '{}': no backend: {err}", profile.id)),
             }
@@ -880,6 +876,21 @@ impl PrintService {
     /// `[safety].require_live_bed_frame` (the start's frozen copy is deleted); otherwise the card is marked camera-unavailable
     /// and the human must confirm a manual build plate check before approving.
     pub(crate) fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
+        let profile = self.printer(action.printer_id.as_str())?;
+        if profile.backend == PrinterBackendKind::KlipperMoonraker
+            && (action.upload.is_some() || !action.commands.iter().all(MoonrakerBackend::supports))
+        {
+            if let Some(upload) = &action.upload
+                && let Err(rm) = fs::remove_file(&upload.local_path)
+            {
+                eprintln!("owo-printd: could not remove refused upload copy: {rm}");
+            }
+            return Err(format!(
+                "{} is not supported on klipper-moonraker printers yet \
+                 (OwO-Workshop/owo-print#81); nothing was staged",
+                action.tool
+            ));
+        }
         if with_snapshot {
             action.camera_required = true;
             let profile = self.printer(action.printer_id.as_str())?;
@@ -973,11 +984,8 @@ pub fn first_report(
     })
 }
 
-/// The backend for one profile: `bambu-lan` gets [`BambuLanBackend`], `klipper-moonraker` gets
-/// the [`KlipperMoonrakerStub`], which fails every call closed until #57 lands.
-///
-/// `owo-printd` does not register the stub: a registered backend would let a human approve a
-/// card that can only fail at dispatch.
+/// The backend for one profile: `bambu-lan` gets [`BambuLanBackend`], `klipper-moonraker`
+/// gets [`MoonrakerBackend`] (pinned HTTPS only).
 pub fn backend_for_profile(
     profile: &PrinterProfile,
     credentials: Arc<dyn CredentialStore>,
@@ -987,7 +995,10 @@ pub fn backend_for_profile(
             profile,
             credentials,
         )?)),
-        PrinterBackendKind::KlipperMoonraker => Ok(Arc::new(KlipperMoonrakerStub::new())),
+        PrinterBackendKind::KlipperMoonraker => Ok(Arc::new(MoonrakerBackend::from_profile(
+            profile,
+            credentials,
+        )?)),
     }
 }
 

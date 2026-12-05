@@ -54,79 +54,6 @@ pub trait PrinterBackend: Send + Sync {
     }
 }
 
-/// Placeholder for `backend = "klipper-moonraker"` profiles: the kind parses, but there is no
-/// Moonraker client yet (#57). Every call fails closed with [`PrintError::NotImplemented`] and
-/// telemetry stays `None`, so the printer never looks connected. `disconnect` alone succeeds,
-/// as there is nothing to close.
-#[derive(Debug)]
-pub struct KlipperMoonrakerStub {
-    /// Never sent on; held so receivers see an open, empty channel.
-    telemetry: watch::Sender<Option<PrinterTelemetry>>,
-}
-
-impl KlipperMoonrakerStub {
-    /// The stub; opens nothing and holds no credentials.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            telemetry: watch::channel(None).0,
-        }
-    }
-}
-
-impl Default for KlipperMoonrakerStub {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// The one error every stub call returns.
-fn klipper_not_implemented() -> PrintError {
-    PrintError::NotImplemented(
-        "klipper-moonraker printer backend is not implemented yet (OwO-Workshop/owo-print#57)"
-            .to_owned(),
-    )
-}
-
-#[async_trait]
-impl PrinterBackend for KlipperMoonrakerStub {
-    /// Always fails with `NotImplemented`; no socket is opened.
-    async fn connect(&self) -> Result<(), PrintError> {
-        Err(klipper_not_implemented())
-    }
-
-    /// Nothing is ever open, so there is nothing to tear down.
-    async fn disconnect(&self) -> Result<(), PrintError> {
-        Ok(())
-    }
-
-    /// An open channel that never yields a snapshot, so the printer never looks connected.
-    fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
-        self.telemetry.subscribe()
-    }
-
-    async fn send_command(&self, _cmd: PrinterCommand) -> Result<(), PrintError> {
-        Err(klipper_not_implemented())
-    }
-
-    async fn upload_3mf(
-        &self,
-        _local_path: &Path,
-        _target: UploadTarget,
-        _on_progress: ProgressCallback,
-    ) -> Result<UploadedProjectFile, PrintError> {
-        Err(klipper_not_implemented())
-    }
-
-    async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
-        Err(klipper_not_implemented())
-    }
-
-    async fn list_files(&self) -> Result<Vec<String>, PrintError> {
-        Err(klipper_not_implemented())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -224,34 +151,6 @@ mod tests {
                 .map_err(|_| PrintError::ProtocolError("camera channel closed".to_owned()))?;
             Ok(rx)
         }
-    }
-
-    #[tokio::test]
-    async fn klipper_moonraker_stub_fails_every_call_closed() -> Result<(), PrintError> {
-        let backend: Arc<dyn PrinterBackend> = Arc::new(KlipperMoonrakerStub::new());
-        let not_impl = |r: Result<(), PrintError>| matches!(r, Err(PrintError::NotImplemented(_)));
-        assert!(not_impl(backend.connect().await));
-        backend.disconnect().await?;
-        assert!(not_impl(
-            backend.send_command(PrinterCommand::PushAll).await
-        ));
-        assert!(not_impl(
-            backend
-                .upload_3mf(
-                    Path::new("benchy.gcode.3mf"),
-                    UploadTarget {
-                        remote_filename: "benchy.gcode.3mf".to_owned(),
-                        remote_dir: None,
-                    },
-                    Box::new(|_, _| {}),
-                )
-                .await
-                .map(|_| ())
-        ));
-        assert!(not_impl(backend.start_camera_stream().await.map(|_| ())));
-        assert!(not_impl(backend.list_files().await.map(|_| ())));
-        assert!(backend.telemetry_receiver().borrow().is_none());
-        Ok(())
     }
 
     #[tokio::test]
