@@ -21,29 +21,42 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+/// Credential-store account the backends under test read their API key from.
 const ACCOUNT: &str = "klipper-bench";
+/// A Moonraker-shaped 32-hex API key; must never show up anywhere but the request header.
 const API_KEY: &str = "0123456789abcdef0123456789abcdef";
+/// Upper bound on a connect, so a hung client fails the test instead of stalling it.
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One request the mock served: method, path, `X-Api-Key` (if any) and body.
 #[derive(Debug, Clone, PartialEq)]
 struct Seen {
+    /// `GET` or `POST`.
     method: String,
+    /// Request target, query string included.
     path: String,
+    /// `X-Api-Key` header value; `None` when the client sent no key.
     api_key: Option<String>,
+    /// Parsed JSON body; `None` for an empty body.
     body: Option<Value>,
 }
 
 /// Loopback HTTPS Moonraker: answers the objects query with `status` and anything else with
 /// `{"result":"ok"}`, recording every request.
 struct MockMoonraker {
+    /// Loopback address, admitted only by the test-loopback guard.
     addr: LanSocketAddr,
+    /// SHA-256 of the mock's self-signed leaf, for pinned clients.
     cert_sha256_hex: String,
+    /// Every request served, in order; a request refused at the handshake never lands here.
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// The `status` object the objects query returns; tests swap it mid-run.
     status: Arc<Mutex<Value>>,
+    /// Accept loop, aborted on drop.
     handle: tokio::task::JoinHandle<()>,
 }
 
+/// Stops accepting so a dropped mock frees its port and tasks.
 impl Drop for MockMoonraker {
     fn drop(&mut self) {
         self.handle.abort();
@@ -51,6 +64,8 @@ impl Drop for MockMoonraker {
 }
 
 impl MockMoonraker {
+    /// Binds 127.0.0.1:0 with a fresh self-signed cert and serves `status`; fails if the cert,
+    /// TLS config or bind fails.
     async fn start(status: Value) -> Result<Self, PrintError> {
         let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
             .map_err(|err| PrintError::ProtocolError(format!("rcgen failed: {err}")))?;
@@ -114,6 +129,7 @@ impl MockMoonraker {
         })
     }
 
+    /// Snapshot of the requests served so far; empty if the lock was poisoned.
     fn seen(&self) -> Vec<Seen> {
         self.seen.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -167,6 +183,7 @@ async fn read_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option
     }
 }
 
+/// A ready Klipper mid-print: 42.6 % through `benchy.gcode`, layer 12/150, bed and nozzle hot.
 fn printing_status() -> Value {
     json!({
         "webhooks": { "state": "ready", "state_message": "Printer is ready" },
@@ -181,6 +198,7 @@ fn printing_status() -> Value {
     })
 }
 
+/// A backend aimed at `mock` under [`ACCOUNT`], pinned to `pin` or TOFU when `None`.
 fn backend(
     mock: &MockMoonraker,
     pin: Option<&str>,

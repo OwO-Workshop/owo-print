@@ -56,19 +56,25 @@ const QUERY_PATH: &str =
 /// poller, once per command) and sent as `X-Api-Key`; with none stored, requests carry no key
 /// (Moonraker `trusted_clients`).
 pub struct MoonrakerBackend {
+    /// State shared with the poller task, which outlives any one `&self` borrow.
     inner: Arc<Inner>,
-    /// Background telemetry poller while connected.
+    /// Background telemetry poller while connected; `None` before connect and after disconnect.
     poller: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Everything a request needs: where, which key, how to verify, where telemetry goes.
 struct Inner {
+    /// Moonraker's TLS address, already through `LanGuard`.
     addr: LanSocketAddr,
     /// Credential-store key for the API key: `keychain_account`, else the serial.
     account: String,
+    /// Where the optional API key lives (Keychain in production).
     credentials: Arc<dyn CredentialStore>,
     /// One verifier per backend, so a TOFU pin holds for the backend's lifetime.
     verifier: Arc<PinnedLanCertVerifier>,
+    /// Client config built once around `verifier`, with zero WebPKI roots.
     tls: Arc<ClientConfig>,
+    /// Latest stamped snapshot; `None` until the first poll and after disconnect.
     telemetry: watch::Sender<Option<PrinterTelemetry>>,
 }
 
@@ -147,13 +153,14 @@ impl MoonrakerBackend {
         )
     }
 
+    /// The poller slot, recovering a poisoned lock (it only holds a task handle).
     fn poller(&self) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
         self.poller.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Inner {
-    /// The stored API key, if any.
+    /// The stored API key, if any; fails with the store's `KeychainError`.
     fn key(&self) -> Result<Option<AccessCode>, PrintError> {
         self.credentials.get_access_code(&self.account)
     }
@@ -336,7 +343,7 @@ fn map_moonraker_status(status: &Value) -> PrinterTelemetry {
             Some("printing") => GcodeState::Running,
             Some("paused") => GcodeState::Pause,
             Some("complete") => GcodeState::Finish,
-            // Bambu reports FAILED after a cancel too.
+            // Cancelled reads Failed because Bambu reports FAILED after a cancel too.
             Some("cancelled" | "error") => GcodeState::Failed,
             other => GcodeState::Unknown(other.unwrap_or("unknown").to_owned()),
         },
@@ -456,10 +463,16 @@ impl PrinterBackend for MoonrakerBackend {
         Ok(())
     }
 
+    /// Subscribes to the poller's snapshots.
     fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
         self.inner.telemetry.subscribe()
     }
 
+    /// Sends one command without needing `connect`; each call opens its own session.
+    ///
+    /// Fails with `NotImplemented` for what [`MoonrakerBackend::supports`] rejects, with
+    /// `ProtocolError` for a refused G-code line (nothing sent), an HTTP error, or no answer in
+    /// time (sent, outcome unknown), and with `TlsPinMismatch` on a changed certificate.
     async fn send_command(&self, cmd: PrinterCommand) -> Result<(), PrintError> {
         match cmd {
             PrinterCommand::PushAll => self.inner.poll(self.inner.key()?.as_ref()).await,
@@ -505,6 +518,7 @@ impl PrinterBackend for MoonrakerBackend {
         }
     }
 
+    /// Always `NotImplemented` until #81; staging refuses uploads for Klipper first.
     async fn upload_3mf(
         &self,
         _local_path: &Path,
@@ -514,15 +528,18 @@ impl PrinterBackend for MoonrakerBackend {
         Err(not_implemented("file upload (OwO-Workshop/owo-print#81)"))
     }
 
+    /// Always `NotImplemented` until #82.
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
         Err(not_implemented("camera (OwO-Workshop/owo-print#82)"))
     }
 
+    /// Always `NotImplemented` until #81.
     async fn list_files(&self) -> Result<Vec<String>, PrintError> {
         Err(not_implemented("file listing (OwO-Workshop/owo-print#81)"))
     }
 }
 
+/// Stops the poller, which would otherwise keep polling with no backend to read it.
 impl Drop for MoonrakerBackend {
     fn drop(&mut self) {
         if let Some(handle) = self.poller().take() {

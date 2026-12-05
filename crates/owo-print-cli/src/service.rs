@@ -872,9 +872,14 @@ impl PrintService {
     /// Adds the card context (bed snapshot when required, current telemetry) and stages
     /// `action`.
     ///
+    /// Fails for an unknown printer, and stages nothing for a `klipper-moonraker` printer when
+    /// the card carries an upload or a command [`MoonrakerBackend::supports`] rejects (the
+    /// upload copy is deleted), so no card is approved only to fail at dispatch.
+    ///
     /// A required snapshot that fails on a start or resume stages nothing under
-    /// `[safety].require_live_bed_frame` (the start's frozen copy is deleted); otherwise the card is marked camera-unavailable
-    /// and the human must confirm a manual build plate check before approving.
+    /// `[safety].require_live_bed_frame` (the start's frozen copy is deleted); otherwise the
+    /// card is marked camera-unavailable and the human must confirm a manual build plate check
+    /// before approving.
     pub(crate) fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
         let profile = self.printer(action.printer_id.as_str())?;
         if profile.backend == PrinterBackendKind::KlipperMoonraker
@@ -986,6 +991,9 @@ pub fn first_report(
 
 /// The backend for one profile: `bambu-lan` gets [`BambuLanBackend`], `klipper-moonraker`
 /// gets [`MoonrakerBackend`] (pinned HTTPS only).
+///
+/// Opens no connection. Fails with the backend's constructor error, such as `ConfigError` for a
+/// malformed `tls_cert_sha256` or a non-LAN address.
 pub fn backend_for_profile(
     profile: &PrinterProfile,
     credentials: Arc<dyn CredentialStore>,
