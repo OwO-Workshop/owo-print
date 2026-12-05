@@ -91,7 +91,7 @@ fn unused(field: &'static str) -> SlicerError {
     }
 }
 
-/// build123d calibration cube, relative to this crate.
+/// Header-only STEP stand-in for a build123d calibration cube, relative to this crate.
 const CUBE_STEP: &str = "tests/fixtures/calibration_cube.step";
 /// Filament the fake slice reports for the cube.
 const CUBE_GRAMS: f64 = 6.25;
@@ -399,8 +399,9 @@ impl Rig {
         Ok(state.uploaded_bytes.clone())
     }
 
-    /// Waits for the MQTT start, then checks exactly one `project_file` went out naming `file`.
-    fn assert_one_start(&self, file: &str) -> TestResult {
+    /// Waits for the MQTT start, checks exactly one `project_file` went out naming `file`, and
+    /// returns its `print` object.
+    fn assert_one_start(&self, file: &str) -> BoxResult<Value> {
         let starts = || -> BoxResult<Vec<Value>> {
             Ok(published(&self.broker_log)?
                 .into_iter()
@@ -415,12 +416,10 @@ impl Rig {
         std::thread::sleep(Duration::from_millis(200));
         let starts = starts()?;
         assert_eq!(starts.len(), 1, "{starts:?}");
-        let url = starts
-            .first()
-            .and_then(|s| s["print"]["url"].as_str())
-            .ok_or("no url")?;
+        let start = starts.into_iter().next().ok_or("no start")?["print"].take();
+        let url = start["url"].as_str().ok_or("no url")?;
         assert!(url.ends_with(&format!("/{file}")), "{url}");
-        Ok(())
+        Ok(start)
     }
 }
 
@@ -450,7 +449,8 @@ fn slice_stage_approve_uploads_over_ftps_then_starts_over_mqtt() -> TestResult {
     );
 
     // 5. Then exactly one `project_file` start went out over MQTTS, naming that file.
-    rig.assert_one_start("cube.gcode.3mf")
+    rig.assert_one_start("cube.gcode.3mf")?;
+    Ok(())
 }
 
 /// PRINT-10b: a build123d `.step` through `owo_print_cad_to_plate`, then the same card,
@@ -478,7 +478,7 @@ fn step_cad_to_plate_stage_approve_uploads_that_plate_then_starts() -> TestResul
     assert_eq!(start_args["file_path"], json!(plate_path));
 
     // 2-3. Its start_print_args stage the card unchanged; the human approves.
-    rig.stage_and_approve(start_args)?;
+    rig.stage_and_approve(start_args.clone())?;
 
     // 4. The upload is the cad-to-plate plate, byte for byte...
     let uploaded = rig.uploaded("cube.gcode.3mf")?;
@@ -487,7 +487,7 @@ fn step_cad_to_plate_stage_approve_uploads_that_plate_then_starts() -> TestResul
     // ...sliced from this fixture, with G-code, a PNG thumbnail, filament grams and an ETA.
     let manifest = inspect_3mf_reader(
         Cursor::new(&uploaded),
-        uploaded.len() as u64,
+        u64::try_from(uploaded.len())?,
         &InspectOptions::default(),
     )?;
     let [plate] = manifest.plates.as_slice() else {
@@ -504,21 +504,21 @@ fn step_cad_to_plate_stage_approve_uploads_that_plate_then_starts() -> TestResul
     let grams: Vec<_> = plate.filaments.iter().map(|f| f.used_g).collect();
     assert_eq!(grams, vec![Some(CUBE_GRAMS)]);
     assert_eq!(manifest.total_prediction_secs, CUBE_SECS);
-    let gcode = zip::ZipArchive::new(Cursor::new(&uploaded))?
-        .by_name("Metadata/plate_1.gcode")
-        .map_err(|err| err.to_string())
-        .and_then(|mut entry| {
-            let mut text = String::new();
-            entry
-                .read_to_string(&mut text)
-                .map_err(|err| err.to_string())?;
-            Ok(text)
-        })?;
+    let mut gcode = String::new();
+    zip::ZipArchive::new(Cursor::new(&uploaded))?
+        .by_name("Metadata/plate_1.gcode")?
+        .read_to_string(&mut gcode)?;
     assert!(
         gcode.contains(&step_tag(&fixture)),
         "plate not sliced from the fixture"
     );
 
-    // 5. One `project_file` start, naming that plate.
-    rig.assert_one_start("cube.gcode.3mf")
+    // 5. One `project_file` start, naming that plate and carrying the plan's slot routing.
+    let start = rig.assert_one_start("cube.gcode.3mf")?;
+    assert_eq!(start["use_ams"], start_args["use_ams"]);
+    // A P1S takes the legacy flat mapping: the external spool is 254.
+    let flat = &plan["plan"]["slot_plan"]["mapping"]["ams_mapping"];
+    assert_eq!(*flat, json!([254]));
+    assert_eq!(start["ams_mapping"], *flat);
+    Ok(())
 }

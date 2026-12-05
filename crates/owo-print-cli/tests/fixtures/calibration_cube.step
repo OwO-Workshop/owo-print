@@ -1,7 +1,7 @@
 ISO-10303-21;
 HEADER;
-FILE_DESCRIPTION(('build123d calibration cube, 20 mm, Z-up'),'2;1');
-FILE_NAME('calibration_cube.step','2026-12-04T00:00:00',(''),(''),'build123d','OCCT','');
+FILE_DESCRIPTION(('Header-only stand-in for a build123d 20 mm calibration cube; no B-rep, for the fake slicer only'),'2;1');
+FILE_NAME('calibration_cube.step','2026-12-04T00:00:00',(''),(''),'owo-print tests','','');
 FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
 ENDSEC;
 DATA;
