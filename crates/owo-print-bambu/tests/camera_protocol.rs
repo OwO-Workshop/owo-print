@@ -31,10 +31,17 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+/// The printer serial every test's credentials and configs use.
 const TEST_SERIAL: &str = "01P00A987654321";
+/// A valid 8-digit Access Code; tests grep errors and `Debug` output for it to prove redaction.
 const TEST_ACCESS_CODE: &str = "12345678";
+/// Wait for a mock-server event; loopback tests that pass finish far inside it.
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Builds a TLS acceptor with a fresh self-signed `127.0.0.1` cert and returns it with the
+/// cert's SHA-256 hex, which tests pass as the pin.
+///
+/// Fails with `ProtocolError` if cert generation or the rustls server config fails.
 fn generate_self_signed_acceptor() -> Result<(TlsAcceptor, String), PrintError> {
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
         .map_err(|err| PrintError::ProtocolError(format!("rcgen failed: {err}")))?;
@@ -54,18 +61,24 @@ fn generate_self_signed_acceptor() -> Result<(TlsAcceptor, String), PrintError> 
     Ok((TlsAcceptor::from(Arc::new(server_config)), cert_sha256_hex))
 }
 
+/// An in-memory credential store holding `TEST_ACCESS_CODE` for `TEST_SERIAL`.
+///
+/// Fails only if the code doesn't parse or the store rejects it.
 fn test_credentials() -> Result<Arc<dyn CredentialStore>, PrintError> {
     let store = Arc::new(InMemoryCredentialStore::new());
     store.set_access_code(TEST_SERIAL, &AccessCode::parse(TEST_ACCESS_CODE)?)?;
     Ok(store)
 }
 
+/// A `:6000` frame header announcing `payload_len` bytes (little-endian in the first 4 bytes),
+/// with the rest zeroed.
 fn make_legacy_header(payload_len: u32) -> [u8; LEGACY_FRAME_HEADER_LEN] {
     let mut hdr = [0u8; LEGACY_FRAME_HEADER_LEN];
     hdr[0..4].copy_from_slice(&payload_len.to_le_bytes());
     hdr
 }
 
+/// A fake JPEG: SOI, `body_len` copies of `tag`, then EOI. `tag` tells frames apart.
 fn make_synthetic_jpeg(tag: u8, body_len: usize) -> Vec<u8> {
     let mut frame = Vec::with_capacity(4 + body_len);
     frame.extend_from_slice(&JPEG_SOI);
@@ -375,6 +388,10 @@ async fn rtsps_322_connection_refused_maps_to_lan_liveview_disabled_and_redacts_
     Ok(())
 }
 
+/// Reads one RTSP request from the mock server's side: the request line and its header lines,
+/// both with CRLF stripped, up to the blank line. Ignores any body.
+///
+/// Fails with `UnexpectedEof` if the client disconnected before a request line, or on a read error.
 async fn read_rtsp_request<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<(String, Vec<String>), std::io::Error> {
@@ -402,6 +419,10 @@ async fn read_rtsp_request<R: AsyncBufReadExt + Unpin>(
     ))
 }
 
+/// Wraps `payload` in a 12-byte RTP header (PT 96, fixed SSRC) inside a 4-byte RTSP interleaved
+/// frame (`$`, `channel`, length). Tests slice off `[4..]` to feed a depacketizer the bare RTP.
+///
+/// `marker` sets the RTP marker bit, which ends an access unit.
 fn build_interleaved_rtp_packet(
     channel: u8,
     marker: bool,
@@ -874,6 +895,7 @@ fn jpeg_stream_extractor_handles_embedded_eoi_in_app1_segment_and_enforces_max_b
 async fn rtsps_piped_decoder_emits_jpeg_frames_and_kills_child_on_drop() -> Result<(), PrintError> {
     use std::os::unix::fs::PermissionsExt;
 
+    /// Path of the mock decoder script; removes the file on drop so a failed test leaves none.
     struct TempScript(std::path::PathBuf);
     impl Drop for TempScript {
         fn drop(&mut self) {

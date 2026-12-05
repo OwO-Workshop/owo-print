@@ -20,16 +20,22 @@ use owo_print_slicer::{
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+/// Lets a test return any error with `?`.
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Per-process counter that keeps each `TestTempDir` name unique when tests run in parallel.
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Owned `0700` test workspace inside the platform temp dir with RAII cleanup.
+/// Owned `0700` test workspace inside the platform temp dir, removed with its contents on drop.
 struct TestTempDir {
+    /// Canonical path, so it matches the canonical paths the slicer backend reports and checks.
     path: PathBuf,
 }
 
 impl TestTempDir {
+    /// Creates `owo-slicer-test-<label>-<pid>-<seq>` as `0700` under the temp dir.
+    ///
+    /// Fails if the directory already exists or can't be created or canonicalized.
     fn new(label: &str) -> Result<Self, std::io::Error> {
         let base = std::env::temp_dir();
         let pid = std::process::id();
@@ -51,6 +57,10 @@ impl Drop for TestTempDir {
     }
 }
 
+/// Writes `body` to `path` as a `0700` script, creating its parent as `0700` too.
+///
+/// The `0700` parent matters: `validate_slicer_executable` rejects a binary under a
+/// world-writable directory. Fails on any filesystem error.
 fn write_executable_script(path: &Path, body: &str) -> TestResult {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -61,6 +71,11 @@ fn write_executable_script(path: &Path, body: &str) -> TestResult {
     Ok(())
 }
 
+/// Builds a minimal sliced `.gcode.3mf` that `inspect_3mf` accepts: one plate whose `slice_info`
+/// reports 420 s and 12.5 g of PLA, G-code with 42 layers, a matching `.md5`, and a 64x64 PNG
+/// thumbnail header.
+///
+/// Fails only if the zip writer does.
 fn build_valid_3mf_bytes() -> Result<Vec<u8>, zip::result::ZipError> {
     let slice_info = r##"<?xml version="1.0" encoding="UTF-8"?>
 <config>
@@ -438,7 +453,6 @@ exit 0
     assert_eq!(fs::read_link(&output_path)?, victim);
     assert_eq!(fs::read_to_string(&victim)?, "keep me");
 
-    // An output that already exists is refused before the slicer runs.
     fs::remove_file(&output_path)?;
     fs::write(&output_path, "earlier slice")?;
     fs::remove_file(&ran_marker)?;
@@ -563,7 +577,7 @@ fn cli_runner_rejects_symlink_inputs_and_caps_stderr_capture() -> TestResult {
     symlink(&real_model, &symlink_model)?;
 
     let noisy_bin = root.path().join("bin/OrcaSlicer-noisy");
-    // Emit ~128 KiB to stderr (2x the 64 KiB capture cap) with a trailing marker and exit 1
+    // Emit ~128 KiB to stderr (2x the 64 KiB capture cap) with a trailing marker and exit 1.
     write_executable_script(
         &noisy_bin,
         "#!/bin/sh\ni=0\nline='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nwhile [ $i -lt 2048 ]; do\n  printf '%s\\n' \"$line\" >&2\n  i=$((i + 1))\ndone\nprintf 'FINAL_STDERR_MARKER\\n' >&2\nexit 1\n",
