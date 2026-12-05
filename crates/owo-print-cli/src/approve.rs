@@ -133,8 +133,8 @@ impl PrintService {
     /// Runs under the queue lock. Fails with the reason when a required bed frame is missing
     /// under `[safety].require_live_bed_frame`, the printer left the fleet or moved IP, live
     /// telemetry is missing or older than [`MAX_TELEMETRY_AGE`], a heater target, nozzle
-    /// index, G-code payload, light node or AMS mapping is
-    /// out of bounds, the card's upload and start don't pair, or the frozen copy changed.
+    /// index, G-code payload, light node or AMS mapping is out of bounds, the card's upload
+    /// and start don't pair, or the frozen copy changed.
     fn revalidate(&self, record: &ApprovalRecord) -> Result<(), String> {
         let action = &record.action;
         let profile = self.printer(action.printer_id.as_str())?;
@@ -447,7 +447,8 @@ pub(crate) fn needs_live_bed_frame(action: &StagedAction) -> bool {
     })
 }
 
-/// Stop and pause take energy out, so refusing them on stale telemetry would fail unsafe.
+/// Stop and pause take energy out, so refusing them on stale telemetry would fail unsafe; a
+/// plate-clear card sends nothing.
 fn needs_fresh_telemetry(action: &StagedAction) -> bool {
     !action
         .commands

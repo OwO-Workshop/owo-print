@@ -1201,14 +1201,14 @@ pub(crate) fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, String> 
     serde_json::from_value(arguments).map_err(|err| format!("invalid arguments: {err}"))
 }
 
-/// Serializes a tool result to JSON.
 /// Milliseconds since `telemetry` was received; `None` when absent or unstamped.
-pub(crate) fn telemetry_age_ms(telemetry: Option<&PrinterTelemetry>) -> Option<u128> {
+pub(crate) fn telemetry_age_ms(telemetry: Option<&PrinterTelemetry>) -> Option<u64> {
     telemetry
         .and_then(PrinterTelemetry::age)
-        .map(|age| age.as_millis())
+        .and_then(|age| u64::try_from(age.as_millis()).ok())
 }
 
+/// Serializes a tool result to JSON.
 fn to_json<T: serde::Serialize>(value: &T) -> ToolResult {
     serde_json::to_value(value).map_err(|err| err.to_string())
 }

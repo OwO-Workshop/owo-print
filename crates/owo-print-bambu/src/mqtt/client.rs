@@ -555,6 +555,8 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
                 }
                 Ok(_) => {}
                 Err(err) => {
+                    // Pre-drop telemetry must not be served or re-stamped by a post-reconnect delta.
+                    ctx.telemetry_tx.send_replace(None);
                     if let Some(mismatch) = ctx.verifier.last_mismatch() {
                         ctx.error_tx
                             .send_replace(Some(MqttSessionError::TlsPinMismatch {

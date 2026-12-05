@@ -533,8 +533,9 @@ impl PrinterTelemetry {
             .and_then(|d| u64::try_from(d.as_millis()).ok());
     }
 
-    /// Time since the last merged report: monotonic when stamped in this process, else from
-    /// the wall-clock stamp; `None` when unstamped.
+    /// Time since the last merged report, for display: monotonic when stamped in this
+    /// process, else from the wall-clock stamp; `None` when unstamped. Safety checks read
+    /// `received_at` directly.
     #[must_use]
     pub fn age(&self) -> Option<Duration> {
         self.received_at.map(|at| at.elapsed()).or_else(|| {

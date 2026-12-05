@@ -633,6 +633,48 @@ async fn missing_access_code_in_credential_store_fails_closed() -> Result<(), Pr
 }
 
 #[tokio::test]
+async fn a_dropped_session_clears_telemetry_so_stale_data_is_never_served() -> Result<(), PrintError>
+{
+    let mut broker = MockTlsMqttBroker::start().await?;
+    let mut config = BambuMqttConfig::new(
+        broker.addr,
+        TEST_SERIAL,
+        PrinterModel::H2C,
+        Some(broker.cert_sha256_hex.clone()),
+    )?;
+    config.initial_reconnect_backoff_ms = 20;
+    config.max_reconnect_backoff_ms = 100;
+    let client = BambuMqttClient::new(config, test_credentials()?)?;
+    let mut telemetry_rx = client.telemetry_receiver();
+    client.connect().await?;
+    for _ in 0..3 {
+        broker.next_event().await?;
+    }
+    let report = serde_json::to_vec(&json!({
+        "print": { "command": "push_status", "gcode_state": "IDLE", "bed_temper": 25.5 }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    broker
+        .publish_report(&format!("device/{TEST_SERIAL}/report"), report)
+        .await?;
+    timeout(
+        TEST_TIMEOUT,
+        telemetry_rx.wait_for(|t| t.as_ref().is_some_and(|t| t.received_at.is_some())),
+    )
+    .await
+    .map_err(|_| PrintError::ProtocolError("no stamped telemetry".to_owned()))?
+    .map_err(|_| PrintError::ProtocolError("telemetry channel dropped".to_owned()))?;
+
+    broker.drop_active_connection().await?;
+    timeout(TEST_TIMEOUT, telemetry_rx.wait_for(Option::is_none))
+        .await
+        .map_err(|_| PrintError::ProtocolError("stale telemetry kept after a drop".to_owned()))?
+        .map_err(|_| PrintError::ProtocolError("telemetry channel dropped".to_owned()))?;
+    client.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reconnect_automatically_resubscribes_and_sends_pushall() -> Result<(), PrintError> {
     let mut broker = MockTlsMqttBroker::start().await?;
     let creds = test_credentials()?;
