@@ -120,6 +120,16 @@ fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
         "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"allow\"\nallow_unapproved_gcode = true",
         "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"allow\"\nallow_public_ip_connections = true",
         "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nmax_file_bytes = 10",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nretention_days = 0",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nretention_days = 91",
+        // Audit log paths outside the schema's intent.
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"\"",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"audit.jsonl\"",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"~other/audit.jsonl\"",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"~/../audit.jsonl\"",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"/var/../etc/audit.jsonl\"",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"~/.ssh/authorized_keys\"",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nlog_path = \"~/a\\nb.jsonl\"",
     ] {
         assert!(parse_print_tier(bad).is_err(), "{bad:?} must fail closed");
     }
@@ -128,7 +138,8 @@ fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
          immutable_via_mcp = true\n[services.print]\nmode = \"prompt-user\"\n\
          require_approval_for_physical_actions = true\nallow_unapproved_gcode = false\n\
          [services.control]\nmode = \"prompt-user\"\n[profiles.ci]\ndescription = \"x\"\n\
-         [audit]\nenabled = false\nmax_file_bytes = 65536\nredact_arguments = true\n",
+         [audit]\nenabled = false\nmax_file_bytes = 65536\nredact_arguments = true\n\
+         log_path = \"~/logs/mcp.jsonl\"\nretention_days = 30\n",
     );
     assert_eq!(
         full.map(|p| (p.tier, p.audit)),
@@ -136,7 +147,9 @@ fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
             PolicyTier::PromptUser,
             AuditSettings {
                 enabled: false,
-                max_file_bytes: 65_536
+                max_file_bytes: 65_536,
+                log_path: Some("~/logs/mcp.jsonl".to_owned()),
+                retention_days: 30,
             }
         ))
     );
@@ -454,6 +467,125 @@ fn audit_refuses_an_existing_log_that_is_not_private() -> TestResult {
         b"",
         "a 0644 audit log must not be appended to"
     );
+    Ok(())
+}
+
+/// One audit JSONL line stamped `age_days` ago.
+fn aged_entry(age_days: u64, tool: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let ts = now.as_secs() - age_days * 86_400;
+    Ok(format!("{{\"ts\":{ts},\"tool\":\"{tool}\"}}\n"))
+}
+
+/// Creates `path` as a `0600` file holding `body` inside a `0700` parent.
+fn write_private(path: &Path, body: &str) -> TestResult {
+    let parent = path.parent().ok_or("no parent")?;
+    fs::create_dir_all(parent)?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    fs::write(path, body)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[test]
+fn audit_honors_log_path_under_home_and_absolute() -> TestResult {
+    let dir = TestDir::new()?;
+    let paths = Paths::rooted_at(dir.path());
+    let bridge = bridge(&paths);
+
+    write_policy(
+        &paths,
+        "schema_version = 1\ndefault_action = \"read-only\"\n[audit]\nlog_path = \"~/logs/mcp.jsonl\"\n",
+        0o600,
+    )?;
+    run(&bridge, &[denied_call()])?;
+    let custom = dir.path().join("logs").join("mcp.jsonl");
+    assert!(fs::read_to_string(&custom)?.contains("owo_print_pause_print"));
+    assert_eq!(fs::metadata(&custom)?.mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(dir.path().join("logs"))?.mode() & 0o777, 0o700);
+    assert!(!paths.audit_log().exists(), "default path must stay unused");
+
+    let absolute = dir.path().join("abs").join("audit.jsonl");
+    write_policy(
+        &paths,
+        &format!(
+            "schema_version = 1\ndefault_action = \"read-only\"\n[audit]\nlog_path = \"{}\"\n",
+            absolute.display()
+        ),
+        0o600,
+    )?;
+    run(&bridge, &[denied_call()])?;
+    assert!(fs::read_to_string(&absolute)?.contains("owo_print_pause_print"));
+    Ok(())
+}
+
+#[test]
+fn audit_refuses_a_symlinked_log_path_dir() -> TestResult {
+    let dir = TestDir::new()?;
+    let paths = Paths::rooted_at(dir.path());
+    let real = dir.path().join("real");
+    fs::create_dir_all(&real)?;
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+    symlink(&real, dir.path().join("logs"))?;
+    write_policy(
+        &paths,
+        "schema_version = 1\ndefault_action = \"read-only\"\n[audit]\nlog_path = \"~/logs/mcp.jsonl\"\n",
+        0o600,
+    )?;
+
+    run(&bridge(&paths), &[denied_call()])?;
+    assert_eq!(
+        fs::read_dir(&real)?.count(),
+        0,
+        "symlinked dir must not be written through"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_prunes_entries_older_than_retention_days() -> TestResult {
+    let dir = TestDir::new()?;
+    let paths = Paths::rooted_at(dir.path());
+    let audit = paths.audit_log();
+    let mut rotated = audit.as_os_str().to_owned();
+    rotated.push(".1");
+    let rotated = std::path::PathBuf::from(rotated);
+    write_private(
+        &rotated,
+        &format!(
+            "{}{}",
+            aged_entry(40, "old_rotated")?,
+            aged_entry(2, "fresh_rotated")?
+        ),
+    )?;
+    write_private(
+        &audit,
+        &format!(
+            "{}{}",
+            aged_entry(31, "old_live")?,
+            aged_entry(29, "fresh_live")?
+        ),
+    )?;
+    write_policy(
+        &paths,
+        "schema_version = 1\ndefault_action = \"read-only\"\n[audit]\nretention_days = 30\n",
+        0o600,
+    )?;
+
+    run(&bridge(&paths), &[denied_call()])?;
+    let live = fs::read_to_string(&audit)?;
+    let old = fs::read_to_string(&rotated)?;
+    assert!(
+        !live.contains("old_live") && !old.contains("old_rotated"),
+        "{live}{old}"
+    );
+    assert!(live.contains("fresh_live") && old.contains("fresh_rotated"));
+    assert!(
+        live.contains("owo_print_pause_print"),
+        "new entry still appended"
+    );
+    assert_eq!(fs::metadata(&audit)?.mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&rotated)?.mode() & 0o777, 0o600);
     Ok(())
 }
 
