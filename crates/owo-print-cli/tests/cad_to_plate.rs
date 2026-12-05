@@ -5,9 +5,11 @@
 
 mod common;
 
-use std::fs;
-use std::path::Path;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use common::{BoxResult, SimBackend, TestDir, TestResult, fleet, sliced_archive, write_file};
 use owo_print_bambu::build_command_json;
@@ -331,7 +333,7 @@ fn cli_maps_flags_to_one_plan_call_and_dispatch_to_a_second() -> TestResult {
             .push((tool.to_owned(), args));
         Ok(json!({ "start_print_args": { "printer_id": "h2c-desk" } }))
     };
-    let argv: Vec<String> = [
+    let argv = strings(&[
         "/hw/owo-pad/a.step",
         "--printer",
         "h2c-desk",
@@ -347,11 +349,8 @@ fn cli_maps_flags_to_one_plan_call_and_dispatch_to_a_second() -> TestResult {
         "2=ext",
         "--auto-orient",
         "--dispatch",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    cad_cmd::run(&argv, &mut call)?;
+    ]);
+    cad_cmd::run(&argv, Path::new("/nonexistent/builds"), &mut call)?;
     let calls = calls.into_inner().map_err(|_| "poisoned")?;
     let [(plan_tool, plan_args), (start_tool, start_args)] = calls.as_slice() else {
         return Err(format!("expected two calls, got {calls:?}").into());
@@ -374,8 +373,213 @@ fn cli_maps_flags_to_one_plan_call_and_dispatch_to_a_second() -> TestResult {
 
     let mut never = |_: &str, _: Value| -> Result<Value, String> { Err("called".to_owned()) };
     for bad in [&["--printer"][..], &["--bogus", "x"], &["--dispatch"]] {
-        let argv: Vec<String> = bad.iter().map(|s| (*s).to_owned()).collect();
-        assert!(cad_cmd::run(&argv, &mut never).is_err(), "{bad:?}");
+        let argv = strings(bad);
+        let builds = Path::new("/nonexistent/builds");
+        assert!(cad_cmd::run(&argv, builds, &mut never).is_err(), "{bad:?}");
     }
+    Ok(())
+}
+
+/// Fake interpreter: sources the "script" (`$2`) as shell with the out dir as `$3`.
+const FAKE_PYTHON: &str = "#!/bin/sh\n. \"$2\"\n";
+
+/// Writes the fake interpreter and a build script into `dir`; returns their paths.
+fn build_tools(dir: &TestDir, script: &str) -> BoxResult<(PathBuf, PathBuf)> {
+    let python = write_file(&dir.path().join("bin/python3"), FAKE_PYTHON.as_bytes())?;
+    fs::set_permissions(&python, Permissions::from_mode(0o700))?;
+    let script = write_file(&dir.path().join("cad/pad.py"), script.as_bytes())?;
+    Ok((python, script))
+}
+
+fn strings(argv: &[&str]) -> Vec<String> {
+    argv.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+fn build_script_regenerates_into_a_private_scratch_dir_and_plans_from_it() -> TestResult {
+    let dir = TestDir::new()?;
+    let (python, script) = build_tools(
+        &dir,
+        "/bin/mkdir -p \"$3/owo-pad\"\n\
+         echo solid > \"$3/owo-pad/pad.step\"\n\
+         echo '{\"parts\": []}' > \"$3/owo-pad/mcad-manifest.json\"\n",
+    )?;
+    let builds = dir.path().join("builds");
+    let (stale, fresh) = (builds.join("build-1-1"), builds.join("build-2-2"));
+    for kept in [&stale, &fresh] {
+        fs::create_dir_all(kept)?;
+    }
+    fs::set_permissions(&builds, Permissions::from_mode(0o700))?;
+    let three_hours_ago = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+    fs::File::open(&stale)?.set_modified(three_hours_ago)?;
+    let seen = Mutex::new(Vec::new());
+    let mut call = |tool: &str, args: Value| -> Result<Value, String> {
+        let on_disk = ["/models/0", "/manifest"]
+            .iter()
+            .filter_map(|ptr| args.pointer(ptr).and_then(Value::as_str))
+            .all(|p| Path::new(p).is_file());
+        seen.lock()
+            .map_err(|_| "poisoned".to_owned())?
+            .push((tool.to_owned(), args, on_disk));
+        Ok(json!({}))
+    };
+    let argv = strings(&[
+        "--printer",
+        "h2c-desk",
+        "--output",
+        "pad.gcode.3mf",
+        "--build-script",
+        &script.display().to_string(),
+        "--python",
+        &python.display().to_string(),
+        "--manifest",
+        "owo-pad/mcad-manifest.json",
+        "--part",
+        "OWO-PAD-COUPON-001",
+        "owo-pad/pad.step",
+    ]);
+    cad_cmd::run(&argv, &builds, &mut call)?;
+
+    let seen = seen.into_inner().map_err(|_| "poisoned")?;
+    let [(tool, args, on_disk)] = seen.as_slice() else {
+        return Err(format!("expected one call, got {seen:?}").into());
+    };
+    assert_eq!(tool, "owo_print_cad_to_plate");
+    assert!(on_disk, "outputs must exist while the daemon slices");
+    let builds = builds.canonicalize()?;
+    let model = PathBuf::from(args["models"][0].as_str().ok_or("no model")?);
+    let manifest = PathBuf::from(args["manifest"].as_str().ok_or("no manifest")?);
+    assert!(model.starts_with(&builds) && model.ends_with("owo-pad/pad.step"));
+    assert!(manifest.starts_with(&builds) && manifest.ends_with("owo-pad/mcad-manifest.json"));
+    assert_eq!(fs::metadata(&builds)?.permissions().mode() & 0o777, 0o700);
+    let left: Vec<_> = fs::read_dir(&builds)?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        left,
+        vec![fresh.file_name().ok_or("name")?],
+        "scratch and stale dirs removed, a live one kept"
+    );
+    Ok(())
+}
+
+#[test]
+fn build_script_fails_closed_without_calling_owo_printd() -> TestResult {
+    let dir = TestDir::new()?;
+    let ran = dir.path().join("ran");
+    let (python, script) = build_tools(
+        &dir,
+        &format!(
+            "echo yes > '{}'\n\
+             echo solid > \"$3/pad.step\"\n\
+             /bin/ln -s /etc/hosts \"$3/evil.step\"\n",
+            ran.display()
+        ),
+    )?;
+    let failing = write_file(
+        &dir.path().join("cad/fail.py"),
+        b"echo 'NameError: boom' >&2\nexit 1\n",
+    )?;
+    let link = dir.path().join("bin/venv-python3");
+    symlink(&python, &link)?;
+    let builds = dir.path().join("builds");
+    let (python, script) = (python.display().to_string(), script.display().to_string());
+    let (failing, link) = (failing.display().to_string(), link.display().to_string());
+    let base = ["--printer", "h2c-desk", "--output", "a.gcode.3mf"];
+    let with = |extra: &[&str]| strings(&[&base[..], extra].concat());
+
+    let cases: [(Vec<String>, &str, bool); 9] = [
+        (
+            with(&["--build-script", &script, "pad.step"]),
+            "--python",
+            false,
+        ),
+        (
+            with(&["--python", &python, "pad.step"]),
+            "--build-script",
+            false,
+        ),
+        (
+            strings(&["--build-script", &script, "--python", &python, "pad.step"]),
+            "usage",
+            false,
+        ),
+        (
+            with(&["--build-script", &script, "--python", &link, "pad.step"]),
+            "symlink",
+            false,
+        ),
+        (
+            with(&[
+                "--build-script",
+                &script,
+                "--python",
+                &python,
+                "/etc/hosts.step",
+            ]),
+            "relative",
+            false,
+        ),
+        (
+            with(&[
+                "--build-script",
+                &script,
+                "--python",
+                &python,
+                "../pad.step",
+            ]),
+            "relative",
+            false,
+        ),
+        (
+            with(&[
+                "--build-script",
+                &script,
+                "--python",
+                &python,
+                "--manifest",
+                "/etc/m.json",
+            ]),
+            "relative",
+            false,
+        ),
+        (
+            with(&["--build-script", &script, "--python", &python, "evil.step"]),
+            "symlink",
+            true,
+        ),
+        (
+            with(&["--build-script", &failing, "--python", &python, "pad.step"]),
+            "NameError: boom",
+            false,
+        ),
+    ];
+    for (argv, want, script_runs) in cases {
+        let _ = fs::remove_file(&ran);
+        let mut never = |_: &str, _: Value| -> Result<Value, String> { Err("called".to_owned()) };
+        let err = cad_cmd::run(&argv, &builds, &mut never)
+            .err()
+            .ok_or(format!("{argv:?} succeeded"))?;
+        assert!(err.contains(want), "{argv:?}: {err}");
+        assert!(!err.contains("called"), "{argv:?} reached owo-printd");
+        assert_eq!(ran.exists(), script_runs, "{argv:?}");
+        if builds.exists() {
+            assert_eq!(fs::read_dir(&builds)?.count(), 0, "{argv:?} left scratch");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_callers_cannot_name_a_build_script() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim, slicer) = setup(&dir)?;
+    for field in ["build_script", "python"] {
+        let mut args = coupon_args(&dir, "a.gcode.3mf");
+        args[field] = json!(dir.path().join("cad/pad.py"));
+        let err = err_text(&service.call("owo_print_cad_to_plate", args));
+        assert!(err.contains("unknown field"), "{field}: {err}");
+    }
+    assert!(slicer.recorded()?.is_empty(), "no slice ran");
     Ok(())
 }

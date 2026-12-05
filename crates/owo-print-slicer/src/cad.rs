@@ -3,15 +3,21 @@
 //! `build123d` CAD input resolution (STEP/STL files and `owo-hardware` manifests), confined path
 //! resolution, and the pre-slice build-volume fit check.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use owo_print_core::PrinterModel;
 use serde::{Deserialize, Serialize};
 
-use crate::discovery::has_control_or_nul;
-use crate::error::PlateError;
+use crate::backend::{
+    run_bounded, validate_existing_non_symlink_dir, validate_existing_regular_file,
+};
+use crate::discovery::{has_control_or_nul, validate_slicer_executable};
+use crate::error::{PlateError, SlicerError};
 
 /// Maximum accepted size of a CAD manifest; real owo-hardware manifests are a few KiB, so
 /// 1 MiB only bounds memory against a hostile file.
@@ -338,4 +344,94 @@ pub fn check_build_volume(
         });
     }
     Ok(())
+}
+
+/// Default wall-clock bound for one `build123d` script run (300 seconds).
+pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 300;
+
+/// Runs a `build123d` script on a local Python interpreter to regenerate STEP/STL exports.
+///
+/// The interpreter must be the real executable: a symlink (a default virtualenv's
+/// `bin/python3`) is refused, and resolving it would drop the venv's packages, so use
+/// `python3 -m venv --copies` or a real install path.
+#[derive(Debug, Clone)]
+pub struct Build123dRunner {
+    /// Canonical, validated interpreter.
+    python: PathBuf,
+    /// Wall-clock bound; the interpreter is killed and reaped past it.
+    timeout: Duration,
+}
+
+impl Build123dRunner {
+    /// Validates `python` like a slicer binary (no symlink, executable, not world-writable,
+    /// parent not world-writable); the timeout starts at `DEFAULT_BUILD_TIMEOUT_SECS`.
+    pub fn new(python: &Path) -> Result<Self, SlicerError> {
+        Ok(Self {
+            python: validate_slicer_executable(python)?,
+            timeout: Duration::from_secs(DEFAULT_BUILD_TIMEOUT_SECS),
+        })
+    }
+
+    /// Replaces the wall-clock timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Runs `<python> -B <script> <out_dir>` with cwd and `TMPDIR` set to `out_dir` and only
+    /// `HOME`, `LANG` and `LC_ALL` kept from the environment.
+    ///
+    /// `script` must be a regular, non-symlink `.py` file without `..`, not group/world
+    /// writable, in a directory that is not world-writable; `out_dir` a
+    /// non-symlink directory with no group/world write bits. Both are passed canonical, so
+    /// neither can read as a Python option. Fails with `InvalidPath` / `InvalidArgument`
+    /// before spawning, `Timeout`, or `ProcessFailed` with the bounded stderr tail.
+    pub fn run(&self, script: &Path, out_dir: &Path) -> Result<(), SlicerError> {
+        validate_existing_regular_file(script, "build_script")?;
+        if script.extension().and_then(|e| e.to_str()) != Some("py") {
+            return Err(SlicerError::InvalidPath {
+                path: script.to_path_buf(),
+                reason: "build_script must be a .py file".to_owned(),
+            });
+        }
+        // Anyone else who can rewrite the script, or plant a module beside it, runs code as us.
+        let dir = script
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        for (path, mask) in [(script, 0o022), (dir, 0o002)] {
+            let meta = fs::metadata(path).map_err(|err| SlicerError::InvalidPath {
+                path: path.to_path_buf(),
+                reason: format!("unable to stat: {err}"),
+            })?;
+            if meta.permissions().mode() & mask != 0 {
+                return Err(SlicerError::InvalidPath {
+                    path: path.to_path_buf(),
+                    reason: "build_script and its directory must not be writable by others"
+                        .to_owned(),
+                });
+            }
+        }
+        validate_existing_non_symlink_dir(out_dir, "build_out_dir", true)?;
+        let canonical = |path: &Path| {
+            fs::canonicalize(path).map_err(|err| SlicerError::InvalidPath {
+                path: path.to_path_buf(),
+                reason: format!("unable to canonicalize: {err}"),
+            })
+        };
+        let (script, out_dir) = (canonical(script)?, canonical(out_dir)?);
+        let mut env: Vec<(&str, OsString)> = ["HOME", "LANG", "LC_ALL"]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key).map(|val| (key, val)))
+            .collect();
+        env.push(("TMPDIR", out_dir.clone().into_os_string()));
+        // -B: no __pycache__ beside the script or its imports.
+        let argv = [
+            OsString::from("-B"),
+            script.into_os_string(),
+            out_dir.clone().into_os_string(),
+        ];
+        run_bounded(&self.python, &argv, &env, Some(&out_dir), self.timeout).map(|_| ())
+    }
 }

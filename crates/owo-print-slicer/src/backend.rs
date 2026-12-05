@@ -561,106 +561,135 @@ impl CliSlicerBackend {
         timeout: Duration,
         tmpdir_override: Option<&Path>,
     ) -> Result<CommandCapture, SlicerError> {
-        let deadline =
-            Instant::now()
-                .checked_add(timeout)
-                .ok_or_else(|| SlicerError::InvalidArgument {
-                    field: "timeout",
-                    reason: "timeout duration overflows monotonic clock".to_owned(),
-                })?;
-
-        let mut cmd = Command::new(&self.binary.path);
-        cmd.args(argv);
-        cmd.env_clear();
-
-        for key in SUBPROCESS_ENV_ALLOWLIST {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
+        let mut env: Vec<(&str, OsString)> = SUBPROCESS_ENV_ALLOWLIST
+            .iter()
+            .filter_map(|key| std::env::var_os(key).map(|val| (*key, val)))
+            .collect();
         if let Some(tmp) = tmpdir_override {
-            cmd.env("TMPDIR", tmp);
+            env.push(("TMPDIR", tmp.as_os_str().to_owned()));
         }
-
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child_guard = ChildGuard::new(cmd.spawn()?);
-        let stdout_pipe = child_guard
-            .child_mut()
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("failed to capture slicer stdout pipe"))?;
-        let stderr_pipe = child_guard
-            .child_mut()
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("failed to capture slicer stderr pipe"))?;
-
-        let stdout_buf = Arc::new(Mutex::new(VecDeque::new()));
-        let stderr_buf = Arc::new(Mutex::new(VecDeque::new()));
-        let stdout_buf_t = Arc::clone(&stdout_buf);
-        let stderr_buf_t = Arc::clone(&stderr_buf);
-
-        let stdout_handle = thread::spawn(move || {
-            read_tail_and_drain(stdout_pipe, stdout_buf_t, MAX_STDIO_CAPTURE_BYTES);
-        });
-        let stderr_handle = thread::spawn(move || {
-            read_tail_and_drain(stderr_pipe, stderr_buf_t, MAX_STDIO_CAPTURE_BYTES);
-        });
-
-        let poll_sleep = Duration::from_millis(CHILD_WAIT_POLL_INTERVAL_MS);
-
-        let status = loop {
-            match child_guard.child_mut().try_wait()? {
-                Some(exit_status) => {
-                    child_guard.disarm();
-                    break exit_status;
-                }
-                None => {
-                    if Instant::now() >= deadline {
-                        child_guard.kill_and_reap();
-                        // Snapshot captured stderr tail without blocking on leaked grandchild pipe FDs.
-                        let stderr_bytes = snapshot_tail(&stderr_buf);
-                        return Err(SlicerError::Timeout {
-                            timeout_secs: timeout.as_secs().max(1),
-                            stderr_tail: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-                        });
-                    }
-                    thread::sleep(poll_sleep);
-                }
-            }
-        };
-
-        let _ = stdout_handle.join();
-        let _ = stderr_handle.join();
-        let stdout_bytes = snapshot_tail(&stdout_buf);
-        let stderr_bytes = snapshot_tail(&stderr_buf);
-
-        let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-
-        if !status.success() {
-            let exit_code = status.code();
-            let signal = status.signal();
-            if is_aqua_session_abort(exit_code, signal, &stderr) {
-                return Err(SlicerError::AquaSessionUnavailable {
-                    exit_code,
-                    signal,
-                    stderr_tail: stderr,
-                    hint: "Run inside an active macOS Aqua GUI login session (not a headless SSH/launchd context without WindowServer access).".to_owned(),
-                });
-            }
-            return Err(SlicerError::ProcessFailed {
+        run_bounded(&self.binary.path, argv, &env, None, timeout).map_err(|err| match err {
+            SlicerError::ProcessFailed {
                 exit_code,
                 signal,
-                stderr_tail: stderr,
-            });
-        }
-
-        Ok(CommandCapture { stdout, stderr })
+                stderr_tail,
+            } if is_aqua_session_abort(exit_code, signal, &stderr_tail) => {
+                SlicerError::AquaSessionUnavailable {
+                    exit_code,
+                    signal,
+                    stderr_tail,
+                    hint: "Run inside an active macOS Aqua GUI login session (not a headless SSH/launchd context without WindowServer access).".to_owned(),
+                }
+            }
+            other => other,
+        })
     }
+}
+
+/// Runs `program` with `argv` and exactly `env` (the parent env is cleared), stdin closed,
+/// in `cwd` when given; keeps the last `MAX_STDIO_CAPTURE_BYTES` of each stream and kills
+/// and reaps the child at `timeout`.
+///
+/// Fails with `Timeout` also when a grandchild still holds the output pipes at `timeout`.
+/// shortcut: such grandchildren are not killed (no process group, so Ctrl-C still reaches
+/// the child); add `process_group(0)` + `killpg` if a real build script ever needs it.
+pub(crate) fn run_bounded(
+    program: &Path,
+    argv: &[OsString],
+    env: &[(&str, OsString)],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<CommandCapture, SlicerError> {
+    let deadline =
+        Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| SlicerError::InvalidArgument {
+                field: "timeout",
+                reason: "timeout duration overflows monotonic clock".to_owned(),
+            })?;
+
+    let mut cmd = Command::new(program);
+    cmd.args(argv);
+    cmd.env_clear();
+    cmd.envs(env.iter().map(|(key, val)| (key, val)));
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child_guard = ChildGuard::new(cmd.spawn()?);
+    let stdout_pipe = child_guard
+        .child_mut()
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("failed to capture child stdout pipe"))?;
+    let stderr_pipe = child_guard
+        .child_mut()
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("failed to capture child stderr pipe"))?;
+
+    let stdout_buf = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_buf = Arc::new(Mutex::new(VecDeque::new()));
+    let stdout_buf_t = Arc::clone(&stdout_buf);
+    let stderr_buf_t = Arc::clone(&stderr_buf);
+
+    let stdout_handle = thread::spawn(move || {
+        read_tail_and_drain(stdout_pipe, stdout_buf_t, MAX_STDIO_CAPTURE_BYTES);
+    });
+    let stderr_handle = thread::spawn(move || {
+        read_tail_and_drain(stderr_pipe, stderr_buf_t, MAX_STDIO_CAPTURE_BYTES);
+    });
+
+    let poll_sleep = Duration::from_millis(CHILD_WAIT_POLL_INTERVAL_MS);
+    let timed_out = || SlicerError::Timeout {
+        timeout_secs: timeout.as_secs().max(1),
+        stderr_tail: String::from_utf8_lossy(&snapshot_tail(&stderr_buf)).into_owned(),
+    };
+
+    let status = loop {
+        match child_guard.child_mut().try_wait()? {
+            Some(exit_status) => {
+                child_guard.disarm();
+                break exit_status;
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    child_guard.kill_and_reap();
+                    // Snapshot captured stderr tail without blocking on leaked grandchild pipe FDs.
+                    return Err(timed_out());
+                }
+                thread::sleep(poll_sleep);
+            }
+        }
+    };
+
+    while !(stdout_handle.is_finished() && stderr_handle.is_finished()) {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        thread::sleep(poll_sleep);
+    }
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
+    let stdout_bytes = snapshot_tail(&stdout_buf);
+    let stderr_bytes = snapshot_tail(&stderr_buf);
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    if !status.success() {
+        return Err(SlicerError::ProcessFailed {
+            exit_code: status.code(),
+            signal: status.signal(),
+            stderr_tail: stderr,
+        });
+    }
+
+    Ok(CommandCapture { stdout, stderr })
 }
 
 impl SlicerBackend for CliSlicerBackend {
@@ -841,7 +870,7 @@ impl Drop for ChildGuard {
 }
 
 /// Bounded trailing stdout and stderr captured from a completed subprocess.
-struct CommandCapture {
+pub(crate) struct CommandCapture {
     /// Trailing UTF-8-lossy stdout up to `MAX_STDIO_CAPTURE_BYTES`.
     stdout: String,
     /// Trailing UTF-8-lossy stderr up to `MAX_STDIO_CAPTURE_BYTES`.
@@ -1015,7 +1044,10 @@ fn validate_export_filename(name: &str) -> Result<(), SlicerError> {
 }
 
 /// Validates that `path` is an existing regular non-symlink file safe to pass to the slicer.
-fn validate_existing_regular_file(path: &Path, field: &'static str) -> Result<(), SlicerError> {
+pub(crate) fn validate_existing_regular_file(
+    path: &Path,
+    field: &'static str,
+) -> Result<(), SlicerError> {
     validate_safe_arg_path(path, field)?;
     let meta = fs::symlink_metadata(path).map_err(|err| SlicerError::InvalidPath {
         path: path.to_path_buf(),
@@ -1037,7 +1069,7 @@ fn validate_existing_regular_file(path: &Path, field: &'static str) -> Result<()
 }
 
 /// Validates that `dir` is an existing non-symlink directory, optionally rejecting group/world write bits.
-fn validate_existing_non_symlink_dir(
+pub(crate) fn validate_existing_non_symlink_dir(
     dir: &Path,
     field: &'static str,
     require_private_perms: bool,

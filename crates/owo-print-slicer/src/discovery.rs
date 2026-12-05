@@ -77,6 +77,9 @@ fn infer_kind_from_path(path: &Path) -> SlicerKind {
 /// non-empty, no NUL/control characters, no `..` traversal, leaf not a symlink,
 /// canonicalized regular executable file, not world-writable, and parent directory
 /// not world-writable.
+///
+/// Also the gate for `Build123dRunner`'s Python interpreter: tightening it for slicers
+/// tightens `--build-script` too.
 pub fn validate_slicer_executable(path: &Path) -> Result<PathBuf, SlicerError> {
     if path.as_os_str().is_empty() {
         return Err(SlicerError::InvalidPath {
