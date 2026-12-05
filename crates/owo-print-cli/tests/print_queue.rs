@@ -195,7 +195,10 @@ fn only_a_human_approved_plate_clear_card_unlocks_the_next_job() -> TestResult {
     let clear = queue(&service, &["confirm-clear", "--printer", "h2c-desk"])?;
     assert_eq!(clear["status"], "prompt_user_required");
     assert_eq!(clear["camera_status"], "fresh");
-    assert!(matches!(plate(&service)?, PlateReadiness::AwaitingPlateClear { .. }));
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::AwaitingPlateClear { .. }
+    ));
     assert!(queue(&service, &["start", "--printer", "h2c-desk"]).is_err());
 
     // Only the newest card is armed; approving the older one is recorded but unlocks nothing.

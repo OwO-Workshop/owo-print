@@ -4,8 +4,8 @@
 //!
 //! Pure state only; persistence lives in `owo-print-cli`. The queue never starts anything: it
 //! only says which job may be *offered* for a Micro-Approval Card. A printer leaves `Ready`
-//! when a job is begun and returns to `Ready` only through [`PrintQueue::confirm_plate_cleared`],
-//! a human action.
+//! when a job is begun and returns to `Ready` only through [`PrintQueue::confirm_plate_cleared`]
+//! with the plate-clear card armed for its current state, which a human must approve.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
