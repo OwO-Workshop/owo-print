@@ -25,6 +25,10 @@ usage: owo-print queue <command>
 pub type CallFn<'a> = dyn FnMut(&str, Value) -> Result<Value, String> + 'a;
 
 /// Maps `args` (after `queue`) to one tool call and returns its payload as pretty JSON.
+///
+/// `add` makes its file path absolute against the current dir first. Fails with the usage
+/// text on an unknown command or wrong arity, on an unknown flag or a flag without a value,
+/// a non-numeric `--position`, or with the tool's own error text. `help` returns the usage.
 pub fn run(args: &[String], call: &mut CallFn<'_>) -> Result<String, String> {
     let (cmd, rest) = args.split_first().ok_or_else(|| QUEUE_HELP.to_owned())?;
     let mut positional = Vec::new();

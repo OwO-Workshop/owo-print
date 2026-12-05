@@ -37,23 +37,30 @@ impl QueueStore {
         Self { path }
     }
 
-    /// Blocks until the exclusive lock is held.
+    /// Blocks until the exclusive lock is held, creating the `0700` dir and `0600` lock file
+    /// if missing.
+    ///
+    /// Fails when the dir is not private, the lock file cannot be opened (a symlink is
+    /// refused), or `flock` errors.
     pub(crate) fn lock(&self) -> Result<QueueLock, String> {
         self.open_lock(false)?
             .ok_or_else(|| "queue lock unavailable".to_owned())
     }
 
-    /// The lock, or `None` right away when someone else holds it.
+    /// The lock, or `None` right away when someone else holds it; fails as [`Self::lock`].
     pub(crate) fn try_lock(&self) -> Result<Option<QueueLock>, String> {
         self.open_lock(true)
     }
 
-    /// Loads the queue under the lock.
+    /// Loads the queue under the lock; a missing file is an empty queue. Fails as
+    /// [`QueueLock::load`].
     pub fn load(&self) -> Result<PrintQueue, String> {
         self.lock()?.load()
     }
 
     /// Loads, applies `f`, and saves when the queue changed, all under one lock.
+    ///
+    /// Returns what `f` returns. An error from `f` (as text) leaves the file untouched.
     pub fn update<T>(
         &self,
         f: impl FnOnce(&mut PrintQueue) -> Result<T, PrintError>,
@@ -97,6 +104,9 @@ impl QueueStore {
 
 impl QueueLock {
     /// Reads and validates the queue; a missing file is an empty queue.
+    ///
+    /// Fails on a symlink, a foreign owner, group/world mode bits, a file over 1 MiB, bad JSON
+    /// or unknown keys, or a queue `PrintQueue::validate` refuses.
     pub fn load(&self) -> Result<PrintQueue, String> {
         let Some(raw) = read_private_file(&self.path, MAX_QUEUE_FILE_BYTES)
             .map_err(|err| format!("queue file: {err}"))?
@@ -109,13 +119,14 @@ impl QueueLock {
         Ok(queue)
     }
 
-    /// Atomically replaces the queue file.
+    /// Atomically replaces the queue file (`0600` temp file, `fsync`, rename); fails on any of
+    /// those steps or when `path` is a symlink.
     pub fn save(&self, queue: &PrintQueue) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(queue).map_err(|err| err.to_string())?;
         write_atomic_private(&self.path, &bytes).map_err(|err| format!("queue file: {err}"))
     }
 
-    /// Loads, applies `f`, and saves only if the queue changed.
+    /// Loads, applies `f`, and saves only if the queue changed; an error from `f` saves nothing.
     pub fn update<T>(
         &self,
         f: impl FnOnce(&mut PrintQueue) -> Result<T, PrintError>,
