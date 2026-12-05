@@ -220,8 +220,7 @@ impl PrintService {
 
     /// Re-hashes the frozen copy (no symlinks, inside `uploads/`) against the staged digest.
     fn verify_upload(&self, upload: &StagedUpload) -> Result<(), String> {
-        let in_upload_dir = upload.local_path.parent() == Some(self.upload_dir.as_path());
-        if !in_upload_dir {
+        if !self.in_upload_dir(upload) {
             return Err("staged upload is outside the private uploads dir".to_owned());
         }
         let (sha256_hex, size_bytes) =
@@ -287,6 +286,12 @@ impl PrintService {
         })
     }
 
+    /// The card's copy sits directly in `uploads/`; card files on disk can be tampered with,
+    /// so no other path is ever read or deleted on a card's say-so.
+    fn in_upload_dir(&self, upload: &StagedUpload) -> bool {
+        upload.local_path.parent() == Some(self.upload_dir.as_path())
+    }
+
     /// Deletes a closed card's frozen upload copy; it can never be sent again.
     fn discard_upload_if_closed(&self, id: &ApprovalId) {
         let Ok(Some(record)) = self.approvals.get(id) else {
@@ -296,6 +301,7 @@ impl PrintService {
             return;
         }
         if let Some(upload) = record.action.upload
+            && self.in_upload_dir(&upload)
             && let Err(err) = fs::remove_file(&upload.local_path)
             && err.kind() != io::ErrorKind::NotFound
         {
@@ -314,8 +320,9 @@ impl PrintService {
             _ => None,
         });
         let upload = action.upload.as_ref().map(|u| {
-            let plate = inspect_3mf(&u.local_path)
-                .ok()
+            let plate = Some(u)
+                .filter(|u| self.in_upload_dir(u))
+                .and_then(|u| inspect_3mf(&u.local_path).ok())
                 .map(without_thumbnail_bytes)
                 .and_then(|m| m.plates.into_iter().find(|p| Some(p.index) == plate_index));
             json!({

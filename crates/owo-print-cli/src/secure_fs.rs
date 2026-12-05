@@ -14,7 +14,7 @@ pub(crate) fn euid() -> u32 {
 }
 
 /// `PermissionDenied` error naming `path` and why it was refused.
-fn denied(path: &Path, reason: &str) -> io::Error {
+pub(crate) fn denied(path: &Path, reason: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!("{}: {reason}", path.display()),

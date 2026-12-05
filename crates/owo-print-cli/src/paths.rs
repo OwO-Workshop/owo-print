@@ -108,6 +108,12 @@ impl Paths {
         self.support_dir().join("print").join("slices")
     }
 
+    /// Private `0700` dir of `0600` Micro-Approval Cards (`apr_*.json`).
+    #[must_use]
+    pub fn approvals_dir(&self) -> PathBuf {
+        self.support_dir().join("print").join("approvals")
+    }
+
     /// Private dir holding immutable copies of staged uploads.
     #[must_use]
     pub fn upload_dir(&self) -> PathBuf {

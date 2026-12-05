@@ -22,10 +22,10 @@ use std::time::{Duration, Instant};
 use owo_print_bambu::BambuLanBackend;
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
-    CredentialStore, FleetConfig, GcodeFilter, InMemoryApprovalQueue, LightMode,
-    MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId,
-    PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction,
-    StagedUpload, TempCaps, UploadTarget, system_unix_ms,
+    CredentialStore, FleetConfig, GcodeFilter, LightMode, MAX_APPROVAL_TTL_SECS,
+    MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId, PrinterModel, PrinterProfile,
+    PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps,
+    UploadTarget, system_unix_ms,
 };
 use owo_print_slicer::{
     MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, inspect_3mf,
@@ -35,6 +35,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::approval_store::FileApprovalQueue;
 use crate::catalog::{self, MAX_PATH_ARG_BYTES, MAX_SLICE_FILES};
 use crate::descriptor::SERVICE_NAME;
 use crate::ipc::{
@@ -132,12 +133,15 @@ pub struct PrintService {
 }
 
 impl PrintService {
-    /// Service with no backends, no slicer, a strict G-code filter, and the approval TTL and
-    /// snapshot cap from `fleet`.
+    /// Service with no backends, no slicer, a strict G-code filter, the persistent
+    /// `approvals_dir` card store, and the approval TTL and snapshot cap from `fleet`.
     #[must_use]
     pub fn new(fleet: FleetConfig, paths: &Paths) -> Self {
         Self {
-            approvals: Arc::new(InMemoryApprovalQueue::new(fleet.safety.approval_ttl_secs)),
+            approvals: Arc::new(FileApprovalQueue::new(
+                paths.approvals_dir(),
+                fleet.safety.approval_ttl_secs,
+            )),
             max_snapshot_bytes: usize::try_from(fleet.daemon.camera_frame_max_bytes)
                 .unwrap_or(usize::MAX),
             fleet,
