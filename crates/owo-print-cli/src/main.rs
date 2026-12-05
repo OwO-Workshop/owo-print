@@ -5,8 +5,8 @@ use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use owo_print_cli::daemon::with_configured_socket;
 use owo_print_cli::cad_cmd;
+use owo_print_cli::daemon::with_configured_socket;
 use owo_print_cli::ipc::RpcClient;
 use owo_print_cli::mcp::McpBridge;
 use owo_print_cli::paths::Paths;
