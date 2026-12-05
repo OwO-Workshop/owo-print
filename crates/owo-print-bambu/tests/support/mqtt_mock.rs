@@ -22,16 +22,17 @@ use tokio_rustls::TlsAcceptor;
 /// Bound on waiting for one broker event.
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// One packet the broker received from the client.
 #[derive(Debug, Clone)]
 pub enum BrokerEvent {
+    /// `CONNECT` with its credentials.
     Connect {
         username: Option<String>,
         password: Option<String>,
     },
-    Subscribe {
-        topic: String,
-        qos: u8,
-    },
+    /// `SUBSCRIBE` to one topic.
+    Subscribe { topic: String, qos: u8 },
+    /// `PUBLISH` from the client, such as a command or `pushall`.
     Publish {
         topic: String,
         qos: u8,
@@ -39,16 +40,25 @@ pub enum BrokerEvent {
     },
 }
 
+/// Loopback MQTT-over-TLS broker serving one connection at a time; aborted on drop.
 pub struct MockTlsMqttBroker {
+    /// Loopback address, already through `LanGuard::allow_loopback_for_tests`.
     pub addr: LanSocketAddr,
+    /// SHA-256 of the initial self-signed leaf, for pinning.
     pub cert_sha256_hex: String,
+    /// Acceptor for the next connection; swapped by [`Self::rotate_certificate`].
     acceptor: Arc<RwLock<TlsAcceptor>>,
+    /// Packets received, in order.
     events_rx: mpsc::Receiver<BrokerEvent>,
+    /// `(topic, payload)` reports to push to the connected client.
     outbound_tx: mpsc::Sender<(String, Vec<u8>)>,
+    /// Signals the broker to close the current connection.
     drop_tx: mpsc::Sender<()>,
+    /// Accept loop task.
     handle: tokio::task::JoinHandle<()>,
 }
 
+/// Fresh self-signed TLS acceptor and its leaf SHA-256; errors if the cert or config fails.
 pub fn generate_self_signed_acceptor() -> Result<(TlsAcceptor, String), PrintError> {
     let certified = rcgen::generate_simple_self_signed(vec!["bambulab-h2c.local".to_owned()])
         .map_err(|err| PrintError::ProtocolError(format!("rcgen failed: {err}")))?;
@@ -70,6 +80,7 @@ pub fn generate_self_signed_acceptor() -> Result<(TlsAcceptor, String), PrintErr
 }
 
 impl MockTlsMqttBroker {
+    /// Binds `127.0.0.1:0` and starts serving; errors when the cert or listener fails.
     pub async fn start() -> Result<Self, PrintError> {
         let (initial_acceptor, cert_sha256_hex) = generate_self_signed_acceptor()?;
         let acceptor = Arc::new(RwLock::new(initial_acceptor));
@@ -165,6 +176,8 @@ impl MockTlsMqttBroker {
         })
     }
 
+    /// Serves later connections with a new cert and returns its SHA-256; the live
+    /// connection keeps the old one.
     pub fn rotate_certificate(&self) -> Result<String, PrintError> {
         let (new_acceptor, new_sha256) = generate_self_signed_acceptor()?;
         let mut guard = self.acceptor.write().map_err(|_| {
@@ -174,6 +187,7 @@ impl MockTlsMqttBroker {
         Ok(new_sha256)
     }
 
+    /// Next received packet; errors after a 5 s wait or when the broker has stopped.
     pub async fn next_event(&mut self) -> Result<BrokerEvent, PrintError> {
         let maybe = timeout(TEST_TIMEOUT, self.events_rx.recv())
             .await
@@ -184,6 +198,7 @@ impl MockTlsMqttBroker {
             .ok_or_else(|| PrintError::ProtocolError("mock broker event channel closed".to_owned()))
     }
 
+    /// Queues a QoS 0 `PUBLISH` of `payload` on `topic` to the connected client.
     pub async fn publish_report(&self, topic: &str, payload: Vec<u8>) -> Result<(), PrintError> {
         self.outbound_tx
             .send((topic.to_owned(), payload))
@@ -193,6 +208,7 @@ impl MockTlsMqttBroker {
             })
     }
 
+    /// Closes the current connection, so the client must reconnect.
     pub async fn drop_active_connection(&self) -> Result<(), PrintError> {
         self.drop_tx
             .send(())
@@ -207,6 +223,7 @@ impl Drop for MockTlsMqttBroker {
     }
 }
 
+/// Reads one packet as `(type, flags, body)`, decoding the variable-length size.
 async fn read_mqtt_packet<S: AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<(u8, u8, Vec<u8>), std::io::Error> {
@@ -230,6 +247,7 @@ async fn read_mqtt_packet<S: AsyncRead + Unpin>(
     Ok((packet_type, flags, body))
 }
 
+/// Reads a length-prefixed UTF-8 string at `offset` and advances it; `None` if short or invalid.
 fn read_utf8_field(buf: &[u8], offset: &mut usize) -> Option<String> {
     let hi = *buf.get(*offset)?;
     let lo = *buf.get(*offset + 1)?;
@@ -240,6 +258,7 @@ fn read_utf8_field(buf: &[u8], offset: &mut usize) -> Option<String> {
     String::from_utf8(slice.to_vec()).ok()
 }
 
+/// `(username, password)` from a `CONNECT` body, skipping any will; `None` if malformed.
 fn parse_connect_credentials(body: &[u8]) -> Option<(Option<String>, Option<String>)> {
     let mut offset = 0usize;
     let _proto = read_utf8_field(body, &mut offset)?;
@@ -267,6 +286,7 @@ fn parse_connect_credentials(body: &[u8]) -> Option<(Option<String>, Option<Stri
     Some((username, password))
 }
 
+/// `(packet id, topic, qos)` of the first filter in a `SUBSCRIBE` body.
 fn parse_subscribe(body: &[u8]) -> Option<(u16, String, u8)> {
     let pid = u16::from_be_bytes([*body.first()?, *body.get(1)?]);
     let mut offset = 2usize;
@@ -275,6 +295,7 @@ fn parse_subscribe(body: &[u8]) -> Option<(u16, String, u8)> {
     Some((pid, topic, qos))
 }
 
+/// `(topic, payload, packet id)` of a `PUBLISH` body; the id is present only for `qos > 0`.
 fn parse_publish(body: &[u8], qos: u8) -> Option<(String, Vec<u8>, Option<u16>)> {
     let mut offset = 0usize;
     let topic = read_utf8_field(body, &mut offset)?;
@@ -289,6 +310,7 @@ fn parse_publish(body: &[u8], qos: u8) -> Option<(String, Vec<u8>, Option<u16>)>
     Some((topic, payload, pid))
 }
 
+/// Encodes a QoS 0 `PUBLISH` frame of `payload` on `topic`.
 fn encode_publish_qos0(topic: &str, payload: &[u8]) -> Vec<u8> {
     let topic_bytes = topic.as_bytes();
     let remaining_len = 2 + topic_bytes.len() + payload.len();

@@ -21,27 +21,41 @@ use tokio_rustls::TlsAcceptor;
 /// Access code the mock accepts on `PASS`.
 pub const TEST_ACCESS_CODE: &str = "87654321";
 
+/// How the mock answers `PASV`.
 #[derive(Clone)]
 pub enum MockPasvBehavior {
+    /// Opens a real loopback data listener and advertises it.
     Normal,
+    /// Advertises this address and opens nothing, to test the client's PASV firewall.
     SpoofedIp(Ipv4Addr, u16),
 }
 
+/// What the mock saw, shared with the test through [`MockFtpsServer::state`].
 #[derive(Default)]
 pub struct MockFtpsState {
+    /// Every control-channel line received, CRLF stripped, in order.
     pub commands: Vec<String>,
+    /// Path named by the last completed `STOR`.
     pub uploaded_path: Option<String>,
+    /// Bytes received by the last completed `STOR`.
     pub uploaded_bytes: Vec<u8>,
+    /// Data channels that resumed the control channel's TLS session and were served.
     pub resumed_data_handshakes: usize,
+    /// Data channels refused for a full handshake, as `require_ssl_reuse=YES` does.
     pub rejected_non_resumed: usize,
     /// Bytes served on the data channel for `NLST`.
     pub listing: Vec<u8>,
 }
 
+/// Loopback Implicit-FTPS server; its accept loop is aborted on drop.
 pub struct MockFtpsServer {
+    /// Loopback control address, already through `LanGuard::allow_loopback_for_tests`.
     pub addr: LanSocketAddr,
+    /// SHA-256 of the self-signed leaf, for pinning.
     pub cert_sha256_hex: String,
+    /// What the server saw so far.
     pub state: Arc<Mutex<MockFtpsState>>,
+    /// Accept loop task.
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -52,6 +66,11 @@ impl Drop for MockFtpsServer {
 }
 
 impl MockFtpsServer {
+    /// Binds `127.0.0.1:0` with a fresh self-signed cert and starts serving.
+    ///
+    /// `protocol_versions` pins the TLS versions (`None` for rustls defaults), `pasv_behavior`
+    /// picks the `PASV` reply, and `reject_pass` refuses every password. Errors when the cert,
+    /// TLS config or listener can't be built.
     pub async fn start(
         protocol_versions: Option<&'static [&'static SupportedProtocolVersion]>,
         pasv_behavior: MockPasvBehavior,

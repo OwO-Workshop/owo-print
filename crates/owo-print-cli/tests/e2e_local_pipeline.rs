@@ -42,9 +42,11 @@ use tokio::runtime::Runtime;
 
 /// `p1s-shelf` in the shared fleet: a P1S, so its camera is the `:6000` JPEG-over-TLS stream.
 const PRINTER: &str = "p1s-shelf";
+/// Serial of `p1s-shelf`; MQTT topics and the access-code lookup key on it.
 const SERIAL: &str = "01P00A123456789";
 /// Bed frame the camera mock serves; SOI and EOI markers around a few body bytes.
 const BED_JPEG: &[u8] = &[0xFF, 0xD8, 0x42, 0x42, 0x42, 0x42, 0xFF, 0xD9];
+/// Bound on waiting for the MQTT start to reach the broker.
 const WAIT: Duration = Duration::from_secs(10);
 
 /// Fake slicer CLI: writes a minimal sliced archive where the real one would.
@@ -182,6 +184,7 @@ fn ok_json(service: &PrintService, tool: &str, args: Value) -> BoxResult<Value> 
     Ok(serde_json::from_str(text)?)
 }
 
+/// The whole pipeline, with nothing reaching the printer until the human approves.
 #[test]
 fn slice_stage_approve_uploads_over_ftps_then_starts_over_mqtt() -> TestResult {
     // The service blocks on its own runtime, so the mocks get a separate one and every service
