@@ -34,7 +34,7 @@ pub trait PrinterBackend: Send + Sync {
     async fn send_command(&self, cmd: PrinterCommand) -> Result<(), PrintError>;
 
     /// Uploads exactly the bytes of `file`, an open `.gcode.3mf` (a plain `.gcode` on
-    /// Klipper) read from its current offset, to the printer with byte progress reporting.
+    /// Klipper) read whole from byte 0, to the printer with byte progress reporting.
     ///
     /// Takes a handle, not a path, so the caller can verify the bytes it hands over and no
     /// reopen can swap them.

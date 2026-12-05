@@ -27,8 +27,7 @@ use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
 use crate::ftps::validate::{
-    MAX_REMOTE_SEGMENT_LEN, open_and_validate_3mf_file, resolve_upload_paths,
-    validate_open_3mf_file,
+    MAX_REMOTE_SEGMENT_LEN, open_3mf_file, resolve_upload_paths, validate_open_3mf_file,
 };
 use crate::ftps::{
     BAMBU_FTPS_USERNAME, DEFAULT_PLATE_INDEX, FTPS_IO_TIMEOUT_SECS, FTPS_MAX_LIST_BYTES,
@@ -175,14 +174,10 @@ impl BambuFtpsUploader {
         plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
-        // PROG-064: validate remote target and open/validate local .3mf fd before any socket I/O.
-        resolve_upload_paths(&target)?;
         let path_owned = local_path.to_path_buf();
-        let std_file = tokio::task::spawn_blocking(move || {
-            open_and_validate_3mf_file(&path_owned, plate_index).map(|(file, _)| file)
-        })
-        .await
-        .map_err(|err| PrintError::ProtocolError(format!("3MF validation task failed: {err}")))??;
+        let std_file = tokio::task::spawn_blocking(move || open_3mf_file(&path_owned))
+            .await
+            .map_err(|err| PrintError::ProtocolError(format!("3MF open task failed: {err}")))??;
         self.upload_open_3mf(std_file, target, plate_index, on_progress)
             .await
     }
@@ -196,6 +191,7 @@ impl BambuFtpsUploader {
         plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
+        // PROG-064: validate remote target and the local .3mf fd before any socket I/O.
         let resolved = resolve_upload_paths(&target)?;
         let (std_file, validated_meta) =
             tokio::task::spawn_blocking(move || validate_open_3mf_file(file, plate_index))

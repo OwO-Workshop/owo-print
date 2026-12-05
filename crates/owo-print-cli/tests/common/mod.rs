@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use std::fs::{self, DirBuilder};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -115,8 +115,6 @@ pub struct SimBackend {
     pub hold_upload: AtomicBool,
     /// Runs once on the next `connect`, after approval's re-hash and before the upload.
     pub on_connect: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// SHA-256 of the bytes the last upload actually read.
-    pub uploaded_sha256: Mutex<Option<String>>,
 }
 
 impl SimBackend {
@@ -135,7 +133,6 @@ impl SimBackend {
             answers_pushall: AtomicBool::new(false),
             hold_upload: AtomicBool::new(false),
             on_connect: Mutex::new(None),
-            uploaded_sha256: Mutex::new(None),
         }
     }
 
@@ -201,20 +198,17 @@ impl PrinterBackend for SimBackend {
         while self.hold_upload.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        // Like the real backends: the whole file, from byte 0.
         let mut bytes = Vec::new();
+        file.rewind()?;
         file.read_to_end(&mut bytes)?;
-        let read: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        *self
-            .uploaded_sha256
-            .lock()
-            .map_err(|_| PrintError::ProtocolError("poisoned".to_owned()))? = Some(read.clone());
         let sha256_hex = if self.corrupt_upload.load(Ordering::SeqCst) {
             "f".repeat(64)
         } else {
-            read
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
         };
         Ok(UploadedProjectFile {
             remote_path: target.remote_filename.clone(),

@@ -8,7 +8,7 @@ mod common;
 
 use std::fs;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{BoxResult, FLEET_TOML, SimBackend, TestDir, TestResult, h2c_telemetry, write_file};
 use owo_print_cli::ipc::ToolCallResult;
@@ -151,20 +151,20 @@ fn a_frozen_gcode_edited_after_the_re_hash_still_uploads_only_the_approved_bytes
         .ok_or("no staged upload")?;
     // connect() runs after the re-hash and before the upload: edit the frozen copy in place.
     let frozen = upload.local_path.clone();
+    let tampered = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&tampered);
     *sim.on_connect.lock().map_err(|_| "poisoned")? = Some(Box::new(move || {
-        if let Err(err) = fs::write(&frozen, b"M104 S999\n") {
-            eprintln!("tamper failed: {err}");
-        }
+        flag.store(fs::write(&frozen, b"M104 S999\n").is_ok(), Ordering::SeqCst);
     }));
 
-    let resolved = service.resolve_approval(id.as_str(), ApprovalDecision::Approve, false);
-    let sent = sim.uploaded_sha256.lock().map_err(|_| "poisoned")?.clone();
-    assert_eq!(
-        sent.as_deref(),
-        Some(upload.sha256_hex.as_str()),
-        "the printer got other bytes than the approved ones ({resolved:?})"
+    // Dispatch fails unless the sim's digest of the bytes it was handed is the approved one.
+    let resolved = service.resolve_approval(id.as_str(), ApprovalDecision::Approve, false)?;
+    assert!(
+        tampered.load(Ordering::SeqCst),
+        "the frozen copy was edited"
     );
-    assert_eq!(resolved?["status"], "approved");
+    assert_eq!(resolved["status"], "approved");
+    assert_eq!(sim.uploads.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
@@ -211,6 +211,10 @@ fn a_card_without_a_staged_backend_kind_is_denied() -> TestResult {
         .err()
         .ok_or("a card with no staged backend kind was approved")?;
     assert!(err.contains("backend"), "{err}");
+    assert_eq!(
+        service.approvals.get(&id)?.map(|r| r.status),
+        Some(ApprovalStatus::Denied)
+    );
     assert_eq!(sim.mutations(), 0);
     Ok(())
 }

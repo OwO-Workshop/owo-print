@@ -207,17 +207,12 @@ pub fn validate_3mf_bytes(data: &[u8], plate_index: u32) -> Result<Validated3mfM
 
 /// Validates a local `.gcode.3mf` file on disk using bounded streaming reads (rejects symlinks and `..`).
 pub fn validate_3mf_file(path: &Path, plate_index: u32) -> Result<Validated3mfMeta, PrintError> {
-    let (_file, meta) = open_and_validate_3mf_file(path, plate_index)?;
-    Ok(meta)
+    validate_open_3mf_file(open_3mf_file(path)?, plate_index).map(|(_file, meta)| meta)
 }
 
-/// Opens a local non-symlink `.gcode.3mf` file once, validates its ZIP structure and required
-/// plate entry, and rewinds the validated file descriptor to byte 0 so callers can stream the
-/// exact checked descriptor without a path-swap TOCTOU window.
-pub(crate) fn open_and_validate_3mf_file(
-    path: &Path,
-    plate_index: u32,
-) -> Result<(File, Validated3mfMeta), PrintError> {
+/// Opens a local regular `.gcode.3mf` once, refusing an empty path, `..`, a symlink, or a
+/// file swapped between the `lstat` and the open.
+pub(crate) fn open_3mf_file(path: &Path) -> Result<File, PrintError> {
     if path.as_os_str().is_empty() {
         return Err(PrintError::ProtocolError(
             "local 3MF path must not be empty".to_owned(),
@@ -248,7 +243,7 @@ pub(crate) fn open_and_validate_3mf_file(
             "local 3MF file changed while opening (TOCTOU symlink guard)".to_owned(),
         ));
     }
-    validate_open_3mf_file(file, plate_index)
+    Ok(file)
 }
 
 /// Validates an already-open regular `.gcode.3mf` file's ZIP structure and plate entry, then
@@ -260,7 +255,7 @@ pub(crate) fn validate_open_3mf_file(
     let opened_meta = file.metadata()?;
     if !opened_meta.is_file() {
         return Err(PrintError::ProtocolError(
-            "local 3MF path must be a regular non-symlink file".to_owned(),
+            "local 3MF must be a regular file".to_owned(),
         ));
     }
     let meta = validate_3mf_reader(&mut file, opened_meta.len(), plate_index)?;
