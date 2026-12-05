@@ -677,7 +677,7 @@ fn live_telemetry_waits_for_the_first_report_within_the_connect_timeout() -> Tes
 }
 
 #[test]
-fn registry_builds_one_lazy_bambu_backend_per_bambu_lan_printer() -> TestResult {
+fn registry_builds_one_lazy_backend_per_printer_including_klipper() -> TestResult {
     let dir = TestDir::new()?;
     let toml = format!(
         "{}\n[printers.klipper-bench]\nserial = \"KLIP0001\"\nmodel = \"klipper\"\nbackend = \"klipper-moonraker\"\nlan_ip = \"192.168.1.60\"\n",
@@ -689,12 +689,25 @@ fn registry_builds_one_lazy_bambu_backend_per_bambu_lan_printer() -> TestResult 
     );
     let store = Arc::new(InMemoryCredentialStore::new());
     store.set_access_code("0948AB123456789", &AccessCode::parse(ACCESS_CODE_SENTINEL)?)?;
-    let skipped = service.register_bambu_backends(store);
+    let skipped = service.register_backends(store);
 
     let ids: Vec<&str> = service.backends.keys().map(PrinterId::as_str).collect();
-    assert_eq!(ids, ["h2c-desk", "p1s-shelf"]);
-    assert_eq!(skipped.len(), 1);
-    assert!(skipped[0].contains("klipper-bench"), "{skipped:?}");
+    assert_eq!(ids, ["h2c-desk", "klipper-bench", "p1s-shelf"]);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let klipper = service
+        .backends
+        .get(&PrinterId::parse("klipper-bench")?)
+        .ok_or("klipper backend registered")?;
+    // The Moonraker client validates the line itself (no socket); the old stub said NotImplemented.
+    let empty_line = PrinterCommand::SendGcodeLine {
+        gcode: String::new(),
+        allow_while_running: true,
+    };
+    let err = owo_print_cli::service::runtime()?
+        .block_on(klipper.send_command(empty_line))
+        .err()
+        .ok_or("empty G-code must fail")?;
+    assert!(err.to_string().contains("gcode_line"), "{err}");
 
     let listed = serde_json::to_string(&ok_json(
         &service.call("owo_print_list_printers", json!({})),

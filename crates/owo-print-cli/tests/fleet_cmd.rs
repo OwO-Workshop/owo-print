@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `owo-print fleet list|add|set-default|test`: atomic `0600` round-tripping writes, Access
-//! Codes kept to the credential store, strict LAN-only addressing, and the Klipper stub.
+//! Codes kept to the credential store, and strict LAN-only addressing.
 
 mod common;
 
@@ -300,21 +300,8 @@ fn invalid_or_insecure_existing_file_is_refused_without_echoing_it() -> TestResu
 }
 
 #[test]
-fn test_subcommand_fails_closed_for_klipper_and_for_a_missing_access_code() -> TestResult {
+fn test_subcommand_fails_closed_for_a_missing_access_code() -> TestResult {
     let fx = Fixture::new()?;
-    let mut klipper = ADD_H2C.to_vec();
-    klipper[1] = "klipper-bench";
-    klipper[3] = "192.168.1.60";
-    klipper[5] = "KLIP0001";
-    klipper[7] = "klipper";
-    klipper.extend(["--backend", "klipper-moonraker"]);
-    fx.run(&klipper)?;
-    let err = fx
-        .run(&["test", "klipper-bench"])
-        .err()
-        .ok_or("stub must fail")?;
-    assert!(err.contains("not implemented"), "{err}");
-
     fx.run(&ADD_H2C)?;
     let err = fx
         .run(&["test", "h2c-desk"])

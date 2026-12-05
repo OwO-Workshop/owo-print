@@ -55,7 +55,7 @@ fn run() -> Result<(), String> {
     }
     let mut service = PrintService::new(fleet, &paths);
     service.config_error = config_error;
-    for skipped in service.register_bambu_backends(Arc::new(MacOsKeychainStore::new())) {
+    for skipped in service.register_backends(Arc::new(MacOsKeychainStore::new())) {
         eprintln!("owo-printd: {skipped}");
     }
     match slicer_from_config(&service.fleet.slicer) {

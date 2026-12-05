@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Offline integration tests for the LAN-only Moonraker (Klipper) client against a loopback
+//! HTTPS mock: pinned and TOFU TLS, the optional `X-Api-Key`, telemetry polling and commands.
+
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use owo_print_bambu::{MOONRAKER_TLS_PORT, MoonrakerBackend, lan_crypto_provider, sha256_hex};
+use owo_print_core::{
+    AccessCode, CredentialStore, FleetConfig, GcodeState, InMemoryCredentialStore, LanGuard,
+    LanSocketAddr, PrintError, PrinterBackend, PrinterBackendKind, PrinterCommand, UploadTarget,
+};
+use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+
+const ACCOUNT: &str = "klipper-bench";
+const API_KEY: &str = "0123456789abcdef0123456789abcdef";
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One request the mock served: method, path, `X-Api-Key` (if any) and body.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    method: String,
+    path: String,
+    api_key: Option<String>,
+    body: Option<Value>,
+}
+
+/// Loopback HTTPS Moonraker: answers the objects query with `status` and anything else with
+/// `{"result":"ok"}`, recording every request.
+struct MockMoonraker {
+    addr: LanSocketAddr,
+    cert_sha256_hex: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    status: Arc<Mutex<Value>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MockMoonraker {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl MockMoonraker {
+    async fn start(status: Value) -> Result<Self, PrintError> {
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
+            .map_err(|err| PrintError::ProtocolError(format!("rcgen failed: {err}")))?;
+        let cert_der: CertificateDer<'static> = certified.cert.der().clone();
+        let cert_sha256_hex = sha256_hex(cert_der.as_ref());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let config = ServerConfig::builder_with_provider(lan_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|err| PrintError::ProtocolError(format!("tls versions: {err}")))?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .map_err(|err| PrintError::ProtocolError(format!("tls cert: {err}")))?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr =
+            LanGuard::allow_loopback_for_tests().validate_socket_addr(listener.local_addr()?)?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let status = Arc::new(Mutex::new(status));
+        let (seen_task, status_task) = (Arc::clone(&seen), Arc::clone(&status));
+        let handle = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, seen, status) = (
+                    acceptor.clone(),
+                    Arc::clone(&seen_task),
+                    Arc::clone(&status_task),
+                );
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let Some(req) = read_request(&mut tls).await else {
+                        return;
+                    };
+                    let result = if req.path.starts_with("/printer/objects/query") {
+                        let status = status.lock().map(|s| s.clone()).unwrap_or(Value::Null);
+                        json!({ "eventtime": 1.0, "status": status })
+                    } else {
+                        json!("ok")
+                    };
+                    if let Ok(mut guard) = seen.lock() {
+                        guard.push(req);
+                    }
+                    let body = json!({ "result": result }).to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(reply.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        Ok(Self {
+            addr,
+            cert_sha256_hex,
+            seen,
+            status,
+            handle,
+        })
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+/// Reads one `Content-Length`-framed request; `None` on any malformed input.
+async fn read_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<Seen> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = std::str::from_utf8(&buf[..end]).ok()?.to_owned();
+        let mut lines = head.split("\r\n");
+        let mut request_line = lines.next()?.split(' ');
+        let (method, path) = (
+            request_line.next()?.to_owned(),
+            request_line.next()?.to_owned(),
+        );
+        let mut api_key = None;
+        let mut length = 0usize;
+        for line in lines {
+            let (name, value) = line.split_once(':')?;
+            match name.trim().to_ascii_lowercase().as_str() {
+                "x-api-key" => api_key = Some(value.trim().to_owned()),
+                "content-length" => length = value.trim().parse().ok()?,
+                _ => {}
+            }
+        }
+        if buf.len() < end + 4 + length {
+            continue;
+        }
+        let raw = &buf[end + 4..end + 4 + length];
+        let body = if raw.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_slice(raw).ok()?)
+        };
+        return Some(Seen {
+            method,
+            path,
+            api_key,
+            body,
+        });
+    }
+}
+
+fn printing_status() -> Value {
+    json!({
+        "webhooks": { "state": "ready", "state_message": "Printer is ready" },
+        "print_stats": {
+            "state": "printing",
+            "filename": "benchy.gcode",
+            "info": { "current_layer": 12, "total_layer": 150 }
+        },
+        "virtual_sdcard": { "progress": 0.426 },
+        "heater_bed": { "temperature": 59.8, "target": 60.0 },
+        "extruder": { "temperature": 214.5, "target": 215.0 }
+    })
+}
+
+fn backend(
+    mock: &MockMoonraker,
+    pin: Option<&str>,
+    credentials: Arc<dyn CredentialStore>,
+) -> Result<MoonrakerBackend, PrintError> {
+    MoonrakerBackend::new(mock.addr, ACCOUNT.to_owned(), pin, credentials)
+}
+
+#[tokio::test]
+async fn connect_maps_pinned_telemetry_and_stamps_received_at() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(
+        &mock,
+        Some(&mock.cert_sha256_hex),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    timeout(TEST_TIMEOUT, client.connect())
+        .await
+        .map_err(|_| PrintError::ProtocolError("connect timed out".to_owned()))??;
+
+    let t = client
+        .telemetry_receiver()
+        .borrow()
+        .clone()
+        .ok_or_else(|| PrintError::ProtocolError("no telemetry after connect".to_owned()))?;
+    assert_eq!(t.gcode_state, GcodeState::Running);
+    assert_eq!(t.print_percent, Some(43));
+    assert_eq!((t.layer_num, t.total_layer_num), (Some(12), Some(150)));
+    assert_eq!(t.gcode_file.as_deref(), Some("benchy.gcode"));
+    assert_eq!(
+        (t.bed_temp_c, t.bed_target_temp_c),
+        (Some(59.8), Some(60.0))
+    );
+    assert_eq!(t.nozzles.len(), 1);
+    assert_eq!(t.nozzles[0].temp_c, 214.5);
+    assert_eq!(t.nozzles[0].target_temp_c, 215.0);
+    assert!(t.received_at.is_some() && t.received_at_unix_ms.is_some());
+    assert!(t.age().is_some_and(|age| age < Duration::from_secs(5)));
+
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "GET");
+    assert!(
+        seen[0].path.starts_with("/printer/objects/query?"),
+        "{seen:?}"
+    );
+    for object in [
+        "webhooks",
+        "print_stats",
+        "heater_bed",
+        "extruder",
+        "virtual_sdcard",
+    ] {
+        assert!(seen[0].path.contains(object), "{seen:?}");
+    }
+    assert_eq!(seen[0].api_key, None, "no key in the store, no header");
+
+    client.disconnect().await?;
+    assert!(client.telemetry_receiver().borrow().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn api_key_comes_only_from_the_credential_store() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let store = Arc::new(InMemoryCredentialStore::new());
+    store.set_access_code(ACCOUNT, &AccessCode::parse(API_KEY)?)?;
+    let client = backend(&mock, Some(&mock.cert_sha256_hex), store)?;
+    assert!(
+        !format!("{client:?}").contains(API_KEY),
+        "Debug must not leak the key"
+    );
+    client.connect().await?;
+    assert_eq!(mock.seen()[0].api_key.as_deref(), Some(API_KEY));
+    client.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pin_mismatch_fails_closed_before_any_request() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let store = Arc::new(InMemoryCredentialStore::new());
+    store.set_access_code(ACCOUNT, &AccessCode::parse(API_KEY)?)?;
+    let client = backend(&mock, Some(&"ab".repeat(32)), store)?;
+    let err = client.connect().await.err();
+    assert!(
+        matches!(err, Some(PrintError::TlsPinMismatch { .. })),
+        "{err:?}"
+    );
+    assert!(
+        mock.seen().is_empty(),
+        "no request (and no key) may cross a bad pin"
+    );
+    assert!(client.telemetry_receiver().borrow().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unpinned_profile_connects_via_tofu() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(&mock, None, Arc::new(InMemoryCredentialStore::new()))?;
+    client.send_command(PrinterCommand::PushAll).await?;
+    assert_eq!(mock.seen().len(), 1);
+    assert!(client.telemetry_receiver().borrow().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn commands_hit_moonraker_endpoints_and_unsupported_ones_fail_closed()
+-> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(
+        &mock,
+        Some(&mock.cert_sha256_hex),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    client.connect().await?;
+    for cmd in [
+        PrinterCommand::Pause,
+        PrinterCommand::Resume,
+        PrinterCommand::Stop,
+        PrinterCommand::SetBedTemp { target_c: 60 },
+        PrinterCommand::SetNozzleTemp {
+            extruder_index: 1,
+            target_c: 210,
+        },
+        PrinterCommand::SendGcodeLine {
+            gcode: "M117 hello\n".to_owned(),
+            allow_while_running: true,
+        },
+    ] {
+        client.send_command(cmd).await?;
+    }
+    let posts: Vec<(String, Option<Value>)> = mock
+        .seen()
+        .into_iter()
+        .filter(|s| s.method == "POST")
+        .map(|s| (s.path, s.body))
+        .collect();
+    let script = |s: &str| Some(json!({ "script": s }));
+    assert_eq!(
+        posts,
+        [
+            ("/printer/print/pause".to_owned(), None),
+            ("/printer/print/resume".to_owned(), None),
+            ("/printer/print/cancel".to_owned(), None),
+            (
+                "/printer/gcode/script".to_owned(),
+                script("SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=60")
+            ),
+            (
+                "/printer/gcode/script".to_owned(),
+                script("SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=210")
+            ),
+            ("/printer/gcode/script".to_owned(), script("M117 hello")),
+        ]
+    );
+
+    let before = mock.seen().len();
+    // Running printer: a G-code line without allow_while_running is refused, as on Bambu.
+    let refused = [
+        PrinterCommand::SendGcodeLine {
+            gcode: "G28".to_owned(),
+            allow_while_running: false,
+        },
+        PrinterCommand::SendGcodeLine {
+            gcode: "M117 a\nG28".to_owned(),
+            allow_while_running: true,
+        },
+        PrinterCommand::SendGcodeLine {
+            gcode: "  ".to_owned(),
+            allow_while_running: true,
+        },
+    ];
+    for cmd in refused {
+        assert!(client.send_command(cmd).await.is_err());
+    }
+    let not_impl = |r: Result<(), PrintError>| matches!(r, Err(PrintError::NotImplemented(_)));
+    assert!(not_impl(
+        client
+            .send_command(PrinterCommand::SetChamberTemp { target_c: 40 })
+            .await
+    ));
+    assert!(not_impl(
+        client
+            .upload_3mf(
+                std::path::Path::new("benchy.gcode.3mf"),
+                UploadTarget {
+                    remote_filename: "benchy.gcode.3mf".to_owned(),
+                    remote_dir: None,
+                },
+                Box::new(|_, _| {}),
+            )
+            .await
+            .map(|_| ())
+    ));
+    assert!(not_impl(client.start_camera_stream().await.map(|_| ())));
+    assert_eq!(mock.seen().len(), before, "refused commands send nothing");
+    client.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_all_refreshes_telemetry_and_klippy_shutdown_reads_failed() -> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(
+        &mock,
+        Some(&mock.cert_sha256_hex),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    client.connect().await?;
+    if let Ok(mut status) = mock.status.lock() {
+        *status =
+            json!({ "webhooks": { "state": "shutdown" }, "print_stats": { "state": "printing" } });
+    }
+    client.send_command(PrinterCommand::PushAll).await?;
+    let state = client
+        .telemetry_receiver()
+        .borrow()
+        .as_ref()
+        .map(|t| t.gcode_state.clone());
+    assert_eq!(state, Some(GcodeState::Failed));
+    client.disconnect().await?;
+    Ok(())
+}
+
+#[test]
+fn from_profile_uses_the_tls_port_and_refuses_other_backends() -> Result<(), PrintError> {
+    let fleet = FleetConfig::from_toml(
+        "schema_version = 1\n[printers.klipper-bench]\nlan_ip = \"192.168.1.60\"\nserial = \"KLIP0001\"\nmodel = \"klipper\"\nbackend = \"klipper-moonraker\"\n",
+    )?;
+    let mut profile = fleet
+        .printers
+        .into_iter()
+        .next()
+        .ok_or_else(|| PrintError::ConfigError("no printer parsed".to_owned()))?;
+    let client =
+        MoonrakerBackend::from_profile(&profile, Arc::new(InMemoryCredentialStore::new()))?;
+    assert!(
+        format!("{client:?}").contains(&format!("192.168.1.60:{MOONRAKER_TLS_PORT}")),
+        "{client:?}"
+    );
+    profile.backend = PrinterBackendKind::BambuLan;
+    assert!(matches!(
+        MoonrakerBackend::from_profile(&profile, Arc::new(InMemoryCredentialStore::new())),
+        Err(PrintError::ConfigError(_))
+    ));
+    Ok(())
+}
