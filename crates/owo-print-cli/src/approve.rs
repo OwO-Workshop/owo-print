@@ -10,6 +10,7 @@ use std::fs;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalRecord, ApprovalStatus, CAMERA_UNAVAILABLE_BANNER,
@@ -63,7 +64,8 @@ impl PrintService {
     /// staged `.3mf` holds the card store's lock, so other card calls wait for it. A start or
     /// resume card also holds the `queue.json` lock until it is resolved, and is refused (left
     /// pending) while the plate gate forbids it; an approved start takes the plate under that
-    /// lock before dispatch (`PrintQueue::take_for_start`).
+    /// lock before dispatch (`PrintQueue::take_for_start`) and marks the printer in flight, so
+    /// no plate-clear card is staged until the printer reports the start.
     pub fn resolve_approval(
         &self,
         id: &str,
@@ -130,24 +132,45 @@ impl PrintService {
             .commands
             .iter()
             .any(|c| matches!(c, PrinterCommand::StartProjectFile(_)));
+        let printer = &record.action.printer_id;
         // An approved start takes the plate under check_plate's queue lock before anything is
-        // sent, so the queue can't offer its next job onto it; a failed dispatch leaves the
-        // plate locked, as a queue start does.
+        // sent, so the queue can't offer its next job onto it, and marks the printer in flight
+        // under that same lock, so no plate-clear card can be staged until the printer reports
+        // the start. A failed dispatch leaves the plate locked, as a queue start does.
         let took = match &plate_lock {
             Some(lock) if approved && starts => lock
-                .update(|q| q.take_for_start(&record.action.printer_id, id.as_str()))
-                .map_err(|err| format!("plate not taken, nothing sent: {err}")),
-            _ => Ok(()),
+                .update(|q| q.take_for_start(printer, id.as_str()))
+                .map_err(|err| format!("plate not taken, nothing sent: {err}"))
+                .map(|()| {
+                    self.in_flight().insert(printer.clone(), None);
+                    true
+                }),
+            _ => Ok(false),
         };
         drop(plate_lock);
         let dispatched = if approved {
             // A plate-clear card unlocks the queue's plate gate and sends nothing to the printer.
-            let result = took.and_then(|()| {
-                if record.action.tool == PLATE_CLEAR_TOOL {
+            let result = took.and_then(|took| {
+                let sent = if record.action.tool == PLATE_CLEAR_TOOL {
                     self.clear_plate(&record)
                 } else {
                     self.dispatch_approved(&record)
+                };
+                if !took {
+                    return sent;
                 }
+                if sent.is_ok() {
+                    self.in_flight()
+                        .insert(printer.clone(), Some(Instant::now()));
+                } else {
+                    self.in_flight().remove(printer);
+                }
+                sent.map_err(|err| {
+                    format!(
+                        "{err}; the plate stays locked: once it is clear, stage \
+                         {PLATE_CLEAR_TOOL} and approve it"
+                    )
+                })
             });
             let outcome = match &result {
                 Ok(done) => done.clone(),

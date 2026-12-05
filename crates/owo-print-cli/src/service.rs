@@ -16,7 +16,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use owo_print_bambu::{BambuLanBackend, MoonrakerBackend};
@@ -135,6 +135,12 @@ pub struct PrintService {
     slice_lock: Mutex<()>,
     /// Held while an approved card dispatches, so dispatches never interleave.
     pub(crate) dispatch_lock: Mutex<()>,
+    /// Printers an approved start took the plate on: `None` while dispatching, then when the
+    /// dispatch succeeded, until the plate watch sees the plate change. No plate-clear card is
+    /// staged for them meanwhile ([`crate::queue_tools::START_REPORT_GRACE`]). Inserted under
+    /// the `queue.json` lock; in-process only, so approval and staging must both run in
+    /// `owo-printd`.
+    starts_in_flight: Mutex<BTreeMap<PrinterId, Option<Instant>>>,
     /// Process start, for `health` uptime.
     started: Instant,
 }
@@ -165,6 +171,7 @@ impl PrintService {
             queue_file: paths.queue_file(),
             slice_lock: Mutex::new(()),
             dispatch_lock: Mutex::new(()),
+            starts_in_flight: Mutex::new(BTreeMap::new()),
             started: Instant::now(),
         }
     }
@@ -380,6 +387,14 @@ impl PrintService {
             .map_err(|_| "last-use lock poisoned".to_owned())?
             .insert(id.clone(), Instant::now());
         Ok(())
+    }
+
+    /// [`Self::starts_in_flight`]. A poisoned lock still yields the map: an error here would
+    /// strand a printer in it or let a plate-clear through.
+    pub(crate) fn in_flight(&self) -> MutexGuard<'_, BTreeMap<PrinterId, Option<Instant>>> {
+        self.starts_in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Connects the printer if needed and returns its telemetry, waiting for the first report.
