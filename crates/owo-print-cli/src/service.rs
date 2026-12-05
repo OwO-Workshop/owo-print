@@ -1096,8 +1096,11 @@ fn klipper_start(
 /// Reads `M104`/`M109` (nozzle), `M140`/`M190` (bed) `S`/`R` values, `SET_HEATER_TEMPERATURE`
 /// targets (any heater other than `extruder*` or `heater_bed` is held to the chamber cap), and
 /// the usual `BED`/`EXTRUDER`/`HOTEND`/`NOZZLE` (`_TEMP`) parameters of a `PRINT_START` /
-/// `START_PRINT` macro call. Comments after `;` are ignored. Fails on an over-cap or non-numeric target, or a read
-/// error. Targets set inside printer-side macros are Klipper's own `max_temp` to enforce.
+/// `START_PRINT` macro call. Comments after `;` are ignored. Returns `(nozzle, bed)` in whole
+/// degrees, 0 when unset.
+///
+/// Fails on an over-cap or non-numeric target, a `TARGET` for any other heater above the chamber cap, or a read error.
+/// Targets set inside printer-side macros are Klipper's own `max_temp` to enforce.
 fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), String> {
     let file = fs::File::open(path).map_err(|err| format!("staged .gcode unreadable: {err}"))?;
     let (mut nozzle, mut bed) = (0u16, 0u16);
