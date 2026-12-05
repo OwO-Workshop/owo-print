@@ -108,7 +108,8 @@ pub struct SimBackend {
     pub connects: AtomicUsize,
     /// `disconnect` calls seen.
     pub disconnects: AtomicUsize,
-    /// Answer `PushAll` with a freshly stamped report, like a live printer; else stay silent.
+    /// Restamp the current telemetry on `PushAll`, like a live printer's reply; else stay
+    /// silent. Unset telemetry stays unset either way.
     pub answers_pushall: AtomicBool,
 }
 

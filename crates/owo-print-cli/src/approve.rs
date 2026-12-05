@@ -50,8 +50,11 @@ impl PrintService {
     /// Human UI transport only. Every staging invariant is re-checked under the queue lock
     /// before the card turns approved, and the card is single-use. Returns the updated card.
     ///
-    /// Errors, leaving the card pending, on a malformed id, a missing backend, or a missing
-    /// manual plate check. Errors, closing the card, on expiry, replay, a failed re-check
+    /// A card that needs fresh telemetry first reconnects an idle-disconnected printer, or
+    /// sends a stale one `pushall` and waits up to `[daemon].connect_timeout_ms` for a reply.
+    ///
+    /// Errors, leaving the card pending, on a malformed id, a missing backend, a printer that
+    /// fails to reconnect, or a missing manual plate check. Errors, closing the card, on expiry, replay, a failed re-check
     /// (denied) or a failed dispatch (approved, `outcome` says why). A closed card's frozen
     /// upload copy is deleted.
     ///

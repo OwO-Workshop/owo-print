@@ -515,8 +515,10 @@ pub struct PrinterTelemetry {
     pub received_at_unix_ms: Option<u64>,
 }
 
-/// Oldest telemetry an approval may act on. An idle printer can stay quiet longer, so approve
-/// first asks it for a full report (`pushall`) and denies only if none arrives.
+/// Oldest telemetry an approval may act on. A connected Bambu printer reports about every
+/// second while busy, so 30 s leaves headroom without acting on a dead session's state. An idle
+/// printer can stay quiet longer, so approve first asks it for a full report (`pushall`) and
+/// denies only if none arrives.
 pub const MAX_TELEMETRY_AGE: Duration = Duration::from_secs(30);
 
 impl PrinterTelemetry {
