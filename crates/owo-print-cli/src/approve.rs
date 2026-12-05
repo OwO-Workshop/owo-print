@@ -6,11 +6,9 @@
 //! Only the human `owo ui print` transport (PRINT-08 #1) may call these methods. They are
 //! deliberately absent from `ServiceHandler` and the MCP catalog, so no agent can approve.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::net::IpAddr;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
 use std::sync::Arc;
 
 use owo_print_core::{
@@ -19,10 +17,9 @@ use owo_print_core::{
 };
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::service::{
-    BACKEND_NOT_CONNECTED, PrintService, hex, utc_rfc3339, without_thumbnail_bytes,
+    BACKEND_NOT_CONNECTED, PrintService, copy_hashed, utc_rfc3339, without_thumbnail_bytes,
 };
 
 impl PrintService {
@@ -49,6 +46,10 @@ impl PrintService {
     /// Human UI transport only. Every staging invariant is re-checked under the queue lock
     /// before the card turns approved, and the card is single-use. Returns the updated card;
     /// errors when the decision is refused or dispatch fails (the card's `outcome` says why).
+    ///
+    /// Blocking: it runs its own Tokio runtime for dispatch, so call it from a plain thread or
+    /// `spawn_blocking`; called inside a runtime it errors instead of panicking. Hashing the
+    /// staged `.3mf` holds the queue lock, so other queue calls wait for it.
     pub fn resolve_approval(
         &self,
         id: &str,
@@ -56,6 +57,22 @@ impl PrintService {
         manual_plate_checked: bool,
     ) -> Result<Value, String> {
         let id = ApprovalId::parse(id).map_err(|err| err.to_string())?;
+        if decision == ApprovalDecision::Approve {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return Err("resolve_approval blocks; call it outside an async runtime".to_owned());
+            }
+            // Checked before resolving so a missing backend leaves the card pending for a retry.
+            let printer_id = self
+                .approvals
+                .get(&id)
+                .map_err(|err| err.to_string())?
+                .map(|r| r.action.printer_id);
+            if let Some(printer_id) = printer_id
+                && !self.backends.contains_key(&printer_id)
+            {
+                return Err(BACKEND_NOT_CONNECTED.to_owned());
+            }
+        }
         let revalidate =
             |record: &ApprovalRecord| self.revalidate(record).map_err(PrintError::SafetyRejected);
         let resolved = self
@@ -74,9 +91,11 @@ impl PrintService {
                 Ok(done) => done.clone(),
                 Err(err) => format!("dispatch failed: {err}"),
             };
-            self.approvals
-                .record_outcome(&id, outcome)
-                .map_err(|err| err.to_string())?;
+            // The printer already acted, so a lost outcome is logged rather than reported as a
+            // failure the human might "retry".
+            if let Err(err) = self.approvals.record_outcome(&id, outcome) {
+                eprintln!("owo-printd: could not record outcome for {id}: {err}");
+            }
             result.map(|_| ())
         } else {
             Ok(())
@@ -105,6 +124,26 @@ impl PrintService {
             profile.model,
             PrinterModel::H2C | PrinterModel::H2D
         ));
+        let gcode: Vec<String> = action
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                PrinterCommand::SendGcodeLine { gcode, .. } => Some(gcode.clone()),
+                _ => None,
+            })
+            .collect();
+        if !gcode.is_empty() {
+            let normalized = self
+                .gcode_filter
+                .validate_lines(&gcode, &caps)
+                .map_err(|err| err.to_string())?;
+            if normalized != gcode {
+                return Err("G-code differs from what staging produced".to_owned());
+            }
+        }
+        if action.commands.is_empty() {
+            return Err("card has no commands".to_owned());
+        }
         let mut starts = 0;
         for cmd in &action.commands {
             match cmd {
@@ -127,16 +166,10 @@ impl PrintService {
                         .map_err(|err| err.to_string())?;
                 }
                 PrinterCommand::SendGcodeLine {
-                    gcode,
-                    allow_while_running,
+                    allow_while_running: true,
+                    ..
                 } => {
-                    let normalized = self
-                        .gcode_filter
-                        .validate_lines(std::slice::from_ref(gcode), &caps)
-                        .map_err(|err| err.to_string())?;
-                    if *allow_while_running || normalized.first() != Some(gcode) {
-                        return Err("G-code line differs from what staging produced".to_owned());
-                    }
+                    return Err("G-code may not run during an active print".to_owned());
                 }
                 PrinterCommand::SetLight { node, .. } if node != "chamber_light" => {
                     return Err(format!("light node '{node}' is not allowed"));
@@ -150,9 +183,10 @@ impl PrintService {
                     if upload.target.remote_filename != req.file {
                         return Err("print start names a different file than the upload".into());
                     }
-                    if let (Some(mapping), Some(t)) =
-                        (&req.ams_mapping, self.latest_telemetry(&profile.id))
-                    {
+                    if let Some(mapping) = &req.ams_mapping {
+                        let t = self
+                            .latest_telemetry(&profile.id)
+                            .ok_or("no live AMS telemetry to check the slot mapping against")?;
                         mapping
                             .validate(&t.ams_units, t.vt_tray.is_some())
                             .map_err(|err| err.to_string())?;
@@ -162,6 +196,7 @@ impl PrintService {
                     return Err("push_all is never staged for approval".to_owned());
                 }
                 PrinterCommand::SetLight { .. }
+                | PrinterCommand::SendGcodeLine { .. }
                 | PrinterCommand::Pause
                 | PrinterCommand::Resume
                 | PrinterCommand::Stop
@@ -181,8 +216,9 @@ impl PrintService {
         if !in_upload_dir {
             return Err("staged upload is outside the private uploads dir".to_owned());
         }
-        let (sha256_hex, size_bytes) = hash_nofollow(&upload.local_path, MAX_ARCHIVE_FILE_BYTES)
-            .map_err(|err| format!("staged upload unreadable: {err}"))?;
+        let (sha256_hex, size_bytes) =
+            copy_hashed(&upload.local_path, &mut io::sink(), MAX_ARCHIVE_FILE_BYTES)
+                .map_err(|err| format!("staged upload unreadable: {err}"))?;
         if sha256_hex != upload.sha256_hex || size_bytes != upload.size_bytes {
             return Err(
                 "staged .3mf changed since staging (sha256 mismatch); print refused".to_owned(),
@@ -199,6 +235,12 @@ impl PrintService {
                 .ok_or_else(|| BACKEND_NOT_CONNECTED.to_owned())?,
         );
         let action = record.action.clone();
+        // One dispatch at a time, so two approved uploads of the same file name can't
+        // interleave between one card's upload and its start.
+        let _one_dispatch = self
+            .dispatch_lock
+            .lock()
+            .map_err(|_| "dispatch lock poisoned".to_owned())?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -220,11 +262,12 @@ impl PrintService {
                     );
                 }
             }
-            for cmd in &action.commands {
+            let total = action.commands.len();
+            for (sent, cmd) in action.commands.iter().enumerate() {
                 backend
                     .send_command(cmd.clone())
                     .await
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| format!("{err} (sent {sent} of {total} commands)"))?;
             }
             Ok(format!(
                 "dispatched {} command(s) to {}",
@@ -278,7 +321,11 @@ impl PrintService {
             "status": record.status,
             "tool": action.tool,
             "summary": action.summary,
-            "danger": action.danger,
+            "danger": action.danger
+                || action.commands.iter().any(|c| matches!(
+                    c,
+                    PrinterCommand::Stop | PrinterCommand::SendGcodeLine { .. }
+                )),
             "printer": profile.map(|p| json!({
                 "id": p.id,
                 "name": p.name,
@@ -302,6 +349,8 @@ impl PrintService {
                     "sha256": s.sha256_hex,
                     "captured_at": utc_rfc3339(s.captured_at_unix_ms),
                     "captured_at_secs": s.captured_at_unix_ms / 1000,
+                    "width": s.width,
+                    "height": s.height,
                 })),
             },
             "upload": upload,
@@ -315,30 +364,4 @@ impl PrintService {
             "can_agent_self_approve": false,
         })
     }
-}
-
-/// SHA-256 and size of at most `max_bytes` of `path`, opened `O_NOFOLLOW`.
-///
-/// Fails if `path` is a symlink, not a regular file, or larger than `max_bytes`.
-fn hash_nofollow(path: &Path, max_bytes: u64) -> io::Result<(String, u64)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    let mut reader = file.take(max_bytes + 1);
-    let mut hasher = Sha256::new();
-    let size = io::copy(&mut reader, &mut hasher)?;
-    if size > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "file too large",
-        ));
-    }
-    Ok((hex(&hasher.finalize()), size))
 }

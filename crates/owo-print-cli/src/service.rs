@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
     DEFAULT_APPROVAL_TTL_SECS, FleetConfig, GcodeFilter, InMemoryApprovalQueue, LightMode,
-    MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId, PrinterModel, PrinterProfile,
-    PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps,
-    UploadTarget, system_unix_ms,
+    MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId,
+    PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction,
+    StagedUpload, TempCaps, UploadTarget, system_unix_ms,
 };
 use owo_print_slicer::{
     MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, inspect_3mf,
@@ -51,6 +51,9 @@ pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Snapshots older than this are pruned before a new one is written.
 pub const SNAPSHOT_RETENTION: Duration = Duration::from_secs(600);
+
+/// Staged upload copies older than this belong to expired cards and are pruned.
+const UPLOAD_RETENTION: Duration = Duration::from_secs(MAX_APPROVAL_TTL_SECS + 60);
 
 /// How long a snapshot waits for the first camera frame before failing the tool call.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -114,6 +117,8 @@ pub struct PrintService {
     pub max_snapshot_bytes: usize,
     /// Held for the length of a slice so only one slicer process runs at a time.
     slice_lock: Mutex<()>,
+    /// Held while an approved card dispatches, so dispatches never interleave.
+    pub(crate) dispatch_lock: Mutex<()>,
     /// Process start, for `health` uptime.
     started: Instant,
 }
@@ -135,6 +140,7 @@ impl PrintService {
             upload_dir: paths.upload_dir(),
             max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             slice_lock: Mutex::new(()),
+            dispatch_lock: Mutex::new(()),
             started: Instant::now(),
         }
     }
@@ -420,6 +426,8 @@ impl PrintService {
                 path,
                 sha256_hex,
                 captured_at_unix_ms,
+                width: frame.width,
+                height: frame.height,
             },
             meta,
         ))
@@ -528,10 +536,22 @@ impl PrintService {
     /// upload dir, hashing as it goes, so later edits to `source` cannot change what prints.
     fn copy_for_upload(&self, source: &Path, file_name: &str) -> Result<StagedUpload, String> {
         ensure_private_dir(&self.upload_dir).map_err(|err| err.to_string())?;
+        // Older copies belong to cards past the longest TTL that nobody resolved.
+        prune_older_than(&self.upload_dir, UPLOAD_RETENTION);
         let dest = self
             .upload_dir
             .join(format!("{}-{file_name}", unique_stem()));
-        let copied = copy_hashed(source, &dest, MAX_ARCHIVE_FILE_BYTES);
+        let copied = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&dest)
+            .and_then(|mut out| {
+                let done = copy_hashed(source, &mut out, MAX_ARCHIVE_FILE_BYTES)?;
+                out.sync_all()?;
+                Ok(done)
+            });
         let (sha256_hex, size_bytes) = match copied {
             Ok(done) => done,
             Err(err) => {
@@ -795,16 +815,20 @@ fn unique_stem() -> String {
 }
 
 /// Lowercase hex encoding.
-pub(crate) fn hex(bytes: &[u8]) -> String {
+fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Copies at most `max_bytes` from `source` (`O_NOFOLLOW`) into a new `0600` `dest`,
-/// returning `(sha256 hex, size)`.
+/// Copies at most `max_bytes` from `source` (`O_NOFOLLOW`) into `out`, returning
+/// `(sha256 hex, size)`; pass `io::sink()` to only hash.
 ///
-/// Fails if `source` is a symlink or not a regular file, `dest` exists, or the file is larger
-/// than `max_bytes`; a partial `dest` is left for the caller to remove.
-fn copy_hashed(source: &Path, dest: &Path, max_bytes: u64) -> io::Result<(String, u64)> {
+/// Fails if `source` is a symlink or not a regular file, or the file is larger than
+/// `max_bytes`; partial output is left for the caller to remove.
+pub(crate) fn copy_hashed(
+    source: &Path,
+    out: &mut impl Write,
+    max_bytes: u64,
+) -> io::Result<(String, u64)> {
     let src = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -815,12 +839,6 @@ fn copy_hashed(source: &Path, dest: &Path, max_bytes: u64) -> io::Result<(String
             "not a regular file",
         ));
     }
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dest)?;
     let mut reader = src.take(max_bytes + 1);
     let mut hasher = Sha256::new();
     let mut size = 0u64;
@@ -841,7 +859,6 @@ fn copy_hashed(source: &Path, dest: &Path, max_bytes: u64) -> io::Result<(String
             "file too large",
         ));
     }
-    out.sync_all()?;
     Ok((hex(&hasher.finalize()), size))
 }
 

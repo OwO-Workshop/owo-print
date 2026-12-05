@@ -10,8 +10,9 @@ use std::sync::atomic::AtomicUsize;
 use owo_print_core::{
     APPROVAL_ID_PREFIX, ApprovalDecision, ApprovalId, ApprovalQueue, ApprovalRecord,
     ApprovalStatus, CameraSnapshotRef, DEFAULT_APPROVAL_TTL_SECS, GcodeFilter,
-    InMemoryApprovalQueue, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES, MAX_PENDING_APPROVALS,
-    PrintError, PrinterCommand, PrinterId, PrinterModel, StagedAction, TempCaps,
+    InMemoryApprovalQueue, MAX_APPROVAL_RECORDS, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES,
+    MAX_PENDING_APPROVALS, PrintError, PrinterCommand, PrinterId, PrinterModel, StagedAction,
+    TempCaps,
 };
 
 /// Owns `raw` as the `Vec<String>` the G-code filter takes.
@@ -510,6 +511,8 @@ fn camera_status_reflects_snapshot_and_requirement() -> Result<(), PrintError> {
         path: "/x.jpg".into(),
         sha256_hex: "0".repeat(64),
         captured_at_unix_ms: 1,
+        width: None,
+        height: None,
     });
     assert_eq!(action.camera_status(), "fresh");
     assert!(!action.needs_manual_plate_check());
@@ -604,5 +607,25 @@ fn approval_decision_serializes_snake_case() -> Result<(), serde_json::Error> {
         serde_json::from_str::<ApprovalDecision>("\"deny\"")?,
         ApprovalDecision::Deny
     );
+    Ok(())
+}
+
+#[test]
+fn eviction_keeps_an_approved_card_that_is_still_dispatching() -> Result<(), PrintError> {
+    let (queue, _now) = clocked_queue();
+    let calls = AtomicUsize::new(0);
+    let dispatching = queue.stage(sample_action()?)?.id;
+    queue.resolve(
+        &dispatching,
+        ApprovalDecision::Approve,
+        false,
+        &passing(&calls),
+    )?;
+    for _ in 1..MAX_APPROVAL_RECORDS {
+        let id = queue.stage(sample_action()?)?.id;
+        queue.resolve(&id, ApprovalDecision::Deny, false, &passing(&calls))?;
+    }
+    queue.stage(sample_action()?)?;
+    queue.record_outcome(&dispatching, "dispatched".to_owned())?;
     Ok(())
 }

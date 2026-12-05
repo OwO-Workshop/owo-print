@@ -116,6 +116,10 @@ pub struct CameraSnapshotRef {
     pub sha256_hex: String,
     /// Capture time, so the card can show how stale the frame is.
     pub captured_at_unix_ms: u64,
+    /// Frame width in pixels, when the camera reports it.
+    pub width: Option<u32>,
+    /// Frame height in pixels, when the camera reports it.
+    pub height: Option<u32>,
 }
 
 /// Immutable copy of a validated `.gcode.3mf` to upload over FTPS once approved.
@@ -336,8 +340,11 @@ impl ApprovalQueue for InMemoryApprovalQueue {
             )));
         }
         if records.len() >= MAX_APPROVAL_RECORDS {
-            records
-                .retain(|_, r| r.status == ApprovalStatus::Pending && now < r.expires_at_unix_ms);
+            // Keep live cards and approved cards still dispatching (no outcome yet).
+            records.retain(|_, r| {
+                (r.status == ApprovalStatus::Pending && now < r.expires_at_unix_ms)
+                    || (r.status == ApprovalStatus::Approved && r.outcome.is_none())
+            });
         }
         if records.len() >= MAX_APPROVAL_RECORDS {
             return Err(PrintError::SafetyRejected(format!(
@@ -388,8 +395,9 @@ impl ApprovalQueue for InMemoryApprovalQueue {
         manual_plate_checked: bool,
         revalidate: Revalidate<'_>,
     ) -> Result<ApprovalRecord, PrintError> {
-        let now = (self.clock)();
         let mut records = self.lock()?;
+        // Read after locking, so a resolve that waited on another can't approve a lapsed card.
+        let now = (self.clock)();
         let record = records
             .get_mut(id)
             .ok_or_else(|| PrintError::SafetyRejected(format!("unknown approval_id '{id}'")))?;

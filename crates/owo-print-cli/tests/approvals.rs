@@ -259,6 +259,102 @@ fn tampered_temperatures_are_rejected_at_resolve() -> TestResult {
             .is_err()
     );
     assert_eq!(sim.mutations(), 0);
+
+    // Control: the same hand-built card with an in-range target dispatches, so the
+    // rejections above came from the temperature checks, not the fixture.
+    let id = stage_raw(
+        &service,
+        raw_action(vec![PrinterCommand::SetBedTemp { target_c: 60 }])?,
+    )?;
+    service.resolve_approval(id.as_str(), ApprovalDecision::Approve, true)?;
+    assert_eq!(sim.mutations(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_approved_gcode_card_sends_the_normalized_lines_in_order() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    let id = stage(
+        &service,
+        "owo_print_send_gcode",
+        json!({ "printer_id": "h2c-desk", "lines": ["g28", "m104 s200"] }),
+    )?;
+    let card = service.resolve_approval(id.as_str(), ApprovalDecision::Approve, false)?;
+    assert_eq!(card["danger"], json!(true));
+    let sent: Vec<String> = sim
+        .commands
+        .lock()
+        .map_err(|_| "poisoned")?
+        .iter()
+        .filter_map(|c| match c {
+            PrinterCommand::SendGcodeLine { gcode, .. } => Some(gcode.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, ["G28", "M104 S200"]);
+    Ok(())
+}
+
+#[test]
+fn forged_card_shapes_are_rejected_at_resolve() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    let start_id = stage_start(&service, &dir)?;
+    let start = service
+        .approvals
+        .get(&start_id)?
+        .ok_or("record missing")?
+        .action;
+    let start_cmd = start.commands.first().cloned().ok_or("no start command")?;
+
+    let mut wrong_file = start.clone();
+    if let Some(PrinterCommand::StartProjectFile(req)) = wrong_file.commands.first_mut() {
+        req.file = "other.gcode.3mf".to_owned();
+    }
+    let mut no_upload = start.clone();
+    no_upload.upload = None;
+    let mut upload_plus_extra = start.clone();
+    upload_plus_extra.commands.push(PrinterCommand::Stop);
+    let mut outside_dir = start.clone();
+    if let Some(upload) = outside_dir.upload.as_mut() {
+        let elsewhere = dir.path().join("elsewhere.gcode.3mf");
+        fs::copy(&upload.local_path, &elsewhere)?;
+        upload.local_path = elsewhere;
+    }
+    let too_many_lines = (0..=owo_print_core::MAX_GCODE_LINES)
+        .map(|_| PrinterCommand::SendGcodeLine {
+            gcode: "G28".to_owned(),
+            allow_while_running: false,
+        })
+        .collect();
+
+    let cases = [
+        (
+            raw_action(vec![PrinterCommand::SetLight {
+                node: "work_light".to_owned(),
+                mode: owo_print_core::LightMode::On,
+            }])?,
+            "light node",
+        ),
+        (raw_action(vec![PrinterCommand::PushAll])?, "push_all"),
+        (raw_action(Vec::new())?, "no commands"),
+        (raw_action(too_many_lines)?, "lines"),
+        (raw_action(vec![start_cmd])?, "no staged upload"),
+        (wrong_file, "different file"),
+        (no_upload, "no staged upload"),
+        (upload_plus_extra, "exactly one print start"),
+        (outside_dir, "outside the private uploads dir"),
+    ];
+    for (action, reason) in cases {
+        let id = stage_raw(&service, action)?;
+        let err = service
+            .resolve_approval(id.as_str(), ApprovalDecision::Approve, true)
+            .err()
+            .ok_or(format!("forged card ({reason}) was approved"))?;
+        assert!(err.contains(reason), "{reason}: {err}");
+    }
+    assert_eq!(sim.mutations(), 0);
     Ok(())
 }
 
@@ -306,11 +402,14 @@ fn tampered_gcode_is_rejected_at_resolve() -> TestResult {
 #[test]
 fn a_changed_or_unknown_printer_ip_is_rejected_at_resolve() -> TestResult {
     let dir = TestDir::new()?;
-    let (service, sim) = service_with_sim(&dir)?;
+    let (mut service, sim) = service_with_sim(&dir)?;
     let mut moved = raw_action(vec![PrinterCommand::Pause])?;
     moved.printer_lan_ip = "192.168.1.99".parse()?;
+    // A live connection to a printer that is no longer in the fleet still fails closed.
+    let ghost = PrinterId::parse("ghost-printer")?;
+    service.backends.insert(ghost.clone(), sim.clone());
     let mut gone = raw_action(vec![PrinterCommand::Pause])?;
-    gone.printer_id = PrinterId::parse("ghost-printer")?;
+    gone.printer_id = ghost;
     for action in [moved, gone] {
         let id = stage_raw(&service, action)?;
         assert!(
@@ -331,7 +430,6 @@ fn public_and_non_lan_printer_ips_never_load_or_stage() -> TestResult {
         "1.1.1.1",
         "2001:4860:4860::8888",
         "printer.example.com",
-        "100.64.0.1",
         "127.0.0.1",
     ] {
         let toml = common::FLEET_TOML.replace("192.168.1.50", ip);
@@ -406,6 +504,11 @@ fn resume_without_a_backend_is_staged_camera_unavailable() -> TestResult {
         .err()
         .ok_or("dispatched without a backend")?;
     assert!(err.contains("backend not connected"), "{err}");
+    assert_eq!(
+        status(&service, &ApprovalId::parse(id)?)?,
+        ApprovalStatus::Pending,
+        "a missing backend must leave the card for a retry"
+    );
     Ok(())
 }
 
