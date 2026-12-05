@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Local `.gcode.3mf` print queue and the per-printer build-plate gate.
+//! Local print queue (`.gcode.3mf` for Bambu, plain `.gcode` for Klipper) and the per-printer
+//! build-plate gate.
 //!
 //! Pure state only; persistence lives in `owo-print-cli`. The queue never starts anything: it
 //! only says which job may be *offered* for a Micro-Approval Card. A printer leaves `Ready`
@@ -61,7 +62,7 @@ impl fmt::Display for JobId {
     }
 }
 
-/// One queued, already-sliced `.gcode.3mf`.
+/// One queued, already-sliced `.gcode.3mf` (Bambu) or plain `.gcode` (Klipper).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueuedJob {

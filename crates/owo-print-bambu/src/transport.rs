@@ -2,14 +2,13 @@
 
 //! Internal transport helpers shared across LAN FTPS and local camera clients.
 
-use std::fmt;
 use std::time::Duration;
 
 use owo_print_core::{AccessCode, CredentialStore, PrintError};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::time::timeout;
 
-use crate::tls::{PinnedLanCertVerifier, handshake_pin_mismatch};
+use crate::tls::handshake_pin_mismatch;
 
 /// Loads the printer's LAN Access Code from `credentials`, failing closed with `KeychainError`
 /// when absent.
@@ -24,25 +23,9 @@ pub(crate) fn load_access_code(
     })
 }
 
-/// Maps a TLS handshake failure to `PrintError::TlsPinMismatch` when the verifier recorded a
-/// certificate pin mismatch, or `PrintError::ProtocolError` otherwise.
-pub(crate) fn map_tls_error(
-    verifier: &PinnedLanCertVerifier,
-    context: &str,
-    err: impl fmt::Display,
-) -> PrintError {
-    if let Some(mismatch) = verifier.last_mismatch() {
-        return PrintError::TlsPinMismatch {
-            expected: mismatch.expected,
-            actual: mismatch.actual,
-        };
-    }
-    PrintError::ProtocolError(format!("{context}: {err}"))
-}
-
 /// Maps a `tokio-rustls` handshake failure to `PrintError::TlsPinMismatch` only when this
-/// handshake itself failed the pin check, else `PrintError::ProtocolError`. For transports
-/// sharing one verifier, where [`map_tls_error`]'s last-recorded mismatch may be another's.
+/// handshake itself failed the pin check, else `PrintError::ProtocolError`. Never reads a
+/// verifier's shared last-mismatch record, which may belong to another handshake.
 pub(crate) fn map_handshake_error(context: &str, err: &std::io::Error) -> PrintError {
     match handshake_pin_mismatch(err) {
         Some(m) => PrintError::TlsPinMismatch {

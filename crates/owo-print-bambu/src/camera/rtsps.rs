@@ -26,7 +26,7 @@ use crate::camera::{
     current_timestamp_ms,
 };
 use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config};
-use crate::transport::{map_tls_error, read_bounded_utf8_line};
+use crate::transport::{map_handshake_error, read_bounded_utf8_line};
 
 /// Canonical Bambu Lab H2C / H2D / X1 RTSPS live stream path.
 pub const RTSPS_STREAM_PATH: &str = "/streaming/live/1";
@@ -1088,7 +1088,7 @@ pub(crate) async fn start_rtsps_stream(
     let tls = timeout(config.io_timeout, connector.connect(server_name, tcp))
         .await
         .map_err(|_| PrintError::ProtocolError("RTSPS TLS handshake timed out".to_owned()))?
-        .map_err(|err| map_tls_error(&verifier, "RTSPS TLS handshake failed", err))?;
+        .map_err(|err| map_handshake_error("RTSPS TLS handshake failed", &err))?;
 
     let mut reader = BufReader::new(tls);
 
