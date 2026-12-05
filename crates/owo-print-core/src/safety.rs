@@ -17,24 +17,36 @@ pub const MAX_GCODE_LINES: usize = 32;
 /// Maximum byte length of a single G-code line.
 pub const MAX_GCODE_LINE_BYTES: usize = 96;
 
-/// Hard-blocked `(letter, code)` pairs. Only a human-managed allowlist can lift one.
-///
-/// `M303` PID autotune · `M302` cold extrusion · `M500`/`M502` EEPROM save/factory reset ·
-/// `M997` firmware update · `M999` restart after halt · `M1002` Bambu calibration/action claims ·
-/// `M92` steps/mm · `M906` motor current · `M211` software endstops · `M121` disable endstops.
+/// Hard-blocked `(letter, major code)` pairs, with every minor variant (`M303.1`) included.
+/// Only a human-managed allowlist can lift one.
 pub const GCODE_HARD_BLOCKLIST: &[(char, u32)] = &[
-    ('M', 303),
-    ('M', 302),
-    ('M', 500),
-    ('M', 502),
-    ('M', 997),
-    ('M', 999),
-    ('M', 1002),
-    ('M', 92),
-    ('M', 906),
-    ('M', 211),
-    ('M', 121),
+    ('M', 303),  // PID autotune: unattended heating to arbitrary targets
+    ('M', 302),  // allow cold extrusion
+    ('M', 500),  // save settings to EEPROM
+    ('M', 502),  // factory reset settings
+    ('M', 997),  // firmware update
+    ('M', 999),  // restart after a halt, clearing thermal-runaway stops
+    ('M', 1002), // Bambu calibration/action claims
+    ('M', 92),   // steps/mm motor calibration
+    ('M', 906),  // stepper motor current
+    ('M', 211),  // software endstops on/off
+    ('M', 121),  // disable endstops
+    ('M', 42),   // raw pin write; `I1` can drive a heater pin past every cap
+    ('M', 301),  // hotend PID tuning values
+    ('M', 304),  // bed PID tuning values
+    ('M', 306),  // hotend thermal model (MPC) values
+    ('M', 851),  // Z probe offset: can drive the nozzle into the bed
+    ('M', 290),  // babystep Z: same crash risk
+    ('M', 206),  // home offsets
+    ('M', 428),  // set home offsets from current position
+    ('M', 201),  // max acceleration limits
+    ('M', 203),  // max feedrate limits
+    ('M', 3),    // laser/spindle on (H2 laser module)
+    ('M', 4),    // laser/spindle on, counter-clockwise
 ];
+
+/// G/M/T command with its minor code (`M620.1` is `('M', 620, 1)`).
+type Command = (char, u32, u32);
 
 /// Per-model heater ceilings in whole degrees Celsius.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +112,7 @@ fn validate_temp(heater: &str, target_c: f64, cap: u16) -> Result<u16, PrintErro
 /// Line-by-line G-code filter with a hard blocklist and an optional human-managed allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GcodeFilter {
-    allowlist: BTreeSet<(char, u32)>,
+    allowlist: BTreeSet<Command>,
 }
 
 impl GcodeFilter {
@@ -110,7 +122,8 @@ impl GcodeFilter {
         Self::default()
     }
 
-    /// Filter lifting the blocklist for `codes` (e.g. `"M500"`).
+    /// Filter lifting the blocklist for exactly `codes` (e.g. `"M500"`; `"M303"` does not
+    /// cover `M303.1`).
     ///
     /// Only for human-managed local config; never build one from MCP arguments.
     pub fn with_allowlist<I, S>(codes: I) -> Result<Self, PrintError>
@@ -129,8 +142,8 @@ impl GcodeFilter {
     ///
     /// Rejects empty or oversized payloads, anything outside `[A-Za-z0-9 .+-]` (so no
     /// `;`/`()` comments, `*` checksums, NUL, control bytes, or embedded newlines), a second
-    /// `G`/`M` command smuggled as a parameter, blocklisted commands, and heater M-codes whose
-    /// `S`/`R` target exceeds `caps`.
+    /// `G`/`M` command smuggled as a parameter, blocklisted commands, heater M-codes with any
+    /// parameter other than `S`/`R`/`T`, and heater targets above `caps`.
     pub fn validate_lines(
         &self,
         lines: &[String],
@@ -145,8 +158,9 @@ impl GcodeFilter {
             .iter()
             .enumerate()
             .map(|(idx, line)| {
-                self.validate_line(line, caps)
-                    .map_err(|reason| PrintError::SafetyRejected(format!("line {idx}: {reason}")))
+                self.validate_line(line, caps).map_err(|reason| {
+                    PrintError::SafetyRejected(format!("line {}: {reason}", idx + 1))
+                })
             })
             .collect()
     }
@@ -171,23 +185,31 @@ impl GcodeFilter {
         let code = parse_command(command).map_err(|err| err.to_string())?;
         let params: Vec<&str> = tokens.collect();
 
-        if GCODE_HARD_BLOCKLIST.contains(&code) && !self.allowlist.contains(&code) {
-            return Err(format!("{}{} is hard-blocked", code.0, code.1));
+        let (letter, major, _) = code;
+        if GCODE_HARD_BLOCKLIST.contains(&(letter, major)) && !self.allowlist.contains(&code) {
+            return Err(format!("{command} is hard-blocked"));
         }
 
-        let heater_cap = match code {
-            // M303's S is the autotune target, so an allowlisted autotune is still heater-bounded.
-            ('M', 104 | 109 | 303) => Some(caps.nozzle_c),
+        let heater_cap = match (letter, major) {
+            ('M', 104 | 109) => Some(caps.nozzle_c),
             ('M', 140 | 190) => Some(caps.bed_c),
             ('M', 141 | 191) => Some(caps.chamber_c),
+            // M303's S is the autotune target, so an allowlisted autotune is still heater-bounded.
+            ('M', 303) => Some(caps.nozzle_c),
             _ => None,
         };
+        let heater_only_srt = heater_cap.is_some() && major != 303;
         for param in &params {
             let mut chars = param.chars();
             let letter = chars.next().unwrap_or(' ');
             let value = chars.as_str();
             if !letter.is_ascii_alphabetic() || matches!(letter, 'G' | 'M' | 'N') {
                 return Err(format!("parameter {param:?} is not allowed"));
+            }
+            if heater_only_srt && !matches!(letter, 'S' | 'R' | 'T') {
+                return Err(format!(
+                    "heater command only takes S, R or T, not {param:?}"
+                ));
             }
             if !value
                 .bytes()
@@ -214,8 +236,8 @@ impl GcodeFilter {
     }
 }
 
-/// Parses `G28`, `M0303`, or `M620.1` into `(letter, integer code)`.
-fn parse_command(token: &str) -> Result<(char, u32), PrintError> {
+/// Parses `G28`, `M0303`, or `M620.1` into `(letter, major, minor)`.
+fn parse_command(token: &str) -> Result<Command, PrintError> {
     let mut chars = token.chars();
     let letter = chars.next().unwrap_or(' ');
     let digits = chars.as_str();
@@ -226,8 +248,9 @@ fn parse_command(token: &str) -> Result<(char, u32), PrintError> {
             "{token:?} is not a G/M/T command"
         )));
     }
-    let code = major
-        .parse()
-        .map_err(|_| PrintError::SafetyRejected(format!("{token:?} has an invalid code")))?;
-    Ok((letter, code))
+    let number = |s: &str| {
+        s.parse()
+            .map_err(|_| PrintError::SafetyRejected(format!("{token:?} has an invalid code")))
+    };
+    Ok((letter, number(major)?, number(minor)?))
 }

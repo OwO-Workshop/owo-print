@@ -5,20 +5,29 @@
 //! Read tools run directly. Physical tools validate their input and then only call
 //! [`ApprovalQueue::stage`]; nothing here ever calls `PrinterBackend::send_command` or
 //! `upload_3mf` (dispatch after human approval is `PRINT-07`, #3).
+//!
+//! File arguments are confined: inputs must be regular non-symlink files inside the home
+//! root, slice outputs land only in the private `slices/` dir and never overwrite.
 
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
     DEFAULT_APPROVAL_TTL_SECS, FleetConfig, GcodeFilter, InMemoryApprovalQueue, LightMode,
     MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId, PrinterModel, PrinterProfile,
     PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps,
-    UploadTarget,
+    UploadTarget, system_unix_ms,
 };
-use owo_print_slicer::{SliceRequest, SlicedArchiveManifest, SlicerBackend, inspect_3mf};
+use owo_print_slicer::{
+    MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, inspect_3mf,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -30,7 +39,8 @@ use crate::ipc::{
     HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
     ServiceDescribeResult, ServiceHandler, ToolCallParams, ToolCallResult, ToolContent,
 };
-use crate::secure_fs::{ensure_private_dir, read_private_file, write_new_private};
+use crate::paths::Paths;
+use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
 
 /// Returned by live tools until `BambuLanBackend` lands.
 pub const BACKEND_NOT_CONNECTED: &str = "backend not connected (PRINT-06b #23)";
@@ -38,7 +48,14 @@ pub const BACKEND_NOT_CONNECTED: &str = "backend not connected (PRINT-06b #23)";
 /// Default cap on one camera snapshot written to disk.
 pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Snapshots older than this are pruned before a new one is written.
+pub const SNAPSHOT_RETENTION: Duration = Duration::from_secs(600);
+
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const MAX_ARTIFACT_NAME_BYTES: usize = 128;
+
+static UNIQUE: AtomicU64 = AtomicU64::new(0);
 
 type ToolResult = Result<Value, String>;
 
@@ -76,15 +93,20 @@ pub struct PrintService {
     pub slicer: Option<Arc<dyn SlicerBackend>>,
     /// Built from human-managed config only, never from tool arguments.
     pub gcode_filter: GcodeFilter,
+    /// Root every input file argument must resolve inside.
+    pub home: PathBuf,
     pub snapshot_dir: PathBuf,
+    pub slices_dir: PathBuf,
+    pub upload_dir: PathBuf,
     pub max_snapshot_bytes: usize,
+    slice_lock: Mutex<()>,
     started: Instant,
 }
 
 impl PrintService {
     /// Service with no backends, no slicer, a strict G-code filter, and a 180 s approval TTL.
     #[must_use]
-    pub fn new(fleet: FleetConfig, snapshot_dir: PathBuf) -> Self {
+    pub fn new(fleet: FleetConfig, paths: &Paths) -> Self {
         Self {
             fleet,
             config_error: None,
@@ -92,8 +114,12 @@ impl PrintService {
             approvals: Arc::new(InMemoryApprovalQueue::new(DEFAULT_APPROVAL_TTL_SECS)),
             slicer: None,
             gcode_filter: GcodeFilter::strict(),
-            snapshot_dir,
+            home: paths.home.clone(),
+            snapshot_dir: paths.snapshot_dir(),
+            slices_dir: paths.slices_dir(),
+            upload_dir: paths.upload_dir(),
             max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
+            slice_lock: Mutex::new(()),
             started: Instant::now(),
         }
     }
@@ -150,15 +176,15 @@ impl PrintService {
             }
             "owo_print_slice_model" => self.slice_model(parse(arguments)?),
             "owo_print_inspect_3mf" => {
-                let path = local_path("path", &parse::<InspectArgs>(arguments)?.path)?;
+                let path = self.input_file("path", &parse::<InspectArgs>(arguments)?.path)?;
                 let manifest = inspect_3mf(&path).map_err(|err| err.to_string())?;
                 to_json(&without_thumbnail_bytes(manifest))
             }
             "owo_print_get_approval" => self.get_approval(&parse::<ApprovalArgs>(arguments)?),
             "owo_print_upload_and_start_print" => self.upload_and_start(parse(arguments)?),
-            "owo_print_pause_print" => self.simple_action(arguments, PrinterCommand::Pause),
-            "owo_print_resume_print" => self.simple_action(arguments, PrinterCommand::Resume),
-            "owo_print_stop_print" => self.simple_action(arguments, PrinterCommand::Stop),
+            "owo_print_pause_print" | "owo_print_resume_print" | "owo_print_stop_print" => {
+                self.job_control(name, arguments)
+            }
             "owo_print_set_temps" => self.set_temps(parse(arguments)?),
             "owo_print_set_chamber_light" => {
                 let args: LightArgs = parse(arguments)?;
@@ -173,14 +199,14 @@ impl PrintService {
                     node: "chamber_light".to_owned(),
                     mode,
                 };
-                self.stage(name, profile, vec![cmd], None, summary, false, false)
+                self.stage(action(name, profile, vec![cmd], summary, false), false)
             }
             "owo_print_set_speed_profile" => {
                 let args: SpeedArgs = parse(arguments)?;
                 let profile = self.printer(&args.printer_id)?;
                 let summary = format!("Set speed profile {:?} on {}", args.profile, profile.id);
                 let cmd = PrinterCommand::SetSpeedProfile(args.profile);
-                self.stage(name, profile, vec![cmd], None, summary, false, false)
+                self.stage(action(name, profile, vec![cmd], summary, false), false)
             }
             "owo_print_send_gcode" => {
                 let args: GcodeArgs = parse(arguments)?;
@@ -202,7 +228,7 @@ impl PrintService {
                         allow_while_running: false,
                     })
                     .collect();
-                self.stage(name, profile, commands, None, summary, true, false)
+                self.stage(action(name, profile, commands, summary, true), false)
             }
             other => Err(format!("unknown tool: {other}")),
         }
@@ -223,15 +249,15 @@ impl PrintService {
             .ok_or_else(|| BACKEND_NOT_CONNECTED.to_owned())
     }
 
-    fn latest_telemetry(&self, profile: &PrinterProfile) -> Option<PrinterTelemetry> {
+    fn latest_telemetry(&self, id: &PrinterId) -> Option<PrinterTelemetry> {
         self.backends
-            .get(&profile.id)
+            .get(id)
             .and_then(|b| b.telemetry_receiver().borrow().clone())
     }
 
     fn telemetry(&self, profile: &PrinterProfile) -> Result<PrinterTelemetry, String> {
         self.backend(profile)?;
-        self.latest_telemetry(profile)
+        self.latest_telemetry(&profile.id)
             .ok_or_else(|| format!("no telemetry received yet from '{}'", profile.id))
     }
 
@@ -250,14 +276,74 @@ impl PrintService {
                     "camera_mode": p.camera_mode,
                     "default": self.fleet.default_printer.as_ref() == Some(&p.id),
                     "backend_connected": self.backends.contains_key(&p.id),
-                    "gcode_state": self.latest_telemetry(p).map(|t| t.gcode_state),
+                    "gcode_state": self.latest_telemetry(&p.id).map(|t| t.gcode_state),
                 })
             })
             .collect();
         json!({ "printers": printers })
     }
 
-    /// Writes one bounded camera frame to a fresh `0600` file in the `0700` snapshot dir.
+    /// Validates an input file: syntactically safe, a regular non-symlink file, and
+    /// canonically inside [`Self::home`]. Returns the canonical path.
+    fn input_file(&self, field: &str, raw: &str) -> Result<PathBuf, String> {
+        let path = local_path(field, raw)?;
+        let meta = fs::symlink_metadata(&path).map_err(|err| format!("{field}: {err}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("{field} must be a regular file, not a symlink"));
+        }
+        let canonical = path
+            .canonicalize()
+            .map_err(|err| format!("{field}: {err}"))?;
+        let home = self
+            .home
+            .canonicalize()
+            .map_err(|err| format!("home directory: {err}"))?;
+        if !canonical.starts_with(&home) {
+            return Err(format!("{field} must be inside the home directory"));
+        }
+        Ok(canonical)
+    }
+
+    /// Resolves a slice destination: a bare `.gcode.3mf` name or a path directly inside the
+    /// private `slices/` dir, which must not exist yet.
+    fn slice_output(&self, raw: &str) -> Result<PathBuf, String> {
+        ensure_private_dir(&self.slices_dir).map_err(|err| err.to_string())?;
+        let name = if raw.contains('/') {
+            let path = local_path("output_path", raw)?;
+            let slices = self
+                .slices_dir
+                .canonicalize()
+                .map_err(|err| err.to_string())?;
+            let parent_ok = path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|p| p == slices);
+            let name = path.file_name().and_then(|n| n.to_str());
+            match (parent_ok, name) {
+                (true, Some(name)) => name.to_owned(),
+                _ => {
+                    return Err(format!(
+                        "output_path must be a file name or a path directly inside {}",
+                        self.slices_dir.display()
+                    ));
+                }
+            }
+        } else {
+            raw.to_owned()
+        };
+        artifact_name("output_path", &name)?;
+        let out = self.slices_dir.join(&name);
+        match fs::symlink_metadata(&out) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(out),
+            Ok(_) => Err(format!(
+                "output_path '{name}' already exists; choose a new name"
+            )),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Writes one bounded camera frame atomically as `0600` in the `0700` snapshot dir,
+    /// pruning snapshots older than [`SNAPSHOT_RETENTION`] first.
     fn capture_snapshot(
         &self,
         profile: &PrinterProfile,
@@ -290,16 +376,14 @@ impl PrintService {
             CameraFrameFormat::H264AnnexB => "h264",
             CameraFrameFormat::Rgba => "rgba",
         };
-        let captured_at_unix_ms = unix_ms();
         ensure_private_dir(&self.snapshot_dir).map_err(|err| err.to_string())?;
+        prune_older_than(&self.snapshot_dir, SNAPSHOT_RETENTION);
+        let captured_at_unix_ms = system_unix_ms();
         let path = self
             .snapshot_dir
-            .join(format!("{}-{captured_at_unix_ms}.{ext}", profile.id));
-        write_new_private(&path, &frame.bytes).map_err(|err| err.to_string())?;
-        let sha256_hex: String = Sha256::digest(&frame.bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+            .join(format!("{}-{}.{ext}", profile.id, unique_stem()));
+        write_atomic_private(&path, &frame.bytes).map_err(|err| err.to_string())?;
+        let sha256_hex = hex(&Sha256::digest(&frame.bytes));
         let meta = json!({
             "printer_id": profile.id,
             "path": path,
@@ -331,14 +415,23 @@ impl PrintService {
             return Err(format!("at most {MAX_SLICE_FILES} files per list"));
         }
         let all = |field, raw: &[String]| -> Result<Vec<PathBuf>, String> {
-            raw.iter().map(|r| local_path(field, r)).collect()
+            raw.iter().map(|r| self.input_file(field, r)).collect()
         };
         let mut request = SliceRequest::new(
             all("input_models", &args.input_models)?,
-            local_path("output_path", &args.output_path)?,
+            self.slice_output(&args.output_path)?,
         );
         request.settings_files = all("settings_files", &args.settings_files)?;
         request.filament_files = all("filament_files", &args.filament_files)?;
+        let _one_slice = match self.slice_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => {
+                return Err("another slice is already running; retry when it finishes".to_owned());
+            }
+            Err(TryLockError::Poisoned(_)) => return Err("slice lock poisoned".to_owned()),
+        };
+        // shortcut: the slicer's final rename could replace a file raced into our private
+        // 0700 slices dir by the same user; only owo-printd writes there.
         let output = slicer.slice(&request).map_err(|err| err.to_string())?;
         Ok(json!({
             "output_path": output.output_path,
@@ -370,29 +463,81 @@ impl PrintService {
 
     fn upload_and_start(&self, args: StartArgs) -> ToolResult {
         let profile = self.printer(&args.printer_id)?;
-        let local = local_path("file_path", &args.file_path)?;
-        let file_name = local
+        let source = self.input_file("file_path", &args.file_path)?;
+        let file_name = source
             .file_name()
             .and_then(|n| n.to_str())
-            .filter(|n| {
-                n.len() <= 128
-                    && n.ends_with(".gcode.3mf")
-                    && n.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            })
-            .ok_or_else(|| {
-                "file_path must name a .gcode.3mf file using only [A-Za-z0-9._-] (max 128 bytes)"
-                    .to_owned()
-            })?
+            .unwrap_or_default()
             .to_owned();
+        artifact_name("file_path", &file_name)?;
 
-        let manifest = inspect_3mf(&local).map_err(|err| err.to_string())?;
+        let staged = self.copy_for_upload(&source, &file_name)?;
+        let validated = self.validate_upload(profile, &staged.local_path, &file_name, args);
+        let (request, summary) = match validated {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Err(rm) = fs::remove_file(&staged.local_path) {
+                    eprintln!("owo-printd: could not remove rejected upload copy: {rm}");
+                }
+                return Err(err);
+            }
+        };
+        let mut staged_action = action(
+            "owo_print_upload_and_start_print",
+            profile,
+            vec![PrinterCommand::StartProjectFile(request)],
+            summary,
+            false,
+        );
+        staged_action.upload = Some(staged);
+        self.stage(staged_action, true)
+    }
+
+    /// Copies `source` through one `O_NOFOLLOW` fd into a fresh `0600` file in the `0700`
+    /// upload dir, hashing as it goes, so later edits to `source` cannot change what prints.
+    fn copy_for_upload(&self, source: &Path, file_name: &str) -> Result<StagedUpload, String> {
+        ensure_private_dir(&self.upload_dir).map_err(|err| err.to_string())?;
+        let dest = self
+            .upload_dir
+            .join(format!("{}-{file_name}", unique_stem()));
+        let copied = copy_hashed(source, &dest, MAX_ARCHIVE_FILE_BYTES);
+        let (sha256_hex, size_bytes) = match copied {
+            Ok(done) => done,
+            Err(err) => {
+                if let Err(rm) = fs::remove_file(&dest)
+                    && rm.kind() != io::ErrorKind::NotFound
+                {
+                    eprintln!("owo-printd: could not remove partial upload copy: {rm}");
+                }
+                return Err(format!("file_path: {err}"));
+            }
+        };
+        Ok(StagedUpload {
+            local_path: dest,
+            target: UploadTarget {
+                remote_filename: file_name.to_owned(),
+                remote_dir: None,
+            },
+            sha256_hex,
+            size_bytes,
+        })
+    }
+
+    /// Validates the staged copy (archive, plate, heater targets, AMS mapping).
+    fn validate_upload(
+        &self,
+        profile: &PrinterProfile,
+        staged: &Path,
+        original: &str,
+        args: StartArgs,
+    ) -> Result<(ProjectFileRequest, String), String> {
+        let manifest = inspect_3mf(staged).map_err(|err| err.to_string())?;
         let plate_index = args.plate_index.unwrap_or(1);
         let plate = manifest
             .plates
             .iter()
             .find(|p| p.index == plate_index)
-            .ok_or_else(|| format!("plate {plate_index} not found in {file_name}"))?;
+            .ok_or_else(|| format!("plate {plate_index} not found in the archive"))?;
         let caps = TempCaps::for_model(&profile.model);
         if let Some(t) = plate.gcode_nozzle_temp_c {
             caps.validate_nozzle(t.ceil())
@@ -402,25 +547,32 @@ impl PrintService {
             caps.validate_bed(t.ceil()).map_err(|err| err.to_string())?;
         }
 
-        let ams_mapping = args.ams_mapping.map(|slots| {
-            let refs: Vec<AmsSlotRef> = slots
-                .iter()
-                .map(|s| AmsSlotRef {
-                    ams_id: s.ams_id,
-                    slot_id: s.slot_id,
-                })
-                .collect();
-            AmsMapping::from_slot_refs(refs.clone())
-                .unwrap_or_else(|_| AmsMapping::from_v2_only(refs))
-        });
-        if let (Some(mapping), Some(t)) = (&ams_mapping, self.latest_telemetry(profile)) {
+        let ams_mapping = match args.ams_mapping {
+            None => None,
+            Some(slots) => {
+                let refs: Vec<AmsSlotRef> = slots
+                    .iter()
+                    .map(|s| AmsSlotRef {
+                        ams_id: s.ams_id,
+                        slot_id: s.slot_id,
+                    })
+                    .collect();
+                // AMS HT units (ams_id 128..) have no legacy flat index, so they go v2-only.
+                if refs.iter().any(|r| r.to_legacy_index().is_none()) {
+                    Some(AmsMapping::from_v2_only(refs))
+                } else {
+                    Some(AmsMapping::from_slot_refs(refs).map_err(|err| err.to_string())?)
+                }
+            }
+        };
+        if let (Some(mapping), Some(t)) = (&ams_mapping, self.latest_telemetry(&profile.id)) {
             mapping
                 .validate(&t.ams_units, t.vt_tray.is_some())
                 .map_err(|err| err.to_string())?;
         }
 
         let request = ProjectFileRequest {
-            file: file_name.clone(),
+            file: original.to_owned(),
             plate_index,
             use_ams: args.use_ams.unwrap_or(ams_mapping.is_some()),
             ams_mapping,
@@ -430,27 +582,12 @@ impl PrintService {
             layer_inspect: false,
             timelapse: args.timelapse.unwrap_or(false),
         };
-        let upload = StagedUpload {
-            local_path: local,
-            target: UploadTarget {
-                remote_filename: file_name.clone(),
-                remote_dir: None,
-            },
-        };
         let summary = format!(
-            "Upload {file_name} and start plate {plate_index} on {} ({})",
+            "Upload {original} and start plate {plate_index} on {} ({})",
             profile.id,
             profile.model.as_str()
         );
-        self.stage(
-            "owo_print_upload_and_start_print",
-            profile,
-            vec![PrinterCommand::StartProjectFile(request)],
-            Some(upload),
-            summary,
-            false,
-            true,
-        )
+        Ok((request, summary))
     }
 
     fn set_temps(&self, args: TempArgs) -> ToolResult {
@@ -467,7 +604,7 @@ impl PrintService {
                 profile.model.as_str()
             ));
         }
-        let now = self.latest_telemetry(profile);
+        let now = self.latest_telemetry(&profile.id);
         let current = |v: Option<f32>| v.map_or_else(|| "?".to_owned(), |c| format!("{c}"));
         let mut commands = Vec::new();
         let mut parts = Vec::new();
@@ -509,65 +646,40 @@ impl PrintService {
         }
         let summary = format!("Set temps on {}: {}", profile.id, parts.join(", "));
         self.stage(
-            "owo_print_set_temps",
-            profile,
-            commands,
-            None,
-            summary,
-            false,
+            action("owo_print_set_temps", profile, commands, summary, false),
             false,
         )
     }
 
-    fn simple_action(&self, arguments: Value, cmd: PrinterCommand) -> ToolResult {
-        let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
-        let (tool, verb, danger, snapshot) = match cmd {
-            PrinterCommand::Pause => ("owo_print_pause_print", "Pause", false, false),
-            PrinterCommand::Resume => ("owo_print_resume_print", "Resume", false, true),
-            _ => ("owo_print_stop_print", "Stop (abort)", true, false),
+    fn job_control(&self, tool: &str, arguments: Value) -> ToolResult {
+        let (cmd, verb, danger, snapshot) = match tool {
+            "owo_print_pause_print" => (PrinterCommand::Pause, "Pause", false, false),
+            "owo_print_resume_print" => (PrinterCommand::Resume, "Resume", false, true),
+            "owo_print_stop_print" => (PrinterCommand::Stop, "Stop (abort)", true, false),
+            other => return Err(format!("unknown tool: {other}")),
         };
+        let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
         let summary = format!("{verb} the active print on {}", profile.id);
-        self.stage(tool, profile, vec![cmd], None, summary, danger, snapshot)
+        self.stage(action(tool, profile, vec![cmd], summary, danger), snapshot)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stage(
-        &self,
-        tool: &str,
-        profile: &PrinterProfile,
-        commands: Vec<PrinterCommand>,
-        upload: Option<StagedUpload>,
-        summary: String,
-        danger: bool,
-        with_snapshot: bool,
-    ) -> ToolResult {
-        let camera_snapshot = if with_snapshot && self.backends.contains_key(&profile.id) {
+    /// Adds the card context (optional bed snapshot, current telemetry) and stages `action`.
+    fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
+        if with_snapshot && self.backends.contains_key(&action.printer_id) {
+            let profile = self.printer(action.printer_id.as_str())?;
             match self.capture_snapshot(profile) {
-                Ok((snapshot, _)) => Some(snapshot),
-                Err(err) => {
-                    // The card UI also shows the live feed, so a missing still must not block staging.
-                    eprintln!(
-                        "owo-printd: card snapshot skipped for {}: {err}",
-                        profile.id
-                    );
-                    None
-                }
+                Ok((snapshot, _)) => action.camera_snapshot = Some(snapshot),
+                // The card UI also shows the live feed, so a missing still must not block staging.
+                Err(err) => eprintln!(
+                    "owo-printd: card snapshot skipped for {}: {err}",
+                    action.printer_id
+                ),
             }
-        } else {
-            None
-        };
+        }
+        action.current_telemetry = self.latest_telemetry(&action.printer_id);
         let record = self
             .approvals
-            .stage(StagedAction {
-                tool: tool.to_owned(),
-                printer_id: profile.id.clone(),
-                commands,
-                upload,
-                summary,
-                danger,
-                camera_snapshot,
-                current_telemetry: self.latest_telemetry(profile),
-            })
+            .stage(action)
             .map_err(|err| err.to_string())?;
         Ok(json!({
             "status": "prompt_user_required",
@@ -579,6 +691,126 @@ impl PrintService {
             "danger": record.action.danger,
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
         }))
+    }
+}
+
+/// A card for `profile` with no upload, snapshot, or telemetry yet.
+fn action(
+    tool: &str,
+    profile: &PrinterProfile,
+    commands: Vec<PrinterCommand>,
+    summary: String,
+    danger: bool,
+) -> StagedAction {
+    StagedAction {
+        tool: tool.to_owned(),
+        printer_id: profile.id.clone(),
+        commands,
+        upload: None,
+        summary,
+        danger,
+        camera_snapshot: None,
+        current_telemetry: None,
+    }
+}
+
+/// Requires a `.gcode.3mf` name of `[A-Za-z0-9._-]`, not hidden, at most 128 bytes.
+fn artifact_name(field: &str, name: &str) -> Result<(), String> {
+    let ok = name.len() <= MAX_ARTIFACT_NAME_BYTES
+        && name.len() > ".gcode.3mf".len()
+        && name.ends_with(".gcode.3mf")
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field} must name a .gcode.3mf file using only [A-Za-z0-9._-] (max {MAX_ARTIFACT_NAME_BYTES} bytes)"
+        ))
+    }
+}
+
+/// Collision-free file stem within this process: `<unix ms>-<pid>-<counter>`.
+fn unique_stem() -> String {
+    format!(
+        "{}-{}-{}",
+        system_unix_ms(),
+        std::process::id(),
+        UNIQUE.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Copies at most `max_bytes` from `source` (`O_NOFOLLOW`) into a new `0600` `dest`,
+/// returning `(sha256 hex, size)`.
+fn copy_hashed(source: &Path, dest: &Path, max_bytes: u64) -> io::Result<(String, u64)> {
+    let src = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(source)?;
+    if !src.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dest)?;
+    let mut reader = src.take(max_bytes + 1);
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = buf.get(..n).unwrap_or_default();
+        hasher.update(chunk);
+        out.write_all(chunk)?;
+        size += n as u64;
+    }
+    if size > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file too large",
+        ));
+    }
+    out.sync_all()?;
+    Ok((hex(&hasher.finalize()), size))
+}
+
+/// Deletes regular files in `dir` last modified more than `age` ago; failures are logged.
+fn prune_older_than(dir: &Path, age: Duration) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!(
+                "owo-printd: could not list {} for pruning: {err}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let stale = entry.metadata().ok().is_some_and(|m| {
+            m.is_file() && m.modified().ok().and_then(|t| t.elapsed().ok()) > Some(age)
+        });
+        if stale && let Err(err) = fs::remove_file(entry.path()) {
+            eprintln!(
+                "owo-printd: could not prune {}: {err}",
+                entry.path().display()
+            );
+        }
     }
 }
 
@@ -758,12 +990,6 @@ fn without_thumbnail_bytes(mut manifest: SlicedArchiveManifest) -> SlicedArchive
         thumb.png_bytes = Vec::new();
     }
     manifest
-}
-
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Formats Unix milliseconds as `YYYY-MM-DDTHH:MM:SS.mmmZ` (Hinnant's civil-from-days).

@@ -60,8 +60,8 @@ impl ApprovalId {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         });
         if !valid {
-            return Err(PrintError::SafetyRejected(
-                "approval id must match ^apr_[0-9a-f]{32}$".to_owned(),
+            return Err(PrintError::InvalidApprovalId(
+                "must match ^apr_[0-9a-f]{32}$".to_owned(),
             ));
         }
         Ok(Self(raw.to_owned()))
@@ -101,11 +101,17 @@ pub struct CameraSnapshotRef {
     pub captured_at_unix_ms: u64,
 }
 
-/// Validated local `.gcode.3mf` to upload over FTPS once approved.
+/// Immutable copy of a validated `.gcode.3mf` to upload over FTPS once approved.
+///
+/// `local_path` is a private `0600` copy made at staging time, never the agent-supplied path.
+/// PRINT-07 must re-hash it against `sha256_hex` / `size_bytes` before dispatch and refuse
+/// on any mismatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedUpload {
     pub local_path: PathBuf,
     pub target: UploadTarget,
+    pub sha256_hex: String,
+    pub size_bytes: u64,
 }
 
 /// One validated physical action awaiting a human decision.
@@ -244,7 +250,9 @@ impl ApprovalQueue for InMemoryApprovalQueue {
     }
 }
 
-fn system_unix_ms() -> u64 {
+/// Current wall-clock time in Unix milliseconds (`0` before the epoch).
+#[must_use]
+pub fn system_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

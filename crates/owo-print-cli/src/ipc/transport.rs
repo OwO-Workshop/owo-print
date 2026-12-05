@@ -13,16 +13,12 @@ use std::time::Duration;
 
 use crate::ipc::error::IpcError;
 use crate::ipc::peer::{PeerCredentials, verify_peer};
+use crate::secure_fs::{ensure_private_dir, euid};
 
 /// macOS `sockaddr_un.sun_path` capacity minus trailing NUL byte.
 pub const MAX_SUN_PATH_BYTES: usize = 103;
 
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
-
-fn current_euid() -> u32 {
-    // SAFETY: `geteuid()` is thread-safe and infallible.
-    unsafe { libc::geteuid() }
-}
 
 /// Validates a Unix socket path against traversal (`..`), NUL/control bytes, and macOS `sun_path` cap.
 pub fn validate_socket_path(path: &Path) -> Result<(), IpcError> {
@@ -74,7 +70,7 @@ pub fn verify_socket_dir(dir: &Path) -> Result<(), IpcError> {
             reason: "socket parent is not a directory".into(),
         });
     }
-    let expected_uid = current_euid();
+    let expected_uid = euid();
     let uid = meta.uid();
     let mode = meta.mode() & 0o7777;
     if uid != expected_uid {
@@ -120,7 +116,7 @@ pub fn verify_socket_file(path: &Path) -> Result<(), IpcError> {
             reason: "path exists and is not a Unix domain socket".into(),
         });
     }
-    let expected_uid = current_euid();
+    let expected_uid = euid();
     let uid = meta.uid();
     let mode = meta.mode() & 0o7777;
     if uid != expected_uid {
@@ -148,6 +144,8 @@ pub fn verify_socket_file(path: &Path) -> Result<(), IpcError> {
 pub struct UnixIpcListener {
     listener: UnixListener,
     path: PathBuf,
+    /// `(dev, ino)` of the socket this listener bound, so `Drop` never unlinks a successor's.
+    bound_id: (u64, u64),
 }
 
 impl UnixIpcListener {
@@ -161,16 +159,10 @@ impl UnixIpcListener {
             reason: "socket path has no parent directory".into(),
         })?;
 
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|source| IpcError::Io {
+        if fs::symlink_metadata(parent).is_err() {
+            ensure_private_dir(parent).map_err(|source| IpcError::Io {
                 path: parent.to_path_buf(),
                 source,
-            })?;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                IpcError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                }
             })?;
         }
         verify_socket_dir(parent)?;
@@ -234,10 +226,15 @@ impl UnixIpcListener {
             }
         })?;
         verify_socket_file(path)?;
+        let meta = fs::symlink_metadata(path).map_err(|source| IpcError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
 
         Ok(Self {
             listener,
             path: path.to_path_buf(),
+            bound_id: (meta.dev(), meta.ino()),
         })
     }
 
@@ -256,25 +253,16 @@ impl UnixIpcListener {
         let creds = verify_peer(stream.as_raw_fd())?;
         Ok((stream, creds))
     }
-
-    /// Sets non-blocking mode on the underlying listener.
-    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), IpcError> {
-        self.listener
-            .set_nonblocking(nonblocking)
-            .map_err(|source| IpcError::Io {
-                path: self.path.clone(),
-                source,
-            })
-    }
 }
 
 impl Drop for UnixIpcListener {
     fn drop(&mut self) {
         if let Ok(meta) = fs::symlink_metadata(&self.path)
             && meta.file_type().is_socket()
-            && !meta.file_type().is_symlink()
+            && (meta.dev(), meta.ino()) == self.bound_id
+            && let Err(err) = fs::remove_file(&self.path)
         {
-            let _ = fs::remove_file(&self.path);
+            eprintln!("owo-print: could not remove {}: {err}", self.path.display());
         }
     }
 }

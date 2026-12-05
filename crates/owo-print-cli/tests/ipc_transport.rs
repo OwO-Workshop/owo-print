@@ -13,10 +13,12 @@ use std::thread;
 use std::time::Duration;
 
 use common::{TestDir, TestResult, fleet};
+use owo_print_cli::daemon::{ConnectionGate, serve_next};
 use owo_print_cli::ipc::{
     HealthStatus, IpcError, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, RpcClient, SERVICE_RPC_VERSION,
     UnixIpcListener, read_frame_bytes, serve_rpc_connection, write_frame,
 };
+use owo_print_cli::paths::Paths;
 use owo_print_cli::service::PrintService;
 use serde_json::{Value, json};
 
@@ -60,6 +62,69 @@ fn bind_creates_0600_socket_inside_0700_dir_and_unlinks_on_drop() -> TestResult 
 
     drop(listener);
     assert!(!socket.exists());
+    Ok(())
+}
+
+#[test]
+fn bind_creates_every_missing_parent_as_0700() -> TestResult {
+    let dir = TestDir::new()?;
+    let socket = dir.path().join("a").join("b").join("c.sock");
+    let _listener = UnixIpcListener::bind(&socket)?;
+    for parent in [dir.path().join("a"), dir.path().join("a").join("b")] {
+        assert_eq!(
+            fs::metadata(&parent)?.mode() & 0o777,
+            0o700,
+            "{}",
+            parent.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dropping_a_stale_listener_keeps_a_newer_socket_at_the_same_path() -> TestResult {
+    let dir = TestDir::new()?;
+    let socket = dir.path().join("c.sock");
+    let old = UnixIpcListener::bind(&socket)?;
+    fs::remove_file(&socket)?;
+    let new = UnixIpcListener::bind(&socket)?;
+    drop(old);
+    assert!(
+        socket.exists(),
+        "old listener must not unlink its successor's socket"
+    );
+    drop(new);
+    assert!(!socket.exists());
+    Ok(())
+}
+
+#[test]
+fn daemon_caps_connections_and_times_out_idle_peers() -> TestResult {
+    let dir = TestDir::new()?;
+    let socket = dir.path().join("c.sock");
+    let listener = UnixIpcListener::bind(&socket)?;
+    let service = Arc::new(PrintService::new(
+        Default::default(),
+        &Paths::rooted_at(dir.path()),
+    ));
+    let gate = ConnectionGate::new(1);
+    let io_timeout = Duration::from_millis(200);
+
+    let mut idle = RpcClient::connect(&socket, TIMEOUT)?;
+    let held = serve_next(&listener, &service, &gate, io_timeout)?.ok_or("first peer refused")?;
+    idle.ping()?;
+
+    let mut refused = RpcClient::connect(&socket, TIMEOUT)?;
+    assert!(serve_next(&listener, &service, &gate, io_timeout)?.is_none());
+    assert!(refused.ping().is_err(), "peer over the cap must be closed");
+
+    // The idle peer's read timeout ends its thread and frees the slot.
+    held.join().map_err(|_| "connection thread panicked")?;
+    let mut next = RpcClient::connect(&socket, TIMEOUT)?;
+    let served = serve_next(&listener, &service, &gate, io_timeout)?.ok_or("slot not freed")?;
+    assert!(next.ping()?.ok);
+    drop(next);
+    served.join().map_err(|_| "connection thread panicked")?;
     Ok(())
 }
 
@@ -141,7 +206,7 @@ fn frames_are_capped_at_one_mebibyte() -> TestResult {
 fn rpc_round_trip_ping_health_describe_and_tools_call() -> TestResult {
     let dir = TestDir::new()?;
     let socket = dir.path().join("print").join("control.sock");
-    let service = PrintService::new(fleet()?, dir.path().join("snaps"));
+    let service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
     let server = spawn_server(&socket, service, 1)?;
 
     let mut client = RpcClient::connect(&socket, TIMEOUT)?;
@@ -178,7 +243,7 @@ fn rpc_round_trip_ping_health_describe_and_tools_call() -> TestResult {
 fn health_reports_degraded_with_config_error_and_wire_names_match_owo_ipc() -> TestResult {
     let dir = TestDir::new()?;
     let socket = dir.path().join("c.sock");
-    let mut service = PrintService::new(Default::default(), dir.path().join("snaps"));
+    let mut service = PrintService::new(Default::default(), &Paths::rooted_at(dir.path()));
     service.config_error = Some("print.toml failed".to_owned());
     let server = spawn_server(&socket, service, 1)?;
 

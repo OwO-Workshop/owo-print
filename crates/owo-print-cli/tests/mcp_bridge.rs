@@ -17,7 +17,8 @@ use common::{TestDir, TestResult, fleet};
 use owo_print_cli::descriptor::{SERVICE_DESCRIPTION, ServiceDescriptor, write_descriptor};
 use owo_print_cli::ipc::{UnixIpcListener, serve_rpc_connection};
 use owo_print_cli::mcp::{
-    MCP_PROTOCOL_VERSION, McpBridge, PolicyTier, load_print_tier, parse_print_tier, tools_for_tier,
+    AuditSettings, MCP_PROTOCOL_VERSION, McpBridge, PolicyTier, load_policy, parse_policy,
+    tools_for_tier,
 };
 use owo_print_cli::paths::{DEFAULT_SOCKET_DISPLAY, Paths};
 use owo_print_cli::service::PrintService;
@@ -68,6 +69,10 @@ fn tool_count(bridge: &McpBridge) -> Result<usize, Box<dyn std::error::Error>> {
         .len())
 }
 
+fn parse_print_tier(raw: &str) -> Result<PolicyTier, String> {
+    parse_policy(raw).map(|p| p.tier)
+}
+
 #[test]
 fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
     assert_eq!(
@@ -94,9 +99,41 @@ fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
         "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"everything\"",
         "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\n",
         "schema_version = 1\ndefault_action = \"allow\"\nservices = 3",
+        // Unknown keys anywhere the schema is closed.
+        "schema_version = 1\ndefault_action = \"allow\"\nservcies = {}",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.printer]\nmode = \"allow\"",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"allow\"\nyolo = true",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nverbose = true",
+        // Schema consts that must hold.
+        "schema_version = 1\ndefault_action = \"allow\"\nfail_closed_on_invalid = false",
+        "schema_version = 1\ndefault_action = \"allow\"\nimmutable_via_mcp = false",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"allow\"\nrequire_approval_for_physical_actions = false",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"allow\"\nallow_unapproved_start_print = true",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"allow\"\nallow_unapproved_temps = true",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"allow\"\nallow_unapproved_stop_print = true",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"allow\"\nallow_unapproved_gcode = true",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.print]\nmode = \"allow\"\nallow_public_ip_connections = true",
+        "schema_version = 1\ndefault_action = \"allow\"\n[audit]\nmax_file_bytes = 10",
     ] {
         assert!(parse_print_tier(bad).is_err(), "{bad:?} must fail closed");
     }
+    let full = parse_policy(
+        "schema_version = 1\ndefault_action = \"off\"\nfail_closed_on_invalid = true\n\
+         immutable_via_mcp = true\n[services.print]\nmode = \"prompt-user\"\n\
+         require_approval_for_physical_actions = true\nallow_unapproved_gcode = false\n\
+         [services.control]\nmode = \"prompt-user\"\n[profiles.ci]\ndescription = \"x\"\n\
+         [audit]\nenabled = false\nmax_file_bytes = 65536\nredact_arguments = true\n",
+    );
+    assert_eq!(
+        full.map(|p| (p.tier, p.audit)),
+        Ok((
+            PolicyTier::PromptUser,
+            AuditSettings {
+                enabled: false,
+                max_file_bytes: 65_536
+            }
+        ))
+    );
     assert_eq!(tools_for_tier(PolicyTier::Off).len(), 0);
     assert_eq!(tools_for_tier(PolicyTier::ReadOnly).len(), 8);
     assert!(
@@ -132,7 +169,7 @@ fn tools_list_is_empty_for_missing_malformed_0644_or_symlinked_policy() -> TestR
     fs::remove_file(paths.mcp_policy())?;
     symlink(&real, paths.mcp_policy())?;
     assert_eq!(tool_count(&bridge)?, 0, "symlinked policy");
-    assert!(load_print_tier(&paths.mcp_policy()).is_err());
+    assert!(load_policy(&paths.mcp_policy()).is_err());
     Ok(())
 }
 
@@ -172,7 +209,7 @@ fn tools_call_bridges_to_the_daemon_and_audits_without_argument_bodies() -> Test
     let mut bridge = bridge(&paths);
     bridge.socket_path = dir.path().join("c.sock");
     let listener = UnixIpcListener::bind(&bridge.socket_path)?;
-    let service = Arc::new(PrintService::new(fleet()?, paths.snapshot_dir()));
+    let service = Arc::new(PrintService::new(fleet()?, &paths));
     let server = thread::spawn(move || -> Result<(), String> {
         let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
         serve_rpc_connection(stream, &peer, service.as_ref()).map_err(|e| e.to_string())
@@ -287,6 +324,7 @@ fn descriptor_is_0600_in_0700_dir_and_matches_service_descriptor_shape() -> Test
     let user_home = Paths {
         home: dir.path().to_path_buf(),
         is_user_home: true,
+        config_dir_override: None,
     };
     assert_eq!(user_home.socket_display(), DEFAULT_SOCKET_DISPLAY);
 
@@ -297,4 +335,134 @@ fn descriptor_is_0600_in_0700_dir_and_matches_service_descriptor_shape() -> Test
         "must refuse to replace a symlink"
     );
     Ok(())
+}
+
+fn ping_request(id: u64) -> String {
+    format!(
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": id, "method": "ping" })
+    )
+}
+
+#[test]
+fn oversized_stdin_line_is_discarded_whole_before_resuming() -> TestResult {
+    let dir = TestDir::new()?;
+    let bridge = bridge(&Paths::rooted_at(dir.path()));
+    // A request smuggled after 1 MiB of padding on the same line must never run.
+    let input = format!(
+        "{}{}\n{}\n",
+        "x".repeat(owo_print_cli::ipc::MAX_FRAME_BYTES + 10),
+        ping_request(7),
+        ping_request(8)
+    );
+    let mut out = Vec::new();
+    bridge.serve(Cursor::new(input), &mut out)?;
+    let replies: Vec<Value> = String::from_utf8(out)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["error"]["code"], json!(-32700));
+    assert_eq!(replies[1]["id"], json!(8));
+    Ok(())
+}
+
+struct FailingReader;
+
+impl std::io::Read for FailingReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("stdin gone"))
+    }
+}
+
+#[test]
+fn stdin_io_error_ends_the_loop_instead_of_spinning() -> TestResult {
+    let dir = TestDir::new()?;
+    let bridge = bridge(&Paths::rooted_at(dir.path()));
+    let mut out = Vec::new();
+    assert!(
+        bridge
+            .serve(std::io::BufReader::new(FailingReader), &mut out)
+            .is_err()
+    );
+    assert!(out.is_empty());
+    Ok(())
+}
+
+fn denied_call() -> Value {
+    json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "owo_print_pause_print", "arguments": {} } })
+}
+
+#[test]
+fn audit_honors_enabled_and_rotates_at_max_file_bytes() -> TestResult {
+    let dir = TestDir::new()?;
+    let paths = Paths::rooted_at(dir.path());
+    let bridge = bridge(&paths);
+    let audit = paths.audit_log();
+
+    write_policy(
+        &paths,
+        "schema_version = 1\ndefault_action = \"read-only\"\n[audit]\nenabled = false\n",
+        0o600,
+    )?;
+    run(&bridge, &[denied_call()])?;
+    assert!(!audit.exists(), "audit.enabled = false writes nothing");
+
+    write_policy(
+        &paths,
+        "schema_version = 1\ndefault_action = \"read-only\"\n[audit]\nmax_file_bytes = 65536\n",
+        0o600,
+    )?;
+    run(&bridge, &[denied_call()])?;
+    let one_line = fs::metadata(&audit)?.len();
+    let lines_per_file = 65_536 / one_line;
+    let calls: Vec<Value> = (0..=lines_per_file).map(|_| denied_call()).collect();
+    run(&bridge, &calls)?;
+    let mut rotated = audit.as_os_str().to_owned();
+    rotated.push(".1");
+    assert!(fs::metadata(&rotated)?.len() <= 65_536);
+    assert!(fs::metadata(&audit)?.len() <= 65_536);
+    assert!(fs::metadata(&audit)?.len() >= one_line);
+    Ok(())
+}
+
+#[test]
+fn audit_refuses_an_existing_log_that_is_not_private() -> TestResult {
+    let dir = TestDir::new()?;
+    let paths = Paths::rooted_at(dir.path());
+    let audit = paths.audit_log();
+    let parent = audit.parent().ok_or("no parent")?;
+    fs::create_dir_all(parent)?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    fs::write(&audit, b"")?;
+    fs::set_permissions(&audit, fs::Permissions::from_mode(0o644))?;
+    write_policy(&paths, &policy("read-only"), 0o600)?;
+
+    run(&bridge(&paths), &[denied_call()])?;
+    assert_eq!(
+        fs::read(&audit)?,
+        b"",
+        "a 0644 audit log must not be appended to"
+    );
+    Ok(())
+}
+
+#[test]
+fn owo_config_dir_override_moves_policy_and_descriptor() {
+    let paths = Paths {
+        home: Path::new("/h").to_path_buf(),
+        is_user_home: false,
+        config_dir_override: Some(Path::new("/cfg").to_path_buf()),
+    };
+    assert_eq!(paths.mcp_policy(), Path::new("/cfg/mcp-policy.toml"));
+    assert_eq!(paths.print_config(), Path::new("/cfg/print.toml"));
+    assert_eq!(
+        paths.service_descriptor(),
+        Path::new("/cfg/services/print.json")
+    );
+    assert_eq!(
+        paths.socket(),
+        Path::new("/h/Library/Application Support/owo/print/control.sock")
+    );
 }

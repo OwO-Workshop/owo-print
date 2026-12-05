@@ -37,8 +37,7 @@ pub fn verify_peer(fd: RawFd) -> Result<PeerCredentials, IpcError> {
         )));
     }
 
-    // SAFETY: `geteuid()` is infallible and thread-safe.
-    let expected_uid = unsafe { libc::geteuid() };
+    let expected_uid = crate::secure_fs::euid();
     if peer_uid != expected_uid {
         return Err(IpcError::PeerUidMismatch {
             peer_uid,

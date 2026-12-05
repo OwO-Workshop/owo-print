@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use owo_print_cli::daemon::{CONNECTION_IO_TIMEOUT, ConnectionGate, MAX_CONNECTIONS, serve_next};
 use owo_print_cli::descriptor::write_descriptor;
-use owo_print_cli::ipc::{UnixIpcListener, serve_rpc_connection};
+use owo_print_cli::ipc::UnixIpcListener;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
 use owo_print_slicer::{CliSlicerBackend, SlicerKind};
@@ -30,7 +31,7 @@ fn run() -> Result<(), String> {
     if let Some(ref err) = config_error {
         eprintln!("owo-printd: {err}");
     }
-    let mut service = PrintService::new(fleet, paths.snapshot_dir());
+    let mut service = PrintService::new(fleet, &paths);
     service.config_error = config_error;
     match CliSlicerBackend::discover(SlicerKind::Auto, None) {
         Ok(slicer) => service.slicer = Some(Arc::new(slicer)),
@@ -42,22 +43,12 @@ fn run() -> Result<(), String> {
     eprintln!("owo-printd: listening on {}", listener.path().display());
 
     let service = Arc::new(service);
+    let gate = ConnectionGate::new(MAX_CONNECTIONS);
     loop {
-        match listener.accept_verified() {
-            Ok((stream, peer)) => {
-                eprintln!("owo-printd: peer pid={:?} uid={}", peer.pid, peer.uid);
-                let service = Arc::clone(&service);
-                thread::spawn(move || {
-                    if let Err(err) = serve_rpc_connection(stream, &peer, service.as_ref()) {
-                        eprintln!("owo-printd: connection closed: {err}");
-                    }
-                });
-            }
-            Err(err) => {
-                eprintln!("owo-printd: rejected connection: {err}");
-                // Avoid a hot loop if accept keeps failing (e.g. fd exhaustion).
-                thread::sleep(Duration::from_millis(50));
-            }
+        if let Err(err) = serve_next(&listener, &service, &gate, CONNECTION_IO_TIMEOUT) {
+            eprintln!("owo-printd: rejected connection: {err}");
+            // Avoid a hot loop if accept keeps failing (e.g. fd exhaustion).
+            thread::sleep(Duration::from_millis(50));
         }
     }
 }

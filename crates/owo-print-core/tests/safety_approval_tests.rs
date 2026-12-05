@@ -179,6 +179,36 @@ fn gcode_filter_rejects_out_of_range_temperature_mcodes() {
 }
 
 #[test]
+fn heater_mcodes_accept_only_s_r_t_parameters() {
+    let caps = TempCaps::for_model(&PrinterModel::H2C);
+    let filter = GcodeFilter::strict();
+    assert!(
+        filter
+            .validate_lines(&lines(&["M104 S220 T1", "M109 R200", "M190 S60"]), &caps)
+            .is_ok()
+    );
+    for bad in [
+        "M104 S200 B400 F1",
+        "M104 I0",
+        "M109 S200 P1",
+        "M140 H0 S60",
+        "M141 X1",
+    ] {
+        assert!(
+            is_safety_rejected(&filter.validate_lines(&lines(&[bad]), &caps)),
+            "{bad} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn gcode_errors_report_one_based_line_numbers() {
+    let caps = TempCaps::for_model(&PrinterModel::H2C);
+    let err = GcodeFilter::strict().validate_lines(&lines(&["G28", "M303"]), &caps);
+    assert!(matches!(err, Err(PrintError::SafetyRejected(ref m)) if m.starts_with("line 2:")));
+}
+
+#[test]
 fn gcode_filter_bounds_line_count_and_length() {
     let caps = TempCaps::for_model(&PrinterModel::H2C);
     let filter = GcodeFilter::strict();
@@ -210,6 +240,20 @@ fn gcode_allowlist_only_overrides_blocklist_not_temperature_bounds() -> Result<(
         &filter.validate_lines(&lines(&["M303 S400"]), &caps)
     ));
 
+    let minor = GcodeFilter::with_allowlist(["M303"])?;
+    assert!(is_safety_rejected(
+        &minor.validate_lines(&lines(&["M303.1 S200"]), &caps)
+    ));
+    let exact_minor = GcodeFilter::with_allowlist(["M303.1"])?;
+    assert!(
+        exact_minor
+            .validate_lines(&lines(&["M303.1 S200"]), &caps)
+            .is_ok()
+    );
+    assert!(is_safety_rejected(
+        &exact_minor.validate_lines(&lines(&["M303 S200"]), &caps)
+    ));
+
     assert!(GcodeFilter::with_allowlist(["M500;M997"]).is_err());
     assert!(GcodeFilter::with_allowlist(["X5"]).is_err());
     assert!(GcodeFilter::with_allowlist([""]).is_err());
@@ -231,6 +275,10 @@ fn approval_id_is_prefixed_32_lowercase_hex_and_parse_is_strict() -> Result<(), 
     );
     assert_eq!(ApprovalId::parse(raw)?, a);
 
+    assert!(matches!(
+        ApprovalId::parse("apr_x"),
+        Err(PrintError::InvalidApprovalId(_))
+    ));
     for bad in [
         "",
         "apr_",

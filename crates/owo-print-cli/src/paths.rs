@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Home-relative OwO paths, overridable via `OWO_PRINT_HOME` so tests never touch `$HOME`.
+//! Home-relative OwO paths, overridable via `OWO_PRINT_HOME` so tests never touch `$HOME`,
+//! with `OWO_CONFIG_DIR` overriding the config dir as `owo-control` does.
 
 use std::ffi::OsString;
 use std::io;
@@ -8,6 +9,9 @@ use std::path::{Component, Path, PathBuf};
 
 /// Replaces `$HOME` as the root of every path below.
 pub const ENV_PRINT_HOME: &str = "OWO_PRINT_HOME";
+
+/// Replaces `~/.config/owo` (same variable as `owo-control`'s `owo-config`).
+pub const ENV_CONFIG_DIR: &str = "OWO_CONFIG_DIR";
 
 /// Canonical descriptor value for the default socket (`owo-control` expands `~`).
 pub const DEFAULT_SOCKET_DISPLAY: &str = "~/Library/Application Support/owo/print/control.sock";
@@ -18,6 +22,8 @@ pub struct Paths {
     pub home: PathBuf,
     /// `true` when `home` is the real `$HOME` (descriptor then uses `~/…`).
     pub is_user_home: bool,
+    /// `OWO_CONFIG_DIR` override for [`Paths::config_dir`].
+    pub config_dir_override: Option<PathBuf>,
 }
 
 impl Paths {
@@ -28,9 +34,14 @@ impl Paths {
         let raw = override_home
             .or_else(|| std::env::var_os("HOME"))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+        let config_dir_override = std::env::var_os(ENV_CONFIG_DIR)
+            .filter(|v| !v.is_empty())
+            .map(validate_home)
+            .transpose()?;
         Ok(Self {
             home: validate_home(raw)?,
             is_user_home,
+            config_dir_override,
         })
     }
 
@@ -40,12 +51,15 @@ impl Paths {
         Self {
             home: home.to_path_buf(),
             is_user_home: false,
+            config_dir_override: None,
         }
     }
 
     #[must_use]
     pub fn config_dir(&self) -> PathBuf {
-        self.home.join(".config").join("owo")
+        self.config_dir_override
+            .clone()
+            .unwrap_or_else(|| self.home.join(".config").join("owo"))
     }
 
     /// `~/.config/owo/print.toml` (non-secret fleet profiles).
@@ -82,6 +96,18 @@ impl Paths {
         self.support_dir().join("print").join("snapshots")
     }
 
+    /// Private output dir for `owo_print_slice_model`.
+    #[must_use]
+    pub fn slices_dir(&self) -> PathBuf {
+        self.support_dir().join("print").join("slices")
+    }
+
+    /// Private dir holding immutable copies of staged uploads.
+    #[must_use]
+    pub fn upload_dir(&self) -> PathBuf {
+        self.support_dir().join("print").join("uploads")
+    }
+
     #[must_use]
     pub fn audit_log(&self) -> PathBuf {
         self.support_dir().join("mcp").join("audit.jsonl")
@@ -110,7 +136,7 @@ fn validate_home(raw: OsString) -> io::Result<PathBuf> {
     if bad {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "home directory must be an absolute path without '..' or control characters",
+            "home/config directory must be an absolute path without '..' or control characters",
         ));
     }
     Ok(path)

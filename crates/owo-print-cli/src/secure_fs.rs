@@ -7,7 +7,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-fn euid() -> u32 {
+/// Effective user id of this process.
+pub(crate) fn euid() -> u32 {
     // SAFETY: `geteuid()` takes no arguments, cannot fail, and is thread-safe.
     unsafe { libc::geteuid() }
 }
