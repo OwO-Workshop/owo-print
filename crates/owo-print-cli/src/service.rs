@@ -10,13 +10,13 @@
 //! File arguments are confined: inputs must be regular non-symlink files inside the home
 //! root, slice outputs land only in the private `slices/` dir and never overwrite.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use owo_print_bambu::{BambuLanBackend, MoonrakerBackend};
@@ -135,6 +135,9 @@ pub struct PrintService {
     slice_lock: Mutex<()>,
     /// Held while an approved card dispatches, so dispatches never interleave.
     pub(crate) dispatch_lock: Mutex<()>,
+    /// Printers an approved start has taken the plate on and is still dispatching to; no
+    /// plate-clear card may be staged for them meanwhile. Written under the `queue.json` lock.
+    pub(crate) starts_in_flight: Mutex<BTreeSet<PrinterId>>,
     /// Process start, for `health` uptime.
     started: Instant,
 }
@@ -165,6 +168,7 @@ impl PrintService {
             queue_file: paths.queue_file(),
             slice_lock: Mutex::new(()),
             dispatch_lock: Mutex::new(()),
+            starts_in_flight: Mutex::new(BTreeSet::new()),
             started: Instant::now(),
         }
     }
@@ -380,6 +384,14 @@ impl PrintService {
             .map_err(|_| "last-use lock poisoned".to_owned())?
             .insert(id.clone(), Instant::now());
         Ok(())
+    }
+
+    /// The printers in [`Self::starts_in_flight`]. A poisoned lock still yields the set, so a
+    /// printer is never silently dropped from it.
+    pub(crate) fn in_flight(&self) -> MutexGuard<'_, BTreeSet<PrinterId>> {
+        self.starts_in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Connects the printer if needed and returns its telemetry, waiting for the first report.

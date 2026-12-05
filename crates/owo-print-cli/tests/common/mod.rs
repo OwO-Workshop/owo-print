@@ -111,6 +111,8 @@ pub struct SimBackend {
     /// Restamp the current telemetry on `PushAll`, like a live printer's reply; else stay
     /// silent. Unset telemetry stays unset either way.
     pub answers_pushall: AtomicBool,
+    /// Keep `upload_3mf` in flight (after counting it) until cleared, as a slow FTPS upload.
+    pub hold_upload: AtomicBool,
 }
 
 impl SimBackend {
@@ -127,6 +129,7 @@ impl SimBackend {
             connects: AtomicUsize::new(0),
             disconnects: AtomicUsize::new(0),
             answers_pushall: AtomicBool::new(false),
+            hold_upload: AtomicBool::new(false),
         }
     }
 
@@ -181,6 +184,9 @@ impl PrinterBackend for SimBackend {
         _on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         self.uploads.fetch_add(1, Ordering::SeqCst);
+        while self.hold_upload.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let bytes = fs::read(local_path)?;
         let sha256_hex = if self.corrupt_upload.load(Ordering::SeqCst) {
             "f".repeat(64)

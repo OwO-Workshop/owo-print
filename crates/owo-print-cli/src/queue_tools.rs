@@ -37,6 +37,16 @@ struct AddArgs {
     title: Option<String>,
 }
 
+/// One plate-watch sweep.
+#[derive(Debug, Default)]
+pub struct PlateSweep {
+    /// Printers whose fresh telemetry was fed to the plate gate.
+    pub fed: usize,
+    /// One `'<printer>': <error>` per printing printer that could not be read; the daemon
+    /// logs them once per distinct set.
+    pub printer_errors: Vec<String>,
+}
+
 /// `owo_print_queue_list` arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +118,13 @@ impl PrintService {
         // Best effort: a reachable printer's state is observed before the plate is judged.
         let _ = self.call("owo_print_get_status", json!({ "printer_id": profile.id }));
         let lock = store.lock()?;
+        // Checked under the queue lock, the lock an approved start marks it under.
+        if self.in_flight().contains(&profile.id) {
+            return Err(format!(
+                "a print start to '{}' is still in flight; stage the plate-clear card once it ends",
+                profile.id
+            ));
+        }
         let mut queue = lock.load()?;
         let plate = queue.plate(&profile.id);
         queue
@@ -147,21 +164,22 @@ impl PrintService {
 
     /// Daemon-side plate watch: reads live telemetry (connecting if needed) for every printer
     /// whose plate is `Printing` and feeds it to the gate, so a finish is recorded even when
-    /// nobody polls. Returns how many printers had fresh telemetry to feed.
+    /// nobody polls.
     ///
     /// Fails only when `queue.json` is unreadable; a printer that is offline, has no backend
-    /// or left the fleet is logged and skipped, and one with stale telemetry is skipped.
-    pub fn watch_plates(&self) -> Result<usize, String> {
-        let mut read = 0;
-        // shortcut: printers are read one after another and each failure logs every sweep; add
-        // per-printer backoff (as the camera worker has) if offline printing printers get common.
+    /// or left the fleet is skipped with its error in [`PlateSweep::printer_errors`], and one
+    /// with stale telemetry is skipped.
+    pub fn watch_plates(&self) -> Result<PlateSweep, String> {
+        let mut sweep = PlateSweep::default();
+        // shortcut: printers are read one after another and an offline one is retried every
+        // sweep; add per-printer backoff (as the camera worker has) if they get common.
         for id in self.printing_plates()? {
             match self.printer(id.as_str()).and_then(|p| self.telemetry(p)) {
-                Ok(t) => read += usize::from(self.observe_plate(&id, &t)),
-                Err(err) => eprintln!("owo-printd: plate watch for '{id}': {err}"),
+                Ok(t) => sweep.fed += usize::from(self.observe_plate(&id, &t)),
+                Err(err) => sweep.printer_errors.push(format!("'{id}': {err}")),
             }
         }
-        Ok(read)
+        Ok(sweep)
     }
 
     /// Printers whose plate is `Printing`, from a lockless read of `queue.json`.

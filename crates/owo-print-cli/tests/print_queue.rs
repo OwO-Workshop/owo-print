@@ -429,7 +429,7 @@ fn the_plate_watch_records_a_finish_nobody_polled_and_keeps_the_link_up() -> Tes
     let dir = TestDir::new()?;
     let (service, sim) = setup(&dir)?;
     assert_eq!(
-        service.watch_plates()?,
+        service.watch_plates()?.fed,
         0,
         "no printing plate, nothing to watch"
     );
@@ -443,7 +443,7 @@ fn the_plate_watch_records_a_finish_nobody_polled_and_keeps_the_link_up() -> Tes
     queue(&service, &["start", "--printer", "h2c-desk"])?;
     set_state(&sim, GcodeState::Running);
 
-    assert_eq!(service.watch_plates()?, 1);
+    assert_eq!(service.watch_plates()?.fed, 1);
     assert!(matches!(
         plate(&service)?,
         PlateReadiness::Printing { started: true, .. }
@@ -463,7 +463,7 @@ fn the_plate_watch_records_a_finish_nobody_polled_and_keeps_the_link_up() -> Tes
         }
     ));
     assert_eq!(
-        service.watch_plates()?,
+        service.watch_plates()?.fed,
         0,
         "an ended job is no longer watched"
     );
@@ -579,7 +579,11 @@ fn an_approved_adhoc_start_locks_the_plate_so_the_queue_cannot_offer_onto_it() -
     assert!(next.is_err_and(|e| e.contains("printing")));
 
     set_state(&sim, GcodeState::Running);
-    assert_eq!(service.watch_plates()?, 1, "the ad-hoc print is watched");
+    assert_eq!(
+        service.watch_plates()?.fed,
+        1,
+        "the ad-hoc print is watched"
+    );
     set_state(&sim, GcodeState::Finish);
     service.watch_plates()?;
     assert!(matches!(
@@ -615,13 +619,13 @@ fn stale_telemetry_never_moves_the_plate() -> TestResult {
     add(&service, &dir, "one.gcode.3mf")?;
     queue(&service, &["start", "--printer", "h2c-desk"])?;
     set_stale_state(&sim, GcodeState::Running)?;
-    assert_eq!(service.watch_plates()?, 0, "stale telemetry is skipped");
+    assert_eq!(service.watch_plates()?.fed, 0, "stale telemetry is skipped");
     assert!(matches!(
         plate(&service)?,
         PlateReadiness::Printing { started: false, .. }
     ));
     set_state(&sim, GcodeState::Running);
-    assert_eq!(service.watch_plates()?, 1);
+    assert_eq!(service.watch_plates()?.fed, 1);
 
     set_stale_state(&sim, GcodeState::Finish)?;
     service.watch_plates()?;
@@ -686,4 +690,99 @@ fn the_plate_watch_logs_each_distinct_error_once() {
         corrupt(),
         "an error after a recovery logs again"
     );
+}
+
+#[test]
+fn a_plate_clear_cannot_be_staged_while_a_start_is_still_uploading() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    let adhoc = adhoc_start(&service, &dir, "one.gcode.3mf")?;
+    let id = approval_id(&adhoc)?;
+    sim.hold_upload.store(true, Ordering::SeqCst);
+    thread::scope(|scope| -> TestResult {
+        let approving =
+            scope.spawn(|| service.resolve_approval(&id, ApprovalDecision::Approve, false));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sim.uploads.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sim.uploads.load(Ordering::SeqCst), 1, "upload in flight");
+        let mid = queue(&service, &["confirm-clear", "--printer", "h2c-desk"]);
+        sim.hold_upload.store(false, Ordering::SeqCst);
+        let approved = approving.join().map_err(|_| "approval thread panicked")?;
+        assert!(approved.is_ok(), "{approved:?}");
+        assert!(
+            mid.as_ref().is_err_and(|e| e.contains("in flight")),
+            "{mid:?}"
+        );
+        Ok(())
+    })?;
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::Printing { started: false, .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_plate_clear_card_staged_before_a_start_was_approved_goes_stale() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = setup(&dir)?;
+    add(&service, &dir, "one.gcode.3mf")?;
+    let start = queue(&service, &["start", "--printer", "h2c-desk"])?;
+    let clear = queue(&service, &["confirm-clear", "--printer", "h2c-desk"])?;
+    service.resolve_approval(&approval_id(&start)?, ApprovalDecision::Approve, false)?;
+    let cleared = service.resolve_approval(&approval_id(&clear)?, ApprovalDecision::Approve, false);
+    assert!(cleared.is_err_and(|e| e.contains("stale")));
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::Printing { started: false, .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_failed_start_dispatch_says_the_plate_stays_locked_and_how_to_clear_it() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    let adhoc = adhoc_start(&service, &dir, "one.gcode.3mf")?;
+    let id = approval_id(&adhoc)?;
+    sim.corrupt_upload.store(true, Ordering::SeqCst);
+    let failed = service.resolve_approval(&id, ApprovalDecision::Approve, false);
+    let names_fix =
+        |e: &str| e.contains("plate stays locked") && e.contains(owo_print_core::PLATE_CLEAR_TOOL);
+    assert!(failed.as_ref().is_err_and(|e| names_fix(e)), "{failed:?}");
+    let card = service.approval_card(&id)?;
+    assert!(card["outcome"].as_str().is_some_and(names_fix), "{card}");
+    assert!(matches!(plate(&service)?, PlateReadiness::Printing { .. }));
+    Ok(())
+}
+
+#[test]
+fn the_plate_watch_returns_an_offline_printing_printers_error_for_the_daemon_to_dedupe()
+-> TestResult {
+    let dir = TestDir::new()?;
+    let (mut service, _sim) = setup(&dir)?;
+    service.fleet.safety.require_live_bed_frame = false;
+    let file = dir
+        .path()
+        .join("prints/one.gcode.3mf")
+        .display()
+        .to_string();
+    queue(&service, &["add", &file, "--printer", "p1s-shelf"])?;
+    queue(&service, &["start", "--printer", "p1s-shelf"])?;
+    let first = service.watch_plates()?;
+    let second = service.watch_plates()?;
+    assert_eq!(first.fed, 0);
+    assert_eq!(first.printer_errors.len(), 1);
+    assert!(first.printer_errors[0].contains("p1s-shelf"));
+    assert_eq!(
+        first.printer_errors, second.printer_errors,
+        "stable text dedupes"
+    );
+    let mut last = None;
+    let joined = |s: &owo_print_cli::queue_tools::PlateSweep| Some(s.printer_errors.join("; "));
+    assert!(new_error(&mut last, joined(&first)).is_some());
+    assert_eq!(new_error(&mut last, joined(&second)), None, "logged once");
+    Ok(())
 }

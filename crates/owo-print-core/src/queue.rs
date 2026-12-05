@@ -329,9 +329,11 @@ impl PrintQueue {
     /// Takes the plate for human-approved start card `card`, before anything is sent: a
     /// `Ready` plate (an ad-hoc start) goes `Printing`, not yet started, under a fresh job id
     /// that names no queued job, so the queue can't offer its next job onto it. A plate a
-    /// queue start already locked for `card` is left as it is. Fails as [`Self::may_start`].
+    /// queue start already locked for `card` is left as it is. Either way, a plate-clear card
+    /// staged before this start goes stale. Fails as [`Self::may_start`].
     pub fn take_for_start(&mut self, printer: &PrinterId, card: &str) -> Result<(), PrintError> {
         self.may_start(printer, Some(card))?;
+        self.clear_cards.remove(printer);
         if self.plate(printer) != PlateReadiness::Ready {
             return Ok(());
         }
