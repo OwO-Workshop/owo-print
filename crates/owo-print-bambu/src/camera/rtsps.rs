@@ -1554,19 +1554,19 @@ impl PipedVideoToolboxDecoder {
 /// Spawns the decoder for `mode` with two threads: one writes queued access units to its stdin,
 /// one splits its stdout into JPEG frames and sends them on `frame_tx`.
 ///
-/// Returns `None` for `RawAnnexB`, or for `AutoVideoToolbox` when `ffmpeg` is not on `PATH`. The
-/// stdout thread sends at most one error, then exits. Fails with `ProtocolError` when the spawn
-/// fails for any other reason, a pipe is missing, or a thread cannot start.
+/// Returns `None` for `RawAnnexB`. The stdout thread sends at most one error, then exits. Fails
+/// with `DecoderMissing` when the decoder binary is not found, and with `ProtocolError` when the
+/// spawn fails for any other reason, a pipe is missing, or a thread cannot start.
 fn spawn_videotoolbox_decoder(
     mode: &RtspsDecoderMode,
     codec: RtspsVideoCodec,
     max_frame_bytes: usize,
     frame_tx: mpsc::Sender<Result<CameraFrame, PrintError>>,
 ) -> Result<Option<PipedVideoToolboxDecoder>, PrintError> {
-    let (binary_path, allow_missing_fallback): (&Path, bool) = match mode {
+    let binary_path: &Path = match mode {
         RtspsDecoderMode::RawAnnexB => return Ok(None),
-        RtspsDecoderMode::AutoVideoToolbox => (Path::new(DEFAULT_FFMPEG_BIN), true),
-        RtspsDecoderMode::CustomBinary(path) => (path.as_path(), false),
+        RtspsDecoderMode::AutoVideoToolbox => Path::new(DEFAULT_FFMPEG_BIN),
+        RtspsDecoderMode::CustomBinary(path) => path.as_path(),
     };
 
     let args = build_ffmpeg_videotoolbox_args(codec);
@@ -1579,8 +1579,12 @@ fn spawn_videotoolbox_decoder(
 
     let mut child = match spawn_res {
         Ok(child) => child,
-        Err(err) if err.kind() == io::ErrorKind::NotFound && allow_missing_fallback => {
-            return Ok(None);
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(PrintError::DecoderMissing(format!(
+                "'{}' not found; install it with `brew install ffmpeg` to get JPEG frames from \
+                 H2C/H2D/X1 RTSPS cameras",
+                binary_path.display()
+            )));
         }
         Err(err) => {
             return Err(PrintError::ProtocolError(format!(
@@ -1777,5 +1781,22 @@ fn decode_b64_byte(byte: u8) -> Result<u8, PrintError> {
         _ => Err(PrintError::ProtocolError(
             "invalid base64 character in SDP parameter".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_decoder_binary_is_a_typed_error_with_an_install_hint() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mode = RtspsDecoderMode::CustomBinary("/nonexistent/owo-print-ffmpeg".into());
+        let res = spawn_videotoolbox_decoder(&mode, RtspsVideoCodec::H264, 1024, tx);
+        assert!(
+            matches!(&res, Err(PrintError::DecoderMissing(msg)) if msg.contains("brew install ffmpeg")),
+            "want DecoderMissing with an install hint, got ok={}",
+            res.is_ok()
+        );
     }
 }

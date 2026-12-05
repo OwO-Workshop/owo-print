@@ -100,8 +100,8 @@ pub const fn resolve_camera_protocol(
 /// Video decoding mode for H2C/H2D/X1 RTSPS (`:322`) streams on Apple Silicon.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RtspsDecoderMode {
-    /// Pipe demuxed Annex-B NALUs into `ffmpeg -hwaccel videotoolbox` to emit JPEG `CameraFrame`s,
-    /// falling back to `CameraFrameFormat::H264AnnexB` if `ffmpeg` is not installed.
+    /// Pipe demuxed Annex-B NALUs into `ffmpeg -hwaccel videotoolbox` to emit JPEG `CameraFrame`s;
+    /// fails with `PrintError::DecoderMissing` if `ffmpeg` is not on `PATH`.
     #[default]
     AutoVideoToolbox,
     /// Emit demuxed H.264 Annex-B NALUs directly without spawning a decoder process.
