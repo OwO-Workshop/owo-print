@@ -958,8 +958,8 @@ async fn rtsps_piped_decoder_emits_jpeg_frames_and_kills_child_on_drop() -> Resu
     let streamer = BambuCameraStreamer::new(cfg, creds)?;
     let mut stream = streamer.start_stream().await?;
 
-    // Allow headroom for macOS first-exec provenance evaluation on freshly written test scripts.
-    let frame = timeout(Duration::from_secs(15), stream.recv())
+    // macOS assesses a freshly written script at first exec; under load that alone outlasts 15 s.
+    let frame = timeout(Duration::from_secs(300), stream.recv())
         .await
         .map_err(|_| {
             PrintError::ProtocolError("timed out waiting for piped JPEG frame".to_owned())
