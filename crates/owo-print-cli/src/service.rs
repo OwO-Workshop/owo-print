@@ -1117,11 +1117,11 @@ fn klipper_start(
 ///
 /// Fails on an over-cap or non-numeric target, a `TARGET` for any other heater above the chamber cap, or a read error.
 /// Targets set inside printer-side macros are Klipper's own `max_temp` to enforce.
-fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), String> {
-    let file = fs::File::open(path).map_err(|err| format!("staged .gcode unreadable: {err}"))?;
+pub(crate) fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), String> {
+    let file = open_regular(path).map_err(|err| format!(".gcode unreadable: {err}"))?;
     let (mut nozzle, mut bed) = (0u16, 0u16);
-    for line in io::BufReader::new(file).split(b'\n') {
-        let line = line.map_err(|err| format!("staged .gcode unreadable: {err}"))?;
+    for line in io::BufReader::new(file.take(MAX_ARCHIVE_FILE_BYTES)).split(b'\n') {
+        let line = line.map_err(|err| format!(".gcode unreadable: {err}"))?;
         let text = String::from_utf8_lossy(&line);
         let code = text
             .split(';')
@@ -1170,8 +1170,8 @@ fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), Stri
             };
             let target: f64 = value.parse().map_err(|_| {
                 format!(
-                    "staged .gcode has a non-numeric {kind} target in '{}'",
-                    text.trim()
+                    ".gcode has a non-numeric {kind} target in '{}'",
+                    text.trim().chars().take(80).collect::<String>()
                 )
             })?;
             let checked = match kind {
@@ -1179,7 +1179,7 @@ fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), Stri
                 "bed" => caps.validate_bed(target.ceil()),
                 _ => caps.validate_chamber(target.ceil()),
             }
-            .map_err(|err| format!("staged .gcode: {err}"))?;
+            .map_err(|err| format!(".gcode: {err}"))?;
             match kind {
                 "nozzle" => nozzle = nozzle.max(checked),
                 "bed" => bed = bed.max(checked),
@@ -1196,7 +1196,7 @@ pub(crate) fn artifact_name(field: &str, name: &str) -> Result<(), String> {
 }
 
 /// Requires a name ending in `extension`, of `[A-Za-z0-9._-]`, not hidden, at most 128 bytes.
-fn named_file(field: &str, name: &str, extension: &str) -> Result<(), String> {
+pub(crate) fn named_file(field: &str, name: &str, extension: &str) -> Result<(), String> {
     let ok = name.len() <= MAX_ARTIFACT_NAME_BYTES
         && name.len() > extension.len()
         && name.ends_with(extension)
@@ -1228,16 +1228,9 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Copies at most `max_bytes` from `source` (`O_NOFOLLOW`) into `out`, returning
-/// `(sha256 hex, size)`; pass `io::sink()` to only hash.
-///
-/// Fails if `source` is a symlink or not a regular file, or the file is larger than
-/// `max_bytes`; partial output is left for the caller to remove.
-pub(crate) fn copy_hashed(
-    source: &Path,
-    out: &mut impl Write,
-    max_bytes: u64,
-) -> io::Result<(String, u64)> {
+/// Opens `source` for reading without following a symlink or blocking on a FIFO; fails unless
+/// it is a regular file.
+fn open_regular(source: &Path) -> io::Result<fs::File> {
     let src = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -1248,7 +1241,20 @@ pub(crate) fn copy_hashed(
             "not a regular file",
         ));
     }
-    let mut reader = src.take(max_bytes + 1);
+    Ok(src)
+}
+
+/// Copies at most `max_bytes` from `source` (`O_NOFOLLOW`) into `out`, returning
+/// `(sha256 hex, size)`; pass `io::sink()` to only hash.
+///
+/// Fails if `source` is a symlink or not a regular file, or the file is larger than
+/// `max_bytes`; partial output is left for the caller to remove.
+pub(crate) fn copy_hashed(
+    source: &Path,
+    out: &mut impl Write,
+    max_bytes: u64,
+) -> io::Result<(String, u64)> {
+    let mut reader = open_regular(source)?.take(max_bytes + 1);
     let mut hasher = Sha256::new();
     let mut size = 0u64;
     let mut buf = vec![0u8; 64 * 1024];

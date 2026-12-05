@@ -262,7 +262,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
         ),
         tool(
             "owo_print_queue_add",
-            "Queue a local sliced .gcode.3mf (checked and SHA-256 pinned) for a printer; printer_id defaults to default_printer. Never starts it.",
+            "Queue a local sliced .gcode.3mf (a plain .gcode on a klipper-moonraker printer; checked and SHA-256 pinned) for a printer; printer_id defaults to default_printer. Never starts it.",
             schema(
                 json!({
                     "file_path": path(),

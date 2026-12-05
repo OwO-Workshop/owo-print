@@ -9,7 +9,7 @@ use owo_print_core::{AccessCode, CredentialStore, PrintError};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::time::timeout;
 
-use crate::tls::PinnedLanCertVerifier;
+use crate::tls::{PinnedLanCertVerifier, handshake_pin_mismatch};
 
 /// Loads the printer's LAN Access Code from `credentials`, failing closed with `KeychainError`
 /// when absent.
@@ -38,6 +38,19 @@ pub(crate) fn map_tls_error(
         };
     }
     PrintError::ProtocolError(format!("{context}: {err}"))
+}
+
+/// Maps a `tokio-rustls` handshake failure to `PrintError::TlsPinMismatch` only when this
+/// handshake itself failed the pin check, else `PrintError::ProtocolError`. For transports
+/// sharing one verifier, where [`map_tls_error`]'s last-recorded mismatch may be another's.
+pub(crate) fn map_handshake_error(context: &str, err: &std::io::Error) -> PrintError {
+    match handshake_pin_mismatch(err) {
+        Some(m) => PrintError::TlsPinMismatch {
+            expected: m.expected,
+            actual: m.actual,
+        },
+        None => PrintError::ProtocolError(format!("{context}: {err}")),
+    }
 }
 
 /// Reads a single newline-delimited UTF-8 control line bounded by `max_line_bytes` and `io_timeout`.

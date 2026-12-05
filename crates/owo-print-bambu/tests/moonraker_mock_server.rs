@@ -7,7 +7,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1005,6 +1005,56 @@ async fn a_webcam_front_with_another_certificate_is_refused() -> Result<(), Prin
     assert!(
         camera_requests(&other_cert).is_empty(),
         "nothing sent past a bad cert"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_webcam_pin_mismatch_is_not_blamed_for_a_later_unrelated_api_handshake_failure()
+-> Result<(), PrintError> {
+    let moonraker = MockMoonraker::start(printing_status()).await?;
+    let other_cert = MockMoonraker::start(printing_status()).await?;
+    // Moonraker's front: relays to the mock while `up`, else answers plain HTTP (no TLS).
+    let front = TcpListener::bind("127.0.0.1:0").await?;
+    let front_addr =
+        LanGuard::allow_loopback_for_tests().validate_socket_addr(front.local_addr()?)?;
+    let up = Arc::new(AtomicBool::new(true));
+    let (up_task, upstream) = (Arc::clone(&up), moonraker.addr.to_socket_addr());
+    let front_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = front.accept().await {
+            if up_task.load(Ordering::SeqCst) {
+                tokio::spawn(async move {
+                    if let Ok(mut to) = tokio::net::TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut to).await;
+                    }
+                });
+            } else {
+                let _ = tcp.write_all(b"HTTP/1.0 503 Busy\r\n\r\n").await;
+                let _ = tcp.shutdown().await;
+            }
+        }
+    });
+    let client = MoonrakerBackend::new(
+        front_addr,
+        other_cert.addr.port(),
+        ACCOUNT.to_owned(),
+        Some(&moonraker.cert_sha256_hex),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    let webcam = client.start_camera_stream().await.err();
+    assert!(
+        webcam
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("is not Moonraker's pinned")),
+        "{webcam:?}"
+    );
+
+    up.store(false, Ordering::SeqCst);
+    let api = client.send_command(PrinterCommand::PushAll).await.err();
+    front_task.abort();
+    assert!(
+        matches!(api, Some(PrintError::ProtocolError(_))),
+        "a non-TLS answer is a handshake failure, not the webcam's pin mismatch: {api:?}"
     );
     Ok(())
 }

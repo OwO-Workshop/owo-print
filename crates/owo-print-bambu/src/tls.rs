@@ -26,13 +26,27 @@ pub struct TlsPinMismatchRecord {
     pub actual: String,
 }
 
+/// A verifier refusal, carrying the pin mismatch (if that was the cause) inside the
+/// handshake's own error.
 #[derive(Debug)]
-struct VerifierFailure(String);
+struct VerifierFailure(String, Option<TlsPinMismatchRecord>);
 
 impl fmt::Display for VerifierFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// The pin mismatch that failed this handshake, read from its own `tokio-rustls` error rather
+/// than a verifier's shared [`PinnedLanCertVerifier::last_mismatch`], so a mismatch on another
+/// handshake through the same verifier is never reported for this one.
+pub(crate) fn handshake_pin_mismatch(err: &std::io::Error) -> Option<TlsPinMismatchRecord> {
+    let rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(cause))) =
+        err.get_ref()?.downcast_ref::<rustls::Error>()?
+    else {
+        return None;
+    };
+    cause.downcast_ref::<VerifierFailure>()?.1.clone()
 }
 
 impl std::error::Error for VerifierFailure {}
@@ -137,15 +151,17 @@ impl PinnedLanCertVerifier {
         *guard = None;
     }
 
-    fn record_mismatch(&self, expected: &[u8; 32], actual: &[u8; 32]) {
+    fn record_mismatch(&self, expected: &[u8; 32], actual: &[u8; 32]) -> TlsPinMismatchRecord {
+        let record = TlsPinMismatchRecord {
+            expected: encode_hex_32(expected),
+            actual: encode_hex_32(actual),
+        };
         let mut guard = self
             .last_mismatch
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(TlsPinMismatchRecord {
-            expected: encode_hex_32(expected),
-            actual: encode_hex_32(actual),
-        });
+        *guard = Some(record.clone());
+        record
     }
 
     fn commit_tofu_if_matching(&self, cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
@@ -155,19 +171,21 @@ impl PinnedLanCertVerifier {
         let actual = sha256_bytes(cert.as_ref());
         let mut guard = state.lock().map_err(|_| {
             rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
-                VerifierFailure("TOFU certificate pin lock poisoned".to_owned()),
+                VerifierFailure("TOFU certificate pin lock poisoned".to_owned(), None),
             ))))
         })?;
 
         if let Some(existing) = guard.committed {
             if !constant_time_eq_32(&existing, &actual) {
-                self.record_mismatch(&existing, &actual);
+                let record = self.record_mismatch(&existing, &actual);
                 return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
-                    OtherError(Arc::new(VerifierFailure(format!(
-                        "TOFU-committed TLS certificate mismatch during signature check (expected {}, got {})",
-                        encode_hex_32(&existing),
-                        encode_hex_32(&actual)
-                    )))),
+                    OtherError(Arc::new(VerifierFailure(
+                        format!(
+                            "TOFU-committed TLS certificate mismatch during signature check (expected {}, got {})",
+                            record.expected, record.actual
+                        ),
+                        Some(record),
+                    ))),
                 )));
             }
             return Ok(());
@@ -185,6 +203,7 @@ impl PinnedLanCertVerifier {
             OtherError(Arc::new(VerifierFailure(
                 "handshake signature certificate did not match verified TOFU leaf certificate"
                     .to_owned(),
+                None,
             ))),
         )))
     }
@@ -210,13 +229,15 @@ impl ServerCertVerifier for PinnedLanCertVerifier {
         match &self.mode {
             PinMode::Pinned(expected) => {
                 if !constant_time_eq_32(expected, &actual) {
-                    self.record_mismatch(expected, &actual);
+                    let record = self.record_mismatch(expected, &actual);
                     return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
-                        OtherError(Arc::new(VerifierFailure(format!(
-                            "TLS certificate SHA-256 pin mismatch (expected {}, got {})",
-                            encode_hex_32(expected),
-                            encode_hex_32(&actual)
-                        )))),
+                        OtherError(Arc::new(VerifierFailure(
+                            format!(
+                                "TLS certificate SHA-256 pin mismatch (expected {}, got {})",
+                                record.expected, record.actual
+                            ),
+                            Some(record),
+                        ))),
                     )));
                 }
                 self.clear_last_mismatch();
@@ -227,19 +248,22 @@ impl ServerCertVerifier for PinnedLanCertVerifier {
                     rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(
                         Arc::new(VerifierFailure(
                             "TOFU certificate pin lock poisoned".to_owned(),
+                            None,
                         )),
                     )))
                 })?;
 
                 if let Some(existing) = guard.committed {
                     if !constant_time_eq_32(&existing, &actual) {
-                        self.record_mismatch(&existing, &actual);
+                        let record = self.record_mismatch(&existing, &actual);
                         return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
-                            OtherError(Arc::new(VerifierFailure(format!(
-                                "TOFU-captured TLS certificate changed mid-session (expected {}, got {})",
-                                encode_hex_32(&existing),
-                                encode_hex_32(&actual)
-                            )))),
+                            OtherError(Arc::new(VerifierFailure(
+                                format!(
+                                    "TOFU-captured TLS certificate changed mid-session (expected {}, got {})",
+                                    record.expected, record.actual
+                                ),
+                                Some(record),
+                            ))),
                         )));
                     }
                 } else {

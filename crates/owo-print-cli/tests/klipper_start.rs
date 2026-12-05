@@ -10,14 +10,19 @@ use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::{BoxResult, FLEET_TOML, SimBackend, TestDir, TestResult, h2c_telemetry, write_file};
+use common::{
+    BoxResult, FLEET_TOML, SimBackend, TestDir, TestResult, h2c_telemetry, sliced_archive,
+    write_file,
+};
 use owo_print_cli::ipc::ToolCallResult;
 use owo_print_cli::paths::Paths;
+use owo_print_cli::queue_cmd;
 use owo_print_cli::queue_store::QueueStore;
+use owo_print_cli::queue_tools::tool_result;
 use owo_print_cli::service::PrintService;
 use owo_print_core::{
-    ApprovalDecision, ApprovalId, ApprovalStatus, FleetConfig, GcodeState, PrinterBackendKind,
-    PrinterCommand, PrinterId, PrinterTelemetry,
+    ApprovalDecision, ApprovalId, ApprovalStatus, FleetConfig, GcodeState, PlateReadiness,
+    PrinterBackendKind, PrinterCommand, PrinterId, PrinterTelemetry,
 };
 use serde_json::{Value, json};
 
@@ -323,5 +328,63 @@ fn klipper_gcode_heater_targets_are_held_to_the_model_caps() -> TestResult {
         "{summary}"
     );
     assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+/// Runs `owo-print queue <args>` with `service` standing in for the daemon socket.
+fn queue(service: &PrintService, args: &[&str]) -> Result<Value, String> {
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let out = queue_cmd::run(&args, &mut |tool, tool_args| {
+        tool_result(service.call(tool, tool_args))
+    })?;
+    serde_json::from_str(&out).map_err(|err| err.to_string())
+}
+
+#[test]
+fn a_klipper_gcode_goes_through_the_queue_and_bambu_printers_refuse_it() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    let prints = dir.path().join("prints");
+    let path = |name: &str| prints.join(name).display().to_string();
+    write_file(&prints.join("hot.gcode"), b"M104 S400\n")?;
+    write_file(&prints.join("one.gcode.3mf"), &sliced_archive(220)?)?;
+    for (name, printer, why) in [
+        ("hot.gcode", KLIPPER, "400"),
+        ("one.gcode.3mf", KLIPPER, "must name a .gcode file"),
+        ("benchy.gcode", "h2c-desk", "must name a .gcode.3mf file"),
+    ] {
+        let refused = queue(&service, &["add", &path(name), "--printer", printer]);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains(why)),
+            "{name} on {printer}: {refused:?}"
+        );
+    }
+
+    let added = queue(
+        &service,
+        &["add", &path("benchy.gcode"), "--printer", KLIPPER],
+    )?;
+    assert_eq!(added["printer_id"], KLIPPER);
+    let card = queue(&service, &["start", "--printer", KLIPPER])?;
+    assert_eq!(card["status"], "prompt_user_required");
+    assert_eq!(card["job_id"], "job-1");
+    assert_eq!(sim.mutations(), 0, "the queue only stages");
+
+    service.resolve_approval(
+        &card_id(&card)?.to_string(),
+        ApprovalDecision::Approve,
+        false,
+    )?;
+    assert_eq!(sim.uploads.load(Ordering::SeqCst), 1);
+    let printer = PrinterId::parse(KLIPPER)?;
+    let plate = QueueStore::new(service.queue_file.clone())
+        .load()?
+        .plate(&printer);
+    assert!(
+        matches!(plate, PlateReadiness::Printing { .. }),
+        "{plate:?}"
+    );
+    let next = queue(&service, &["start", "--printer", KLIPPER]);
+    assert!(next.is_err_and(|e| e.contains("printing")));
     Ok(())
 }
