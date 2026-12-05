@@ -3,6 +3,7 @@
 //! `cad_to_plate`: resolve CAD inputs, check the build volume, slice once, check the plate,
 //! and plan filament slots into a [`PrintJobPlan`]. It never talks to a printer.
 
+use std::fs;
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -11,7 +12,7 @@ use crate::backend::{SliceRequest, SlicerBackend};
 use crate::cad::{CadInput, ResolvedPart, check_build_volume};
 use crate::discovery::SlicerKind;
 use crate::error::PlateError;
-use crate::inspect::SlicedPlateManifest;
+use crate::inspect::{SlicedArchiveManifest, SlicedPlateManifest};
 use crate::vortek::{
     LoadedTray, PrinterToolheadTopology, SlotMappingPlan, SlotOverride, plan_filament_slots,
     plate_filaments,
@@ -98,8 +99,9 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
     ///
     /// Every check runs before the slicer does. A part with no manifest envelope uses the
     /// slicer's `--info` bounding box; with neither it fails. The slice must yield exactly
-    /// one plate with no object outside it. With `allow_stl_fallback`, a failed slice is
-    /// retried once with each part's STL where the manifest lists one.
+    /// one plate the slicer reports nothing outside of; a rejected plate's file is removed.
+    /// With `allow_stl_fallback`, a failed slice is retried once with each part's STL where
+    /// the manifest lists one.
     pub fn run(&self, request: &CadToPlateRequest) -> Result<PrintJobPlan, PlateError> {
         if request.inputs.is_empty() {
             return Err(PlateError::NoInputs);
@@ -116,44 +118,43 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
         {
             Ok(output) => (output, false),
             Err(err) if !request.allow_stl_fallback || !has_fallback => return Err(err.into()),
-            Err(_) => {
+            Err(step) => {
                 let fallback = parts
                     .iter()
                     .map(|p| p.stl_fallback.clone().unwrap_or_else(|| p.path.clone()))
                     .collect();
-                (self.backend.slice(&slice_request(request, fallback))?, true)
+                match self.backend.slice(&slice_request(request, fallback)) {
+                    Ok(output) => (output, true),
+                    Err(stl) => {
+                        return Err(PlateError::StlFallbackFailed {
+                            step: Box::new(step),
+                            stl: Box::new(stl),
+                        });
+                    }
+                }
             }
         };
 
-        let plate = match output.manifest.plates.as_slice() {
-            [plate] if plate.outside != Some(true) => plate.clone(),
-            [_] => {
-                return Err(PlateError::PlateLayout {
-                    detail: "an object sits outside the plate".to_owned(),
-                });
-            }
-            plates => {
-                return Err(PlateError::PlateLayout {
-                    detail: format!("expected one plate, the slicer made {}", plates.len()),
-                });
-            }
-        };
-        let filaments = plate_filaments(&plate, output.manifest.project_settings.as_ref())?;
-        let slot_plan = plan_filament_slots(
-            &request.topology,
-            &request.loaded_trays,
-            &filaments,
-            &request.overrides,
-        )?;
-        Ok(PrintJobPlan {
-            parts,
-            output_path: output.output_path,
-            stl_fallback_used,
-            slicer_kind: output.slicer_kind,
-            duration_ms: output.duration_ms,
-            plate,
-            slot_plan,
-        })
+        match plan_plate(request, &output.manifest) {
+            Ok((plate, slot_plan)) => Ok(PrintJobPlan {
+                parts,
+                output_path: output.output_path,
+                stl_fallback_used,
+                slicer_kind: output.slicer_kind,
+                duration_ms: output.duration_ms,
+                plate,
+                slot_plan,
+            }),
+            // A rejected plate must not stay where a start-print call could pick it up.
+            Err(source) => match fs::remove_file(&output.output_path) {
+                Ok(()) => Err(source),
+                Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => Err(source),
+                Err(cleanup) => Err(PlateError::RejectedSliceLeft {
+                    source: Box::new(source),
+                    cleanup,
+                }),
+            },
+        }
     }
 
     /// Fills a missing envelope from `--info` and checks the part fits as exported.
@@ -169,6 +170,34 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
         check_build_volume(&part.part_number, envelope, volume_mm)?;
         Ok(part)
     }
+}
+
+/// Checks the slice is exactly one plate with every object reported inside, then plans it.
+fn plan_plate(
+    request: &CadToPlateRequest,
+    manifest: &SlicedArchiveManifest,
+) -> Result<(SlicedPlateManifest, SlotMappingPlan), PlateError> {
+    let plate = match manifest.plates.as_slice() {
+        [plate] if plate.outside == Some(false) => plate,
+        [_] => {
+            return Err(PlateError::PlateLayout {
+                detail: "the slicer did not confirm every object is inside the plate".to_owned(),
+            });
+        }
+        plates => {
+            return Err(PlateError::PlateLayout {
+                detail: format!("expected one plate, the slicer made {}", plates.len()),
+            });
+        }
+    };
+    let filaments = plate_filaments(plate, manifest.project_settings.as_ref())?;
+    let slot_plan = plan_filament_slots(
+        &request.topology,
+        &request.loaded_trays,
+        &filaments,
+        &request.overrides,
+    )?;
+    Ok((plate.clone(), slot_plan))
 }
 
 /// The slice request for one attempt: CAD-aware placement flags plus the request's presets.

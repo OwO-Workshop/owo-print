@@ -260,6 +260,24 @@ pub enum PlateError {
         detail: String,
     },
 
+    /// Both the STEP slice and its opt-in STL retry failed.
+    #[error("STEP slice failed ({step}); STL fallback failed too ({stl})")]
+    StlFallbackFailed {
+        /// The STEP attempt's error.
+        step: Box<SlicerError>,
+        /// The STL retry's error.
+        stl: Box<SlicerError>,
+    },
+
+    /// The sliced plate was rejected and its file could not be removed.
+    #[error("{source}; also could not remove the rejected slice: {cleanup}")]
+    RejectedSliceLeft {
+        /// Why the plate was rejected.
+        source: Box<PlateError>,
+        /// The removal failure.
+        cleanup: std::io::Error,
+    },
+
     /// Filesystem failure on a named path.
     #[error("'{path}': {source}", path = path.display())]
     Io {

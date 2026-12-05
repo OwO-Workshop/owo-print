@@ -8,7 +8,6 @@
 //! human Micro-Approval Card.
 
 use std::path::{Path, PathBuf};
-use std::sync::TryLockError;
 
 use owo_print_core::PrinterProfile;
 use owo_print_slicer::{
@@ -64,9 +63,7 @@ impl PrintService {
     /// unknown build volume, or a busy slice lock.
     pub(crate) fn cad_to_plate(&self, arguments: Value) -> Result<Value, String> {
         let args: CadArgs = parse(arguments)?;
-        let slicer = self.slicer.as_ref().ok_or_else(|| {
-            "no local OrcaSlicer/BambuStudio CLI found (set OWO_PRINT_SLICER_BIN)".to_owned()
-        })?;
+        let slicer = self.slicer()?;
         let profile = self.printer(&args.printer_id)?;
         let lists = [
             args.models.len() + args.parts.len(),
@@ -96,25 +93,19 @@ impl PrintService {
             .map_err(err)?;
         let trays = loaded_trays(&telemetry, profile.ams_units).map_err(err)?;
 
-        let _one_slice = match self.slice_lock.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => {
-                return Err("another slice is already running; retry when it finishes".to_owned());
-            }
-            Err(TryLockError::Poisoned(_)) => return Err("slice lock poisoned".to_owned()),
-        };
-        let mut request = CadToPlateRequest::new(
+        let _one_slice = self.slice_guard()?;
+        let request = CadToPlateRequest {
             inputs,
-            self.slice_output(&args.output_path)?,
-            build_volume,
+            output_path: self.slice_output(&args.output_path)?,
+            build_volume_mm: build_volume,
             topology,
-        );
-        request.loaded_trays = trays;
-        request.overrides = overrides;
-        request.settings_files = settings_files;
-        request.filament_files = filament_files;
-        request.auto_orient = args.auto_orient;
-        request.allow_stl_fallback = args.allow_stl_fallback;
+            loaded_trays: trays,
+            overrides,
+            settings_files,
+            filament_files,
+            auto_orient: args.auto_orient,
+            allow_stl_fallback: args.allow_stl_fallback,
+        };
         let mut plan = PlateWorkflow {
             backend: slicer.as_ref(),
         }
@@ -165,11 +156,7 @@ impl PrintService {
                 })
             })
         });
-        let inputs = direct.chain(parts).collect::<Result<Vec<_>, String>>()?;
-        if inputs.is_empty() {
-            return Err("no CAD inputs: give models, or a manifest with parts".to_owned());
-        }
-        Ok(inputs)
+        direct.chain(parts).collect()
     }
 
     /// Preset files: the call's own (home-confined) when given, else `print.toml`'s

@@ -65,6 +65,7 @@ impl PlateSlicer {
             filament_type: Some(kind.to_owned()),
             used_g: Some(grams),
             nozzle_diameter: Some(0.4),
+            group_id: Some("0".to_owned()),
             ..FilamentUsage::default()
         };
         Self {
@@ -72,6 +73,7 @@ impl PlateSlicer {
             manifest: SlicedArchiveManifest {
                 plates: vec![SlicedPlateManifest {
                     index: 1,
+                    outside: Some(false),
                     filaments: vec![filament(1, "PLA", 14.0), filament(2, "PETG", 6.0)],
                     ..SlicedPlateManifest::default()
                 }],
@@ -280,9 +282,9 @@ fn cad_to_plate_fails_closed_before_slicing() -> TestResult {
     bad_slot["slots"] = json!(["2=ams254:0"]);
     assert!(call(&service, bad_slot).contains("invalid override"));
 
-    service.fleet.printers[0].vortek_hotends = Some(6);
-    assert!(call(&service, coupon_args(&dir, "a.gcode.3mf")).contains("Vortek"));
-    service.fleet.printers[0].vortek_hotends = None;
+    service.fleet.printers[0].ams_units = Some(0);
+    assert!(call(&service, coupon_args(&dir, "a.gcode.3mf")).contains("AMS units"));
+    service.fleet.printers[0].ams_units = None;
 
     service.fleet.slicer.default_machine_profile = Some("h2c.json".to_owned());
     assert!(call(&service, coupon_args(&dir, "a.gcode.3mf")).contains("profiles_dir"));

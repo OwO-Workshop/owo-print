@@ -112,7 +112,7 @@ fn passes_owo_control_normalization(name: &str) -> bool {
 }
 
 #[test]
-fn catalog_has_exactly_the_22_wire_names_with_strict_schemas_and_classification() {
+fn catalog_has_exactly_the_23_wire_names_with_strict_schemas_and_classification() {
     let tools = catalog::tools();
     let names: BTreeSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     let expected: BTreeSet<&str> = READ_TOOLS

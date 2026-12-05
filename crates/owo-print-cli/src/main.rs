@@ -20,6 +20,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bound on connecting to `owo-printd` and staging one card (snapshot plus `.3mf` hashing).
 const STAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Bound on one `cad-to-plate` call: a STEP slice and its STL retry at the largest
+/// `[slicer].timeout_secs` (1800 s each), plus a minute to stage.
+const CAD_TIMEOUT: Duration = Duration::from_secs(2 * 1800 + 60);
+
 /// Usage text for `--help` and a bare `owo-print`.
 const HELP_TEXT: &str = "\
 owo-print — 100% local, LAN-only 3D printer CLI for Apple Silicon Macs (The OwO Line)
@@ -104,6 +108,7 @@ fn run_mcp() -> ExitCode {
 fn run_socket_cmd(
     args: &[String],
     run: fn(&[String], &mut CallFn<'_>) -> Result<String, String>,
+    timeout: Duration,
 ) -> ExitCode {
     let out = Paths::from_env()
         .and_then(with_configured_socket)
@@ -111,7 +116,7 @@ fn run_socket_cmd(
         .and_then(|paths| {
             let socket = paths.socket();
             run(args, &mut |tool, tool_args| {
-                let mut client = RpcClient::connect(&socket, STAGE_TIMEOUT)
+                let mut client = RpcClient::connect(&socket, timeout)
                     .map_err(|err| format!("owo-printd unreachable ({err}); is it running?"))?;
                 let result = client
                     .call_tool(tool, tool_args)
@@ -135,8 +140,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     match args.get(1..).unwrap_or(&[]) {
         [cmd] if cmd == "mcp" => return run_mcp(),
-        [cmd, rest @ ..] if cmd == "queue" => return run_socket_cmd(rest, queue_cmd::run),
-        [cmd, rest @ ..] if cmd == "cad-to-plate" => return run_socket_cmd(rest, cad_cmd::run),
+        [cmd, rest @ ..] if cmd == "queue" => {
+            return run_socket_cmd(rest, queue_cmd::run, STAGE_TIMEOUT);
+        }
+        [cmd, rest @ ..] if cmd == "cad-to-plate" => {
+            return run_socket_cmd(rest, cad_cmd::run, CAD_TIMEOUT);
+        }
         _ => {}
     }
     match run_args(&args) {

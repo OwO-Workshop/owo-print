@@ -52,7 +52,19 @@ fn filament(slot: u32, material: &str, used_g: f64) -> PlateFilament {
         nozzle_temp_c: 220,
         nozzle_diameter_mm: 0.4,
         flow: FlowClass::Standard,
+        extruder: None,
     }
+}
+
+/// A filament the slicer put on the right extruder (H2C rack).
+fn rack(slot: u32, material: &str, used_g: f64) -> PlateFilament {
+    on(1, filament(slot, material, used_g))
+}
+
+/// `f` as the slicer put it on `extruder`.
+fn on(extruder: u8, mut f: PlateFilament) -> PlateFilament {
+    f.extruder = Some(extruder);
+    f
 }
 
 fn ams(ams_id: u8, slot_id: u8, material: &str) -> LoadedTray {
@@ -84,7 +96,7 @@ fn hotend_of(plan: &SlotMappingPlan, slot: u32) -> Option<u8> {
 fn h2c_spreads_seven_filaments_over_seven_hotends_with_heaviest_on_left() -> TestResult {
     let topology = h2c()?;
     let filaments: Vec<_> = (1..=7)
-        .map(|s| filament(s, "PLA", f64::from(s) * 10.0))
+        .map(|s| on(u8::from(s != 7), filament(s, "PLA", f64::from(s) * 10.0)))
         .collect();
     let trays: Vec<_> = (0..7).map(|i| ams(i / 4, i % 4, "PLA")).collect();
 
@@ -129,12 +141,12 @@ fn h2c_topology_rejects_bad_rack_and_temperature_cap() {
 
 #[test]
 fn mixed_plate_nozzle_diameters_are_rejected() -> TestResult {
-    let mut wide = filament(2, "PLA", 5.0);
+    let mut wide = rack(2, "PLA", 5.0);
     wide.nozzle_diameter_mm = 0.6;
     let result = plan_filament_slots(
         &h2c()?,
         &[ams(0, 0, "PLA"), ams(0, 1, "PLA")],
-        &[filament(1, "PLA", 10.0), wide],
+        &[rack(1, "PLA", 10.0), wide],
         &[],
     );
     assert!(matches!(
@@ -155,7 +167,7 @@ fn nozzle_override_to_wrong_diameter_hotend_is_rejected() -> TestResult {
     let result = plan_filament_slots(
         &topology,
         &[ams(0, 0, "PLA")],
-        &[filament(1, "PLA", 10.0)],
+        &[rack(1, "PLA", 10.0)],
         &["1=nozzle:1".parse::<SlotOverride>()?],
     );
     assert!(matches!(
@@ -167,11 +179,12 @@ fn nozzle_override_to_wrong_diameter_hotend_is_rejected() -> TestResult {
 
 #[test]
 fn flow_mode_is_hybrid_only_when_flow_classes_mix() -> TestResult {
-    let mut fast = filament(2, "PLA", 5.0);
+    let mut fast = rack(2, "PLA", 5.0);
     fast.flow = FlowClass::HighFlow;
     let trays = [ams(0, 0, "PLA"), ams(0, 1, "PLA")];
 
-    let hybrid = plan_filament_slots(&h2c()?, &trays, &[filament(1, "PLA", 10.0), fast], &[])?;
+    let left = on(0, filament(1, "PLA", 10.0));
+    let hybrid = plan_filament_slots(&h2c()?, &trays, &[left.clone(), fast], &[])?;
     assert_eq!(hybrid.flow_mode, FlowMode::Hybrid);
     assert_eq!(hotend_of(&hybrid, 1), Some(0));
     assert_eq!(
@@ -180,7 +193,7 @@ fn flow_mode_is_hybrid_only_when_flow_classes_mix() -> TestResult {
         "high-flow filament on a high-flow dock"
     );
 
-    let standard = plan_filament_slots(&h2c()?, &trays[..1], &[filament(1, "PLA", 10.0)], &[])?;
+    let standard = plan_filament_slots(&h2c()?, &trays[..1], &[left], &[])?;
     assert_eq!(standard.flow_mode, FlowMode::Standard);
     Ok(())
 }
@@ -239,32 +252,98 @@ fn nozzle_temperature_above_hotend_limit_is_rejected() -> TestResult {
 }
 
 #[test]
-fn left_nozzle_skipped_when_tray_feed_side_forbids_it() -> TestResult {
-    let mut right_only = ams(0, 0, "PLA");
-    right_only.feed = FeedSide::Right;
-    let plan = plan_filament_slots(&h2c()?, &[right_only], &[filament(1, "PLA", 50.0)], &[])?;
-    assert_ne!(hotend_of(&plan, 1), Some(0));
+fn the_slicer_extruder_pins_the_side_and_overrides_cannot_cross_it() -> TestResult {
+    let plan = plan_filament_slots(&h2c()?, &[ams(0, 0, "PLA")], &[rack(1, "PLA", 50.0)], &[])?;
+    assert_ne!(
+        hotend_of(&plan, 1),
+        Some(0),
+        "heaviest stays on the rack it was sliced for"
+    );
+
+    let forced = plan_filament_slots(
+        &h2c()?,
+        &[ams(0, 0, "PLA")],
+        &[rack(1, "PLA", 50.0)],
+        &["1=nozzle:0".parse()?],
+    );
+    assert!(matches!(forced, Err(SlotMapError::InvalidOverride { .. })));
 
     let mut right_only = ams(0, 0, "PLA");
     right_only.feed = FeedSide::Right;
-    let forced = plan_filament_slots(
+    let left = plan_filament_slots(
         &h2c()?,
         &[right_only],
-        &[filament(1, "PLA", 50.0)],
-        &["1=nozzle:0".parse()?],
+        &[on(0, filament(1, "PLA", 50.0))],
+        &[],
     );
-    assert!(matches!(forced, Err(SlotMapError::FeedUnavailable { .. })));
+    assert!(matches!(left, Err(SlotMapError::FeedUnavailable { .. })));
+
+    let unknown = plan_filament_slots(
+        &h2c()?,
+        &[ams(0, 0, "PLA")],
+        &[filament(1, "PLA", 5.0)],
+        &[],
+    );
+    assert!(matches!(
+        unknown,
+        Err(SlotMapError::InvalidPlateFilament { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn abrasive_sliced_onto_a_stainless_left_nozzle_is_refused_despite_hardened_docks() -> TestResult {
+    let topology = PrinterToolheadTopology::h2c(
+        hotend(0, FlowClass::Standard, NozzleMaterial::StainlessSteel),
+        vec![hotend(
+            1,
+            FlowClass::Standard,
+            NozzleMaterial::HardenedSteel,
+        )],
+    )?;
+    let trays = [ams(0, 0, "PA-CF")];
+    let as_sliced =
+        plan_filament_slots(&topology, &trays, &[on(0, filament(1, "PA-CF", 9.0))], &[]);
+    assert!(matches!(
+        as_sliced,
+        Err(SlotMapError::AbrasiveRequiresHardenedNozzle {
+            hotend_index: 0,
+            ..
+        })
+    ));
+    let on_rack = plan_filament_slots(&topology, &trays, &[rack(1, "PA-CF", 9.0)], &[])?;
+    assert_eq!(hotend_of(&on_rack, 1), Some(1));
+    Ok(())
+}
+
+#[test]
+fn tray_overrides_are_reserved_material_checked_and_exclusive() -> TestResult {
+    let trays = [ams(0, 0, "PLA"), ams(0, 1, "PLA"), ams(0, 2, "PETG")];
+    let plates = [rack(1, "PLA", 50.0), rack(2, "PLA", 10.0)];
+    let plan = plan_filament_slots(&h2c()?, &trays, &plates, &["2=ams0:0".parse()?])?;
+    assert_eq!(
+        plan.mapping.ams_mapping,
+        vec![1, 0],
+        "heavier slot 1 skips the reserved tray"
+    );
+
+    let wrong = plan_filament_slots(&h2c()?, &trays, &plates[..1], &["1=ams0:2".parse()?]);
+    assert!(matches!(wrong, Err(SlotMapError::InvalidOverride { .. })));
+
+    let twice = plan_filament_slots(
+        &h2c()?,
+        &trays,
+        &plates,
+        &["1=ams0:0".parse()?, "2=ams0:0".parse()?],
+    );
+    assert!(matches!(twice, Err(SlotMapError::InvalidOverride { .. })));
     Ok(())
 }
 
 #[test]
 fn external_spool_uses_core_encoding_gaps_are_unused_and_use_ams_is_a_bool() -> TestResult {
-    let all_external = plan_filament_slots(
-        &h2c()?,
-        &[external("PLA")],
-        &[filament(1, "PLA", 10.0)],
-        &[],
-    )?;
+    let all_external =
+        plan_filament_slots(&h2c()?, &[external("PLA")], &[rack(1, "PLA", 10.0)], &[])?;
     let fields = serde_json::to_value(&all_external)?;
     assert_eq!(fields["mapping"]["ams_mapping"], json!([254]));
     assert_eq!(
@@ -278,7 +357,7 @@ fn external_spool_uses_core_encoding_gaps_are_unused_and_use_ams_is_a_bool() -> 
     let mixed = plan_filament_slots(
         &h2c()?,
         &[external("PLA"), ams(1, 2, "PETG")],
-        &[filament(1, "PLA", 10.0), filament(3, "PETG", 5.0)],
+        &[rack(1, "PLA", 10.0), rack(3, "PETG", 5.0)],
         &[],
     )?;
     let fields = serde_json::to_value(&mixed)?;
@@ -298,12 +377,7 @@ fn external_spool_uses_core_encoding_gaps_are_unused_and_use_ams_is_a_bool() -> 
 
 #[test]
 fn ams_ht_units_go_v2_only() -> TestResult {
-    let plan = plan_filament_slots(
-        &h2c()?,
-        &[ams(128, 0, "PLA")],
-        &[filament(1, "PLA", 10.0)],
-        &[],
-    )?;
+    let plan = plan_filament_slots(&h2c()?, &[ams(128, 0, "PLA")], &[rack(1, "PLA", 10.0)], &[])?;
     assert!(plan.mapping.ams_mapping.is_empty());
     assert_eq!(plan.mapping.ams_mapping2.len(), 1);
     Ok(())
@@ -314,7 +388,7 @@ fn tray_override_forces_source_and_missing_material_is_reported() -> TestResult 
     let plan = plan_filament_slots(
         &h2c()?,
         &[ams(0, 0, "PLA"), external("PLA")],
-        &[filament(1, "PLA", 10.0)],
+        &[rack(1, "PLA", 10.0)],
         &["1=ext".parse()?],
     )?;
     assert_eq!(
@@ -323,12 +397,7 @@ fn tray_override_forces_source_and_missing_material_is_reported() -> TestResult 
     );
     assert!(!plan.use_ams);
 
-    let missing = plan_filament_slots(
-        &h2c()?,
-        &[ams(0, 0, "PLA")],
-        &[filament(1, "PETG", 10.0)],
-        &[],
-    );
+    let missing = plan_filament_slots(&h2c()?, &[ams(0, 0, "PLA")], &[rack(1, "PETG", 10.0)], &[]);
     assert!(matches!(missing, Err(SlotMapError::NoMatchingTray { .. })));
     Ok(())
 }
@@ -339,7 +408,7 @@ fn tray_choice_prefers_matching_color() -> TestResult {
     black.color = Some("000000FF".to_owned());
     let mut white = ams(0, 1, "pla");
     white.color = Some("FFFFFFFF".to_owned());
-    let mut wanted = filament(1, "PLA", 10.0);
+    let mut wanted = rack(1, "PLA", 10.0);
     wanted.color = Some("#ffffff".to_owned());
     let plan = plan_filament_slots(&h2c()?, &[black, white], &[wanted], &[])?;
     assert_eq!(
@@ -410,7 +479,7 @@ fn slot_override_parsing_accepts_valid_and_rejects_bad_inputs() -> TestResult {
 #[test]
 fn override_for_unknown_slot_or_hotend_is_rejected() -> TestResult {
     let trays = [ams(0, 0, "PLA")];
-    let filaments = [filament(1, "PLA", 10.0)];
+    let filaments = [rack(1, "PLA", 10.0)];
     for raw in ["2=ext", "2=nozzle:1"] {
         let result = plan_filament_slots(&h2c()?, &trays, &filaments, &[raw.parse()?]);
         assert!(matches!(result, Err(SlotMapError::InvalidOverride { .. })));
@@ -447,7 +516,7 @@ fn single_nozzle_reuses_its_only_hotend_for_every_filament() -> TestResult {
 }
 
 #[test]
-fn h2d_routes_filaments_by_feed_side() -> TestResult {
+fn h2d_follows_the_slicer_extruder_and_checks_its_feed() -> TestResult {
     let h2d = PrinterToolheadTopology::h2d(
         hotend(0, FlowClass::Standard, NozzleMaterial::HardenedSteel),
         hotend(1, FlowClass::Standard, NozzleMaterial::HardenedSteel),
@@ -456,19 +525,22 @@ fn h2d_routes_filaments_by_feed_side() -> TestResult {
     left.feed = FeedSide::Left;
     let mut right = ams(1, 0, "PETG");
     right.feed = FeedSide::Right;
+    let trays = [right, left];
     let plan = plan_filament_slots(
         &h2d,
-        &[right, left],
-        &[filament(1, "PETG", 30.0), filament(2, "PLA", 10.0)],
+        &trays,
+        &[
+            on(1, filament(1, "PETG", 30.0)),
+            on(0, filament(2, "PLA", 10.0)),
+        ],
         &[],
     )?;
-    assert_eq!(
-        hotend_of(&plan, 1),
-        Some(1),
-        "right-fed heaviest skips left"
-    );
+    assert_eq!(hotend_of(&plan, 1), Some(1));
     assert_eq!(hotend_of(&plan, 2), Some(0));
     assert_eq!(plan.mapping.ams_mapping, vec![4, 0]);
+
+    let crossed = plan_filament_slots(&h2d, &trays, &[on(0, filament(1, "PETG", 30.0))], &[]);
+    assert!(matches!(crossed, Err(SlotMapError::FeedUnavailable { .. })));
     Ok(())
 }
 
@@ -478,7 +550,7 @@ fn plan_is_independent_of_input_order() -> TestResult {
     let base_filaments: Vec<_> = [("PLA", 12.0), ("PETG", 40.0), ("PA-CF", 7.5), ("PLA", 12.0)]
         .iter()
         .zip(1u32..)
-        .map(|(&(m, g), s)| filament(s, m, g))
+        .map(|(&(m, g), s)| rack(s, m, g))
         .collect();
     let base_trays = vec![
         ams(0, 0, "PLA"),
@@ -636,16 +708,19 @@ fn h2c_topology_comes_from_live_nozzles_and_docked_hotends() -> TestResult {
 }
 
 #[test]
-fn print_toml_counts_must_match_the_live_printer() {
+fn print_toml_counts_cap_what_the_live_printer_may_report() -> TestResult {
     let t = h2c_telemetry();
     assert!(matches!(
-        topology_from_telemetry(&PrinterModel::H2C, &t, Some(6)),
+        topology_from_telemetry(&PrinterModel::H2C, &t, Some(1)),
         Err(SlotMapError::InvalidTopology { .. })
     ));
+    topology_from_telemetry(&PrinterModel::H2C, &t, Some(6))?;
     assert!(matches!(
-        loaded_trays(&t, Some(2)),
+        loaded_trays(&t, Some(0)),
         Err(SlotMapError::InvalidTopology { .. })
     ));
+    loaded_trays(&t, Some(4))?;
+    Ok(())
 }
 
 #[test]
@@ -692,7 +767,7 @@ fn loaded_trays_skip_empty_trays_and_match_colors_across_formats() -> TestResult
             TraySource::External
         ]
     );
-    let mut white = filament(1, "PLA", 10.0);
+    let mut white = rack(1, "PLA", 10.0);
     white.color = Some("#ffffff".to_owned());
     let plan = plan_filament_slots(&h2c()?, &trays, &[white], &[])?;
     assert_eq!(plan.mapping.ams_mapping, vec![0]);

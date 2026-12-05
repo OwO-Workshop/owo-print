@@ -144,6 +144,7 @@ fn sliced_manifest() -> SlicedArchiveManifest {
     SlicedArchiveManifest {
         plates: vec![SlicedPlateManifest {
             index: 1,
+            outside: Some(false),
             nozzle_diameters: vec![0.4],
             filaments: vec![
                 FilamentUsage {
@@ -151,6 +152,7 @@ fn sliced_manifest() -> SlicedArchiveManifest {
                     filament_type: Some("PLA".to_owned()),
                     used_g: Some(14.0),
                     nozzle_diameter: Some(0.4),
+                    group_id: Some("1".to_owned()),
                     ..FilamentUsage::default()
                 },
                 FilamentUsage {
@@ -158,6 +160,7 @@ fn sliced_manifest() -> SlicedArchiveManifest {
                     filament_type: Some("PETG".to_owned()),
                     used_g: Some(6.0),
                     nozzle_diameter: Some(0.4),
+                    group_id: Some("1".to_owned()),
                     ..FilamentUsage::default()
                 },
             ],
@@ -490,13 +493,21 @@ fn a_plate_that_spills_or_sits_outside_fails_closed() -> TestResult {
     let result = PlateWorkflow { backend: &spilled }.run(&request);
     assert!(matches!(result, Err(PlateError::PlateLayout { .. })));
 
-    let mut outside = sliced_manifest();
-    if let Some(plate) = outside.plates.first_mut() {
-        plate.outside = Some(true);
+    for reported in [Some(true), None] {
+        let mut outside = sliced_manifest();
+        if let Some(plate) = outside.plates.first_mut() {
+            plate.outside = reported;
+        }
+        let outside = MockSlicerBackend::new(probe(), ModelInfo::default(), outside);
+        // Stands in for the file the real backend places before the plate is checked.
+        fs::write(&request.output_path, b"sliced")?;
+        let result = PlateWorkflow { backend: &outside }.run(&request);
+        assert!(
+            matches!(result, Err(PlateError::PlateLayout { .. })),
+            "{reported:?}"
+        );
+        assert!(!request.output_path.exists(), "rejected slice removed");
     }
-    let outside = MockSlicerBackend::new(probe(), ModelInfo::default(), outside);
-    let result = PlateWorkflow { backend: &outside }.run(&request);
-    assert!(matches!(result, Err(PlateError::PlateLayout { .. })));
     Ok(())
 }
 
@@ -558,6 +569,27 @@ impl SlicerBackend for NoStepBackend {
     }
 }
 
+/// Backend whose every slice fails.
+struct NoSliceBackend(MockSlicerBackend);
+
+impl SlicerBackend for NoSliceBackend {
+    fn probe(&self) -> Result<SlicerProbe, SlicerError> {
+        self.0.probe()
+    }
+
+    fn inspect_model(&self, model_path: &Path) -> Result<ModelInfo, SlicerError> {
+        self.0.inspect_model(model_path)
+    }
+
+    fn slice(&self, _request: &SliceRequest) -> Result<SliceOutput, SlicerError> {
+        Err(SlicerError::ProcessFailed {
+            exit_code: Some(1),
+            signal: None,
+            stderr_tail: "slicer crashed".to_owned(),
+        })
+    }
+}
+
 #[test]
 fn stl_fallback_is_opt_in_and_keeps_orientation_flags() -> TestResult {
     let root = TestTempDir::new("fallback")?;
@@ -569,6 +601,12 @@ fn stl_fallback_is_opt_in_and_keeps_orientation_flags() -> TestResult {
     let result = PlateWorkflow { backend: &strict }.run(&request);
     assert!(matches!(result, Err(PlateError::Slicer(_))));
     assert_eq!(strict.0.recorded_requests()?.len(), 1);
+
+    request.allow_stl_fallback = true;
+    let neither = NoSliceBackend(mock_backend(None));
+    let result = PlateWorkflow { backend: &neither }.run(&request);
+    assert!(matches!(result, Err(PlateError::StlFallbackFailed { .. })));
+    request.allow_stl_fallback = false;
 
     request.allow_stl_fallback = true;
     let lenient = NoStepBackend(mock_backend(None));

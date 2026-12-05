@@ -251,6 +251,8 @@ pub struct PlateFilament {
     pub nozzle_diameter_mm: f32,
     /// Flow class the plate was sliced for.
     pub flow: FlowClass,
+    /// Extruder the slicer printed it on (`slice_info` `group_id`); `None` when unreported.
+    pub extruder: Option<u8>,
 }
 
 /// Extracts the plate's filaments with temperatures and flow class, failing closed on missing data.
@@ -290,6 +292,15 @@ pub fn plate_filaments(
                 .volume_type
                 .as_deref()
                 .is_some_and(|v| v.to_ascii_lowercase().contains("high flow"));
+            let extruder = usage
+                .group_id
+                .as_deref()
+                .map(|g| {
+                    g.trim()
+                        .parse::<u8>()
+                        .map_err(|_| invalid("group_id is not an extruder index"))
+                })
+                .transpose()?;
             // Range-checked above, so the narrowing casts cannot wrap.
             Ok(PlateFilament {
                 slot: usage.id,
@@ -303,6 +314,7 @@ pub fn plate_filaments(
                 } else {
                     FlowClass::Standard
                 },
+                extruder,
             })
         })
         .collect()
@@ -493,7 +505,29 @@ fn pick_tray(
         })
 }
 
+/// Whether hotend `index` prints for slicer extruder `extruder` on this toolhead.
+///
+/// H2C extruder 0 is the left fixed nozzle and extruder 1 any rack hotend; H2D extruders map
+/// to the same-index nozzle; a single nozzle has only extruder 0.
+/// shortcut: assumes the slicer's `group_id` and telemetry nozzle indices share one
+/// numbering, unverified on H2C/H2D captures; revisit with #66's capture.
+fn on_extruder(topology: &PrinterToolheadTopology, index: u8, extruder: u8) -> bool {
+    match topology {
+        PrinterToolheadTopology::VortekMultiHotendH2C { .. } => {
+            (index == 0) == (extruder == 0) && extruder <= 1
+        }
+        PrinterToolheadTopology::DualExtruderH2D { .. } => index == extruder,
+        PrinterToolheadTopology::SingleNozzle { .. } => extruder == 0,
+    }
+}
+
 /// Plans tray and hotend routing for every plate filament.
+///
+/// The slicer has already put each filament on an extruder; every safety check (diameter,
+/// abrasive, temperature, feed) runs against hotends on that extruder, so a pass means the
+/// sliced job is safe as sliced. Multi-extruder toolheads fail closed when the slicer
+/// reported no extruder. Within an extruder the heaviest filament prefers the left nozzle,
+/// then a free hotend of matching flow, then any free one, then any (a swap).
 pub fn plan_filament_slots(
     topology: &PrinterToolheadTopology,
     loaded_trays: &[LoadedTray],
@@ -524,6 +558,14 @@ pub fn plan_filament_slots(
             return Err(SlotMapError::MixedNozzleDiameter {
                 expected_mm: diameter,
                 found_mm: f.nozzle_diameter_mm,
+            });
+        }
+        if f.extruder.is_none() && !matches!(topology, PrinterToolheadTopology::SingleNozzle { .. })
+        {
+            return Err(SlotMapError::InvalidPlateFilament {
+                filament_slot: f.slot,
+                reason: "the slicer reported no extruder for it on a multi-extruder printer"
+                    .to_owned(),
             });
         }
     }
@@ -557,27 +599,55 @@ pub fn plan_filament_slots(
         }
     }
 
-    // Trays first, heaviest filament first, so contested trays go to the bigger consumer.
+    // Overridden trays are reserved first; the rest go heaviest filament first, so contested
+    // trays go to the bigger consumer.
     let mut used_trays = HashSet::new();
     let mut trays: HashMap<u32, LoadedTray> = HashMap::new();
     for f in &filaments {
-        let tray = match tray_overrides.get(&f.slot) {
-            Some(source) => loaded_trays
-                .iter()
-                .find(|t| t.source == *source)
-                .cloned()
-                .ok_or_else(|| SlotMapError::InvalidOverride {
-                    input: format!("{}={source:?}", f.slot),
-                    reason: "tray is not loaded".to_owned(),
-                })?,
-            None => pick_tray(f, loaded_trays, &used_trays)?,
+        let Some(source) = tray_overrides.get(&f.slot) else {
+            continue;
         };
+        let refuse = |reason: &str| SlotMapError::InvalidOverride {
+            input: format!("{}={source:?}", f.slot),
+            reason: reason.to_owned(),
+        };
+        let tray = loaded_trays
+            .iter()
+            .find(|t| t.source == *source)
+            .ok_or_else(|| refuse("tray is not loaded"))?;
+        if !tray.material.eq_ignore_ascii_case(&f.material) {
+            return Err(refuse(&format!(
+                "tray holds {}, filament needs {}",
+                tray.material, f.material
+            )));
+        }
+        if !used_trays.insert(tray.source) {
+            return Err(refuse("tray already overridden for another filament"));
+        }
+        trays.insert(f.slot, tray.clone());
+    }
+    for f in &filaments {
+        if trays.contains_key(&f.slot) {
+            continue;
+        }
+        let tray = pick_tray(f, loaded_trays, &used_trays)?;
         used_trays.insert(tray.source);
         trays.insert(f.slot, tray);
     }
 
     let hotends = topology.hotends();
-    let side = |h: &HotendSlot| topology.hotend_side(h.index).unwrap_or(FeedSide::Both);
+    // Fails closed: a hotend with no side (impossible for a validated topology) never passes.
+    let check = |f: &PlateFilament, tray: &LoadedTray, h: &HotendSlot| match topology
+        .hotend_side(h.index)
+    {
+        Some(side) => check_hotend(f, tray, h, side),
+        None => Err(SlotMapError::NoCompatibleHotend {
+            filament_slot: f.slot,
+        }),
+    };
+    let allowed = |f: &PlateFilament, h: &HotendSlot| {
+        f.extruder.is_none_or(|e| on_extruder(topology, h.index, e))
+    };
     // Right rack / right nozzle before the left fixed nozzle.
     let preference: Vec<&HotendSlot> = hotends
         .iter()
@@ -598,10 +668,16 @@ pub fn plan_filament_slots(
                 reason: "hotend not present on this toolhead".to_owned(),
             }
         })?;
+        if !allowed(f, hotend) {
+            return Err(SlotMapError::InvalidOverride {
+                input: format!("{}=nozzle:{index}", f.slot),
+                reason: "the slicer printed this filament on another extruder".to_owned(),
+            });
+        }
         let tray = trays.get(&f.slot).ok_or(SlotMapError::NoCompatibleHotend {
             filament_slot: f.slot,
         })?;
-        check_hotend(f, tray, hotend, side(hotend))?;
+        check(f, tray, hotend)?;
         chosen.insert(f.slot, index);
         used_hotends.insert(index);
     }
@@ -615,7 +691,7 @@ pub fn plan_filament_slots(
         let tray = trays.get(&f.slot).ok_or(SlotMapError::NoCompatibleHotend {
             filament_slot: f.slot,
         })?;
-        let passes = |h: &&&HotendSlot| check_hotend(f, tray, h, side(h)).is_ok();
+        let passes = |h: &&&HotendSlot| allowed(f, h) && check(f, tray, h).is_ok();
         let unused = |h: &&&HotendSlot| !used_hotends.contains(&h.index);
         let left = hotends
             .iter()
@@ -635,7 +711,8 @@ pub fn plan_filament_slots(
                 // Surface the real reason from the first hotend that refused this filament.
                 return Err(hotends
                     .iter()
-                    .find_map(|h| check_hotend(f, tray, h, side(h)).err())
+                    .filter(|h| allowed(f, h))
+                    .find_map(|h| check(f, tray, h).err())
                     .unwrap_or(SlotMapError::NoCompatibleHotend {
                         filament_slot: f.slot,
                     }));
@@ -749,13 +826,13 @@ fn hotend_from(index: u8, nozzle_type: &str, diameter_mm: f32, max_temp_c: u16) 
     }
 }
 
-/// Builds the validated toolhead from live telemetry, checked against `print.toml`'s
+/// Builds the validated toolhead from live telemetry, capped by `print.toml`'s
 /// `vortek_hotends` when set.
 ///
 /// H2C takes nozzle 0 as the left fixed nozzle and every docked rack hotend (an empty dock,
 /// diameter `0`, is skipped); H2D takes nozzles 0 and 1; other known models take nozzle 0.
 /// Hotend caps come from the model's nozzle temperature cap. Fails on an unknown model, a
-/// missing nozzle, or a rack count that disagrees with `vortek_hotends`.
+/// missing nozzle, or more docked hotends than `vortek_hotends` allows.
 pub fn topology_from_telemetry(
     model: &PrinterModel,
     telemetry: &PrinterTelemetry,
@@ -775,18 +852,19 @@ pub fn topology_from_telemetry(
     };
     match model {
         PrinterModel::H2C => {
-            let rack: Vec<HotendSlot> = telemetry
+            let mut rack: Vec<HotendSlot> = telemetry
                 .vortek
                 .iter()
                 .flat_map(|v| v.slots.iter())
                 .filter(|s| s.nozzle_diameter_mm > 0.0)
                 .map(|s| hotend_from(s.slot, &s.nozzle_type, s.nozzle_diameter_mm, max_temp_c))
                 .collect();
-            if let Some(want) = vortek_hotends
-                && usize::from(want) != rack.len()
+            rack.sort_by_key(|h| h.index);
+            if let Some(cap) = vortek_hotends
+                && rack.len() > usize::from(cap)
             {
                 return Err(invalid(format!(
-                    "print.toml says {want} Vortek hotends; the printer reports {} docked",
+                    "print.toml allows {cap} Vortek hotends; the printer reports {} docked",
                     rack.len()
                 )));
             }
@@ -798,7 +876,7 @@ pub fn topology_from_telemetry(
     }
 }
 
-/// Lists the loaded AMS trays and external spool from live telemetry, checked against
+/// Lists the loaded AMS trays and external spool from live telemetry, capped by
 /// `print.toml`'s `ams_units` when set.
 ///
 /// Trays with no material are skipped. Every tray reads as feeding both toolhead sides.
@@ -808,12 +886,12 @@ pub fn loaded_trays(
     telemetry: &PrinterTelemetry,
     ams_units: Option<u8>,
 ) -> Result<Vec<LoadedTray>, SlotMapError> {
-    if let Some(want) = ams_units
-        && usize::from(want) != telemetry.ams_units.len()
+    if let Some(cap) = ams_units
+        && telemetry.ams_units.len() > usize::from(cap)
     {
         return Err(SlotMapError::InvalidTopology {
             reason: format!(
-                "print.toml says {want} AMS units; the printer reports {}",
+                "print.toml allows {cap} AMS units; the printer reports {}",
                 telemetry.ams_units.len()
             ),
         });

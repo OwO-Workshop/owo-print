@@ -65,7 +65,7 @@ fn tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> 
     }
 }
 
-/// Every tool in wire order: 8 read tools, 8 physical (approval-staging) tools, then the 6
+/// Every tool in wire order: 9 read tools, 8 physical (approval-staging) tools, then the 6
 /// local queue tools (`owo_print_queue_list` is the only read-only one).
 #[must_use]
 pub fn tools() -> Vec<ServiceToolDef> {

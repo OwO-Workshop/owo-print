@@ -50,29 +50,19 @@ pub struct McadManifest {
     pub parts: Vec<McadPart>,
 }
 
-/// One manifest part in either `owo-hardware` manifest shape.
+/// One manifest part in either `owo-hardware` manifest shape; other fields are ignored.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct McadPart {
     /// Part number (e.g. `OWO-PAD-COUPON-001`).
     pub part_number: String,
-    /// Human-readable name.
-    pub name: String,
-    /// PCBWay package directory (`mcad-manifest.json` shape).
-    pub pcbway_dir: Option<String>,
     /// Part folder relative to the manifest (`pcbway-cnc-manifest.json` shape).
     pub folder: Option<String>,
-    /// Material description.
-    pub material: String,
-    /// Manufacturing process description.
-    pub process: String,
     /// Exported bounding envelope `[x, y, z]` in millimeters.
     pub envelope_mm: [f64; 3],
     /// STEP path relative to the manifest (`mcad-manifest.json` shape).
     pub step_relpath: Option<String>,
     /// STL path relative to the manifest (`mcad-manifest.json` shape).
     pub stl_relpath: Option<String>,
-    /// B-rep mass in grams (`pcbway-cnc-manifest.json` shape).
-    pub mass_g: Option<f64>,
 }
 
 impl McadPart {
