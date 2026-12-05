@@ -67,7 +67,7 @@ Every tool in **[The OwO Line](https://constdecimalserrno.dev/owo/)** works stan
 
 ## Security & Physical Safety Guarantees
 
-- **Strict RFC 1918 / Link-Local LAN-Only Boundary:** Only pinned IPv4 literals in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, or `169.254.0.0/16` are accepted. Public IPs, loopback (`127.0.0.0/8`, `::1`), CGNAT, and DNS hostnames fail closed before any socket is created.
+- **Strict RFC 1918 / Link-Local LAN-Only Boundary:** Only pinned IPv4 literals in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, or `169.254.0.0/16` are accepted, minus the cloud metadata endpoints `169.254.169.254` and `169.254.170.2`. Public IPs, loopback (`127.0.0.0/8`, `::1`), CGNAT, and DNS hostnames fail closed before any socket is created.
 - **Pillar 5 Physical Safety Gate:** Read/slice/camera inspection runs directly via `owo_print_*` MCP; `start_print`, `set_temps`, `stop_print`, and `send_gcode` **always** resolve to `prompt-user`, staging a 1-click human Micro-Approval Card showing the live bed camera frame, current/target temps, and Vortek/AMS filament mapping.
 - **Zero `.unwrap()` / `.expect()` / `panic!()`:** Denied across all workspace and test targets in `Cargo.toml`.
 
