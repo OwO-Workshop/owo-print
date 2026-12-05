@@ -348,13 +348,16 @@ fn a_klipper_gcode_goes_through_the_queue_and_bambu_printers_refuse_it() -> Test
     let path = |name: &str| prints.join(name).display().to_string();
     write_file(&prints.join("hot.gcode"), b"M104 S400\n")?;
     write_file(&prints.join("one.gcode.3mf"), &sliced_archive(220)?)?;
-    for (name, printer) in [
-        ("hot.gcode", KLIPPER),
-        ("one.gcode.3mf", KLIPPER),
-        ("benchy.gcode", "h2c-desk"),
+    for (name, printer, why) in [
+        ("hot.gcode", KLIPPER, "400"),
+        ("one.gcode.3mf", KLIPPER, "must name a .gcode file"),
+        ("benchy.gcode", "h2c-desk", "must name a .gcode.3mf file"),
     ] {
         let refused = queue(&service, &["add", &path(name), "--printer", printer]);
-        assert!(refused.is_err(), "{name} queued on {printer}");
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains(why)),
+            "{name} on {printer}: {refused:?}"
+        );
     }
 
     let added = queue(

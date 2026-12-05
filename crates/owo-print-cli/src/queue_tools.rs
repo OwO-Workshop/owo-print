@@ -297,16 +297,16 @@ impl PrintService {
     /// (a plain `.gcode` within the model's heater caps on `klipper-moonraker`), then queues it
     /// with its SHA-256.
     fn queue_add(&self, store: &QueueStore, args: AddArgs) -> Result<Value, String> {
-        let profile = match args.printer_id.as_deref() {
-            None => self.printer(
-                self.fleet
-                    .default_printer
-                    .as_ref()
-                    .ok_or("print.toml has no default_printer; pass printer_id")?
-                    .as_str(),
-            )?,
-            Some(raw) => self.printer(raw)?,
+        let raw = match args.printer_id.as_deref() {
+            Some(raw) => raw,
+            None => self
+                .fleet
+                .default_printer
+                .as_ref()
+                .ok_or("print.toml has no default_printer; pass printer_id")?
+                .as_str(),
         };
+        let profile = self.printer(raw)?;
         let printer = profile.id.clone();
         let path = self.input_file("file_path", &args.file_path)?;
         let name = path
@@ -314,6 +314,9 @@ impl PrintService {
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_owned();
+        // Size cap and symlink refusal first, before any parser reads the file.
+        let (sha256, size) = copy_hashed(&path, &mut io::sink(), MAX_ARCHIVE_FILE_BYTES)
+            .map_err(|err| format!("file_path: {err}"))?;
         // The same file checks the start card runs, so a job that queues can also stage.
         if profile.backend == PrinterBackendKind::KlipperMoonraker {
             named_file("file_path", &name, ".gcode")?;
@@ -323,8 +326,6 @@ impl PrintService {
             artifact_name("file_path", &name)?;
             inspect_3mf(&path).map_err(|err| format!("file_path: {err}"))?;
         }
-        let (sha256, size) = copy_hashed(&path, &mut io::sink(), MAX_ARCHIVE_FILE_BYTES)
-            .map_err(|err| format!("file_path: {err}"))?;
         let title = args.title.unwrap_or(name);
         let now = system_unix_ms() / 1000;
         let id = store.update(|q| q.enqueue(printer.clone(), &title, path, &sha256, size, now))?;

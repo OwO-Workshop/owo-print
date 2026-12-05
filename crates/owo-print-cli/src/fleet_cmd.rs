@@ -32,8 +32,8 @@ usage:
   owo-print fleet test <ID>
 
 MODEL: bambu-h2c | bambu-h2d | bambu-x1c | bambu-p1s | bambu-a1 | klipper | custom
---camera-port: the camera's TLS port (P1/A1: 6000; klipper-moonraker: the webcam's TLS
-front, default 443).
+--camera-port: the camera's TLS port (Bambu: 322 RTSPS or 6000 JPEG, default by model;
+klipper-moonraker: the webcam's TLS front, default 443).
 --access-code takes no value: the code (for klipper-moonraker, the Moonraker API key) is
 read from a hidden prompt (or one line of stdin) and stored in the macOS Keychain, never in
 print.toml.
@@ -211,13 +211,12 @@ fn parse_add(args: &[String]) -> Result<AddArgs, String> {
                 let port = it
                     .next()
                     .and_then(|v| v.parse::<u16>().ok())
-                    .filter(|p| *p > 0);
-                if camera_port
-                    .replace(port.ok_or("--camera-port needs a port 1-65535")?)
-                    .is_some()
-                {
+                    .filter(|p| *p > 0)
+                    .ok_or("--camera-port needs a port 1-65535")?;
+                if camera_port.is_some() {
                     return Err("--camera-port given more than once".to_owned());
                 }
+                camera_port = Some(port);
                 continue;
             }
             _ => return Err(UNRECOGNIZED.to_owned()),
