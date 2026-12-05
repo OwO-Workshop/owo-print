@@ -442,8 +442,8 @@ impl ApprovalRecord {
         }
     }
 
-    /// Pending and unexpired, or approved with no outcome yet (mid-dispatch). Evicting a
-    /// mid-dispatch card would lose the only record that the printer acted.
+    /// Pending and unexpired, or approved with no outcome yet (mid-dispatch). Live cards are
+    /// never evicted at the record cap: a mid-dispatch card is the only record the printer acted.
     #[must_use]
     pub fn is_live(&self, now: u64) -> bool {
         (self.status == ApprovalStatus::Pending && now < self.expires_at_unix_ms)

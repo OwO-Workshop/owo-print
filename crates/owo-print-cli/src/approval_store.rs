@@ -20,7 +20,7 @@ use owo_print_core::{
     Revalidate, StagedAction, UnixMsClock, ensure_pending_capacity, system_unix_ms,
 };
 
-use crate::secure_fs::{ensure_private_dir, euid, read_private_file, write_atomic_private};
+use crate::secure_fs::{denied, ensure_private_dir, euid, read_private_file, write_atomic_private};
 
 /// Closed cards (denied, expired, approved) are deleted this long after they closed.
 pub const RESOLVED_RETENTION_SECS: u64 = 86_400;
@@ -132,7 +132,10 @@ impl FileApprovalQueue {
         Ok(write_atomic_private(&self.card_path(&record.id), &bytes)?)
     }
 
-    /// Every `apr_*.json` card with expiry applied. Any bad card fails the whole call.
+    /// Every readable `apr_*.json` card with expiry applied.
+    ///
+    /// A bad card (symlink, loose mode, bad id, unparsable) is skipped and logged rather than
+    /// failing the queue: it can never be resolved, since `get`/`resolve` refuse it by id.
     fn load_all(&self, now: u64) -> Result<Vec<ApprovalRecord>, PrintError> {
         let mut records = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
@@ -144,9 +147,13 @@ impl FileApprovalQueue {
             else {
                 continue;
             };
-            if let Some(mut record) = self.read(&ApprovalId::parse(stem)?)? {
-                record.expire(now);
-                records.push(record);
+            match ApprovalId::parse(stem).and_then(|id| self.read(&id)) {
+                Ok(Some(mut record)) => {
+                    record.expire(now);
+                    records.push(record);
+                }
+                Ok(None) => {}
+                Err(err) => eprintln!("owo-printd: skipping approval card {stem}: {err}"),
             }
         }
         Ok(records)
@@ -177,12 +184,9 @@ impl FileApprovalQueue {
     }
 }
 
-/// `PermissionDenied` naming `path` and why it was refused.
+/// [`denied`] as a [`PrintError`].
 fn refused(path: &Path, reason: &str) -> PrintError {
-    PrintError::Io(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("{}: {reason}", path.display()),
-    ))
+    PrintError::Io(denied(path, reason))
 }
 
 /// Closed for longer than [`RESOLVED_RETENTION_SECS`] at `now`.

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use common::{BoxResult, TestDir, TestResult, service_with_sim};
+use common::{BoxResult, TestDir, TestResult, service_with_sim, sliced_archive, write_file};
 use owo_print_cli::approval_store::{FileApprovalQueue, RESOLVED_RETENTION_SECS};
 use owo_print_cli::paths::Paths;
 use owo_print_core::{
@@ -182,13 +182,14 @@ fn symlinked_card_is_refused() -> TestResult {
     symlink(&elsewhere, &card)?;
 
     assert!(queue.get(&id).is_err());
-    assert!(queue.list().is_err());
     assert!(
         queue
             .resolve(&id, ApprovalDecision::Approve, true, &pass)
             .is_err()
     );
-    assert!(queue.stage(action()?).is_err());
+    // Skipped, not trusted, so one planted file can't take the queue down.
+    assert!(queue.list()?.is_empty());
+    queue.stage(action()?)?;
     // The planted target was never rewritten through the link.
     let planted: ApprovalRecord = serde_json::from_slice(&fs::read(&elsewhere)?)?;
     assert_eq!(planted.status, ApprovalStatus::Pending);
@@ -331,5 +332,87 @@ fn tampered_card_on_disk_is_revalidated_and_rejected() -> TestResult {
         ApprovalStatus::Denied
     );
     assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
+fn tampered_upload_path_is_never_deleted_or_read() -> TestResult {
+    let home = TestDir::new()?;
+    let (service, sim) = service_with_sim(&home)?;
+    let source = write_file(
+        &home.path().join("prints/benchy.gcode.3mf"),
+        &sliced_archive(220)?,
+    )?;
+    let staged: Value = serde_json::from_str(
+        &service
+            .call(
+                "owo_print_upload_and_start_print",
+                json!({ "printer_id": "h2c-desk", "file_path": source }),
+            )
+            .content
+            .first()
+            .ok_or("empty content")?
+            .text,
+    )?;
+    let id = ApprovalId::parse(staged["approval_id"].as_str().ok_or("no id")?)?;
+    let card = card_path(&Paths::rooted_at(home.path()).approvals_dir(), &id);
+
+    // Point the card's upload at a file outside uploads/, as a tampered card would.
+    let mut record: Value = serde_json::from_slice(&fs::read(&card)?)?;
+    record["action"]["upload"]["local_path"] = json!(source);
+    fs::write(&card, serde_json::to_vec(&record)?)?;
+
+    let view = service.approval_card(id.as_str())?;
+    assert_eq!(
+        view["upload"]["plate"],
+        Value::Null,
+        "read a path outside uploads/"
+    );
+    service.resolve_approval(id.as_str(), ApprovalDecision::Deny, false)?;
+    assert!(source.exists(), "deleted a path outside uploads/");
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
+fn unreadable_cards_are_skipped_without_taking_the_queue_down() -> TestResult {
+    let home = TestDir::new()?;
+    let dir = store_dir(&home);
+    let queue = FileApprovalQueue::new(dir.clone(), 180);
+    let good = queue.stage(action()?)?.id;
+    let junk = ApprovalId::generate()?;
+    fs::write(card_path(&dir, &junk), b"{ not json")?;
+    fs::set_permissions(card_path(&dir, &junk), fs::Permissions::from_mode(0o600))?;
+    fs::write(dir.join("apr_not-an-id.json"), b"{}")?;
+
+    assert!(queue.get(&junk).is_err());
+    let listed: Vec<ApprovalId> = queue.list()?.into_iter().map(|r| r.id).collect();
+    assert_eq!(listed, vec![good]);
+    queue.stage(action()?)?;
+    Ok(())
+}
+
+#[test]
+fn racing_approvals_from_two_instances_dispatch_once() -> TestResult {
+    let home = TestDir::new()?;
+    let dir = store_dir(&home);
+    let id = FileApprovalQueue::new(dir.clone(), 180)
+        .stage(action()?)?
+        .id;
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (dir, id) = (dir.clone(), id.clone());
+            std::thread::spawn(move || {
+                FileApprovalQueue::new(dir, 180)
+                    .resolve(&id, ApprovalDecision::Approve, false, &pass)
+                    .is_ok()
+            })
+        })
+        .collect();
+    let mut wins = 0;
+    for handle in handles {
+        wins += usize::from(handle.join().map_err(|_| "resolver thread panicked")?);
+    }
+    assert_eq!(wins, 1);
     Ok(())
 }
