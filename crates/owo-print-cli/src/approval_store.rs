@@ -74,12 +74,14 @@ impl FileApprovalQueue {
         }
     }
 
-    /// Requires a private `0700` dir, then takes `LOCK_EX` on a `0600` non-symlink lock file.
+    /// Requires a private `0700` dir, takes `LOCK_EX` on a `0600` non-symlink lock file, then
+    /// prunes temp cards a crashed write left behind.
     ///
     /// Each call opens its own fd, so threads of one process exclude each other as well as
     /// other processes (BSD `flock` locks per open file description).
     ///
-    /// Fails with [`PrintError::Io`] when the dir or lock file is refused or `flock` fails.
+    /// Fails with [`PrintError::Io`] when the dir or lock file is refused, `flock` fails, or
+    /// the dir can't be listed for pruning.
     fn lock(&self) -> Result<QueueLock, PrintError> {
         ensure_private_dir(&self.dir)?;
         let path = self.dir.join(LOCK_FILE);
@@ -97,13 +99,36 @@ impl FileApprovalQueue {
         loop {
             // SAFETY: `file` owns a valid open fd for the whole call; flock only reads it.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(QueueLock { _file: file });
+                let lock = QueueLock { _file: file };
+                self.prune_stale_temps()?;
+                return Ok(lock);
             }
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::Interrupted {
                 return Err(err.into());
             }
         }
+    }
+
+    /// Deletes `apr_<id>.json.<pid>.tmp` files a crashed write left behind. Call only under
+    /// the lock: every card write holds it, so any temp file seen then is stale.
+    ///
+    /// Symlinks, dirs and other names are left alone. A failed delete is logged, not fatal.
+    fn prune_stale_temps(&self) -> Result<(), PrintError> {
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            // `DirEntry::file_type` is lstat-like, so a symlink is never followed.
+            if !entry.file_type()?.is_file() || !is_stale_temp_name(&entry.file_name()) {
+                continue;
+            }
+            if let Err(err) = fs::remove_file(entry.path()) {
+                eprintln!(
+                    "owo-printd: could not prune temp card {}: {err}",
+                    entry.path().display()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// `<dir>/<id>.json`.
@@ -191,6 +216,18 @@ impl FileApprovalQueue {
             })
             .collect()
     }
+}
+
+/// `apr_<valid id>.json.<pid>.tmp`, the temp name `write_atomic_private` gives a card.
+fn is_stale_temp_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|n| n.strip_suffix(".tmp"))
+        .and_then(|n| n.rsplit_once(".json."))
+        .is_some_and(|(stem, pid)| {
+            !pid.is_empty()
+                && pid.bytes().all(|b| b.is_ascii_digit())
+                && ApprovalId::parse(stem).is_ok()
+        })
 }
 
 /// [`denied`] as a [`PrintError`].

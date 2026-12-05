@@ -780,7 +780,8 @@ fn parse_hms_alert(obj: &Map<String, Value>) -> Option<HmsAlert> {
 }
 
 /// Normalizes H2C Vortek human-readable wire labels (e.g., `"Picking hotend"`, `"Position A"`)
-/// into `snake_case` expected by `owo_print_core` parsers.
+/// into `snake_case` expected by `owo_print_core` parsers. A separator-only label (`"-"`, `"_"`)
+/// is returned trimmed rather than emptied, since an empty holder label fails to deserialize.
 fn normalize_vortek_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_underscore = false;
@@ -794,6 +795,9 @@ fn normalize_vortek_label(raw: &str) -> String {
             out.push(ch.to_ascii_lowercase());
             prev_underscore = false;
         }
+    }
+    if out.is_empty() {
+        return raw.trim().to_owned();
     }
     out
 }

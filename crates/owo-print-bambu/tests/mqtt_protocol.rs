@@ -848,6 +848,33 @@ fn h2c_device_nested_packed_temps_and_all_vortek_holder_variants_parse() -> Resu
 }
 
 #[test]
+fn separator_only_vortek_labels_are_kept_not_emptied() -> Result<(), PrintError> {
+    for raw in ["-", "_", " - ", "__"] {
+        let payload = serde_json::to_vec(&json!({
+            "print": {
+                "vortek": { "holder_state": raw, "holder_position": raw }
+            }
+        }))
+        .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+        let ReportOutcome::TelemetryUpdated(tel) = apply_report_patch(None, &payload)? else {
+            return Err(PrintError::ProtocolError(
+                "expected TelemetryUpdated".to_owned(),
+            ));
+        };
+        let vortek = tel
+            .vortek
+            .ok_or_else(|| PrintError::ProtocolError("expected vortek state".to_owned()))?;
+        let kept = raw.trim().to_owned();
+        assert_eq!(
+            vortek.holder_state,
+            VortekHolderState::Unknown(kept.clone())
+        );
+        assert_eq!(vortek.holder_position, VortekHolderPosition::Unknown(kept));
+    }
+    Ok(())
+}
+
+#[test]
 fn temp_commands_path_traversal_and_oversized_reports_are_handled_safely() -> Result<(), PrintError>
 {
     assert_eq!(
