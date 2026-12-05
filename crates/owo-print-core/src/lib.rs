@@ -25,7 +25,7 @@ pub use approval::{
     MIN_APPROVAL_TTL_SECS, Revalidate, StagedAction, StagedUpload, UnixMsClock,
     ensure_pending_capacity, system_unix_ms,
 };
-pub use backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
+pub use backend::{CameraFrameStream, KlipperMoonrakerStub, PrinterBackend, ProgressCallback};
 pub use config::{
     CameraProtocol, DaemonConfig, FleetConfig, MAX_CONFIG_TOML_BYTES, PRINT_SCHEMA_VERSION,
     PrinterBackendKind, PrinterProfile, SafetyConfig, SlicerBackendKind, SlicerConfig,

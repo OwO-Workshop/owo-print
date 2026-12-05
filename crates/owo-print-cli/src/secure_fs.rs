@@ -4,6 +4,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -115,4 +116,41 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     written?;
     File::open(dir)?.sync_all()
+}
+
+/// Tries for an exclusive `flock` on `path` without waiting, creating it `0600` (never following
+/// a symlink) inside a private `0700` parent dir. The lock lasts until the returned file drops.
+///
+/// Returns `Ok(None)` when another holder has it. Fails when the dir or file is refused
+/// (symlink, foreign owner, group/world bits) or `flock` fails for any reason but `EINTR`.
+pub fn try_lock_exclusive(path: &Path) -> io::Result<Option<File>> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| denied(path, "has no parent directory"))?;
+    ensure_private_dir(dir)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != euid() || meta.mode() & 0o077 != 0 {
+        return Err(denied(path, "must be a 0600 regular file owned by you"));
+    }
+    loop {
+        // SAFETY: `file` owns a valid open fd for the whole call; `flock` reads no memory.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::WouldBlock => return Ok(None),
+            io::ErrorKind::Interrupted => {}
+            _ => return Err(err),
+        }
+    }
 }
