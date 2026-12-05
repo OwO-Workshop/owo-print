@@ -7,7 +7,16 @@ targets = ["aarch64-apple-darwin"]
 all-features = true
 
 [advisories]
-ignore = []
+# rustls-webpki 0.102.8 is linked only by rumqttc 0.25.1 (latest; pins ^0.102.8), which uses it
+# solely for an error variant. MQTT TLS runs through TlsConfiguration::Rustls on rustls 0.23 /
+# webpki 0.103 with PinnedLanCertVerifier, so none of this code runs. Drop these once rumqttc moves to 0.103.
+ignore = [
+    { id = "RUSTSEC-2026-0049", reason = "2026-12-04 #37: rustls-webpki 0.102 via rumqttc only; unreachable (see above)" },
+    { id = "RUSTSEC-2026-0098", reason = "2026-12-04 #37: rustls-webpki 0.102 via rumqttc only; unreachable (see above)" },
+    { id = "RUSTSEC-2026-0099", reason = "2026-12-04 #37: rustls-webpki 0.102 via rumqttc only; unreachable (see above)" },
+    { id = "RUSTSEC-2026-0104", reason = "2026-12-04 #37: rustls-webpki 0.102 via rumqttc only; unreachable (see above)" },
+    { id = "RUSTSEC-2026-0382", reason = "2026-12-04 #37: rustls-webpki 0.102 via rumqttc only; unreachable (see above)" },
+]
 
 [licenses]
 unused-allowed-license = "allow"

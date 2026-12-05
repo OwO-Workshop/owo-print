@@ -29,11 +29,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "==> Running cargo test --workspace --locked"
 cargo test --workspace --locked
 
-echo "==> Running cargo deny check bans"
+echo "==> Running cargo deny check (advisories, bans, licenses, sources)"
 if command -v cargo-deny >/dev/null 2>&1 && [ -f "deny.toml" ]; then
-  cargo deny check bans
+  cargo deny check
 else
-  echo "cargo-deny not installed in PATH; skipping local bans check (enforced in CI when installed)"
+  echo "cargo-deny not installed in PATH; skipping local deny check (enforced in CI when installed)"
 fi
 
 echo "==> All CI checks passed"
