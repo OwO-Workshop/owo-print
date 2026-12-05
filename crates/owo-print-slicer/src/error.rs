@@ -248,6 +248,13 @@ pub enum PlateError {
         detail: String,
     },
 
+    /// A per-part filament assignment was malformed or could not be applied to the `.3mf`.
+    #[error("per-part filament: {detail}")]
+    PartFilament {
+        /// What was wrong.
+        detail: String,
+    },
+
     /// The requested part number is not in the manifest.
     #[error("part '{part_number}' not found in manifest")]
     PartNotFound {
@@ -255,7 +262,7 @@ pub enum PlateError {
         part_number: String,
     },
 
-    /// A CAD file lacked a `.step` / `.stp` / `.stl` extension for its role.
+    /// A CAD file lacked a `.step` / `.stp` / `.stl` / `.3mf` extension for its role.
     #[error("unsupported CAD file extension on '{path}'", path = path.display())]
     UnsupportedExtension {
         /// Offending file.

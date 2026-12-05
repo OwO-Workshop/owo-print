@@ -18,6 +18,7 @@ use crate::backend::{
 };
 use crate::discovery::{has_control_or_nul, validate_slicer_executable};
 use crate::error::{PlateError, SlicerError};
+use crate::model_settings::audit_3mf;
 
 /// Maximum accepted size of a CAD manifest; real owo-hardware manifests are a few KiB, so
 /// 1 MiB only bounds memory against a hostile file.
@@ -109,6 +110,8 @@ pub enum CadInput {
     StepFile(PathBuf),
     /// An `.stl` file.
     StlFile(PathBuf),
+    /// A `.3mf` model, e.g. a multi-body assembly for per-part filaments.
+    ThreeMfFile(PathBuf),
     /// A part listed in an `owo-hardware` manifest.
     ManifestPart {
         /// Manifest path; relpaths are confined to its directory.
@@ -138,6 +141,8 @@ enum CadKind {
     Step,
     /// `.stl`.
     Stl,
+    /// `.3mf`.
+    ThreeMf,
 }
 
 /// Classifies a path by its (case-insensitive) extension.
@@ -146,8 +151,22 @@ fn cad_kind(path: &Path) -> Option<CadKind> {
     match ext.as_str() {
         "step" | "stp" => Some(CadKind::Step),
         "stl" => Some(CadKind::Stl),
+        // An already-sliced plate is not a CAD input.
+        "3mf" if !is_gcode_3mf(path) => Some(CadKind::ThreeMf),
         _ => None,
     }
+}
+
+/// Whether `path` names a sliced `.gcode.3mf`.
+fn is_gcode_3mf(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gcode.3mf"))
+}
+
+/// Whether `path` is a `.3mf` CAD model (not a sliced `.gcode.3mf`).
+pub(crate) fn is_3mf(path: &Path) -> bool {
+    cad_kind(path) == Some(CadKind::ThreeMf)
 }
 
 /// Requires `path` to carry an extension of the expected kind.
@@ -273,6 +292,11 @@ impl CadInput {
         match self {
             Self::StepFile(path) => resolve_direct(path, CadKind::Step),
             Self::StlFile(path) => resolve_direct(path, CadKind::Stl),
+            Self::ThreeMfFile(path) => {
+                let part = resolve_direct(path, CadKind::ThreeMf)?;
+                audit_3mf(&part.path)?;
+                Ok(part)
+            }
             Self::ManifestPart {
                 manifest,
                 part_number,

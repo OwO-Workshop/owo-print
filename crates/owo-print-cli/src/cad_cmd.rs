@@ -20,8 +20,9 @@ use crate::secure_fs::ensure_private_dir;
 
 /// Usage text for a bad `owo-print cad-to-plate` invocation.
 const CAD_HELP: &str = "\
-usage: owo-print cad-to-plate --printer <id> --output <name.gcode.3mf> [<model.step|.stp|.stl>...]
+usage: owo-print cad-to-plate --printer <id> --output <name.gcode.3mf> [<model.step|.stp|.stl|.3mf>...]
          [--manifest <mcad-manifest.json> --part <PART_NUMBER>...]
+         [--part-filament <3mf object name>=<filament slot>...]
          [--slot <n>=ams<unit>:<tray>|<n>=ext|<n>=nozzle:<index>...]
          [--settings <preset.json>...] [--filament <preset.json>...]
          [--auto-orient] [--allow-stl-fallback] [--dispatch]
@@ -78,6 +79,7 @@ pub fn run(args: &[String], builds_dir: &Path, call: &mut CallFn<'_>) -> Result<
             "--build-script" => build_script = Some(value()?.clone()),
             "--python" => python = Some(value()?.clone()),
             "--part" => push("parts", json!(value()?))?,
+            "--part-filament" => push("part_filaments", json!(value()?))?,
             "--slot" => push("slots", json!(value()?))?,
             "--settings" => push("settings_files", absolute(value()?)?)?,
             "--filament" => push("filament_files", absolute(value()?)?)?,

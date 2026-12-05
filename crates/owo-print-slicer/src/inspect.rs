@@ -964,7 +964,7 @@ fn validate_png_header(entry_name: &str, bytes: &[u8]) -> Result<(u32, u32), Ins
 }
 
 /// Decodes XML 1.0 attributes on an element into a key-value map, rejecting malformed attribute encodings.
-fn collect_xml_attrs(
+pub(crate) fn collect_xml_attrs(
     entry_name: &str,
     elem: &BytesStart<'_>,
 ) -> Result<HashMap<String, String>, InspectError> {

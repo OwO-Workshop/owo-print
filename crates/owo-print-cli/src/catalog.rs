@@ -117,7 +117,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
         ),
         tool(
             "owo_print_cad_to_plate",
-            "build123d .step/.stl files or owo-hardware manifest parts -> fit-checked, sliced plate (CAD orientation kept) with a Vortek/AMS slot plan from live telemetry. Never starts a print: pass start_print_args to owo_print_upload_and_start_print to stage a human Micro-Approval Card.",
+            "build123d .step/.stl/.3mf files or owo-hardware manifest parts -> fit-checked, sliced plate (CAD orientation kept) with a Vortek/AMS slot plan from live telemetry. part_filaments (\"<.3mf object name>=<filament slot>\") pick a filament per body. Never starts a print: pass start_print_args to owo_print_upload_and_start_print to stage a human Micro-Approval Card.",
             schema(
                 json!({
                     "printer_id": printer_id(),
@@ -130,6 +130,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
                     "filament_files": paths(0),
                     "auto_orient": { "type": "boolean" },
                     "allow_stl_fallback": { "type": "boolean" },
+                    "part_filaments": { "type": "array", "items": { "type": "string", "pattern": "^.+=([1-9]|[12][0-9]|3[0-2])$", "maxLength": 260 }, "maxItems": MAX_SLICE_FILES },
                 }),
                 &["printer_id", "output_path"],
             ),

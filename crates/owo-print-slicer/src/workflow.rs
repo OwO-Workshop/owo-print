@@ -8,11 +8,15 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::backend::{SliceRequest, SlicerBackend};
-use crate::cad::{CadInput, ResolvedPart, check_build_volume};
+use crate::backend::{SliceRequest, SlicerBackend, StagingDir};
+use crate::cad::{CadInput, ResolvedPart, check_build_volume, is_3mf};
 use crate::discovery::SlicerKind;
 use crate::error::PlateError;
 use crate::inspect::{SlicedArchiveManifest, SlicedPlateManifest};
+use crate::model_settings::{
+    PartFilament, build_objects, match_part_filaments, model_settings_config,
+    stage_with_model_settings,
+};
 use crate::profiles::check_presets;
 use crate::vortek::{
     LoadedTray, PrinterToolheadTopology, SlotMappingPlan, SlotOverride, plan_filament_slots,
@@ -42,10 +46,13 @@ pub struct CadToPlateRequest {
     pub auto_orient: bool,
     /// Retries once with each part's STL when slicing the STEP files fails.
     pub allow_stl_fallback: bool,
+    /// Filament slot per named `.3mf` build object, written into `model_settings.config`.
+    pub part_filaments: Vec<PartFilament>,
 }
 
 impl CadToPlateRequest {
-    /// Request with no trays, overrides or presets, orientation kept, and no STL fallback.
+    /// Request with no trays, overrides, presets or part filaments, orientation kept, and no
+    /// STL fallback.
     #[must_use]
     pub fn new(
         inputs: Vec<CadInput>,
@@ -64,6 +71,7 @@ impl CadToPlateRequest {
             filament_files: Vec::new(),
             auto_orient: false,
             allow_stl_fallback: false,
+            part_filaments: Vec::new(),
         }
     }
 }
@@ -100,11 +108,13 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
     /// plate's filaments.
     ///
     /// Every check runs before the slicer does. Parts are fit against `build_volume_mm`, cut
-    /// down per axis to the machine preset's printable volume when one is given. A part with no manifest envelope uses the
-    /// slicer's `--info` bounding box; with neither it fails. The slice must yield exactly
-    /// one plate the slicer reports nothing outside of; a rejected plate's file is removed.
-    /// With `allow_stl_fallback`, a failed slice is retried once with each part's STL where
-    /// the manifest lists one.
+    /// down per axis to the machine preset's printable volume when one is given. A part with
+    /// no manifest envelope uses the slicer's `--info` bounding box; with neither it fails.
+    /// `.3mf` inputs are audited when resolved. `part_filaments` are written into private
+    /// copies of the `.3mf` inputs, which are removed after the slice. The slice must yield exactly one plate the slicer reports
+    /// nothing outside of, printing every assigned filament; a rejected plate's file is
+    /// removed. With `allow_stl_fallback`, a failed slice is retried once with each part's STL
+    /// where the manifest lists one.
     pub fn run(&self, request: &CadToPlateRequest) -> Result<PrintJobPlan, PlateError> {
         if request.inputs.is_empty() {
             return Err(PlateError::NoInputs);
@@ -120,28 +130,41 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
             .map(|input| self.fit(input.resolve()?, volume))
             .collect::<Result<Vec<_>, PlateError>>()?;
 
-        let primary = parts.iter().map(|p| p.path.clone()).collect();
+        // Held until the slice is done; dropping it removes the staged copies.
+        let (_staging, models) = stage_part_filaments(request, &parts)?;
+        self.slice_and_plan(request, parts, models)
+    }
+
+    /// Slices `models` (one per part, in order), retrying with STL fallbacks when allowed,
+    /// then checks and plans the plate; a rejected plate's file is removed.
+    fn slice_and_plan(
+        &self,
+        request: &CadToPlateRequest,
+        parts: Vec<ResolvedPart>,
+        models: Vec<PathBuf>,
+    ) -> Result<PrintJobPlan, PlateError> {
         let has_fallback = parts.iter().any(|p| p.stl_fallback.is_some());
-        let (output, stl_fallback_used) = match self.backend.slice(&slice_request(request, primary))
-        {
-            Ok(output) => (output, false),
-            Err(err) if !request.allow_stl_fallback || !has_fallback => return Err(err.into()),
-            Err(step) => {
-                let fallback = parts
-                    .iter()
-                    .map(|p| p.stl_fallback.clone().unwrap_or_else(|| p.path.clone()))
-                    .collect();
-                match self.backend.slice(&slice_request(request, fallback)) {
-                    Ok(output) => (output, true),
-                    Err(stl) => {
-                        return Err(PlateError::StlFallbackFailed {
-                            step: Box::new(step),
-                            stl: Box::new(stl),
-                        });
+        let (output, stl_fallback_used) =
+            match self.backend.slice(&slice_request(request, models.clone())) {
+                Ok(output) => (output, false),
+                Err(err) if !request.allow_stl_fallback || !has_fallback => return Err(err.into()),
+                Err(step) => {
+                    let fallback = parts
+                        .iter()
+                        .zip(models)
+                        .map(|(p, model)| p.stl_fallback.clone().unwrap_or(model))
+                        .collect();
+                    match self.backend.slice(&slice_request(request, fallback)) {
+                        Ok(output) => (output, true),
+                        Err(stl) => {
+                            return Err(PlateError::StlFallbackFailed {
+                                step: Box::new(step),
+                                stl: Box::new(stl),
+                            });
+                        }
                     }
                 }
-            }
-        };
+            };
 
         match plan_plate(request, &output.manifest) {
             Ok((plate, slot_plan)) => Ok(PrintJobPlan {
@@ -199,6 +222,21 @@ fn plan_plate(
         }
     };
     let filaments = plate_filaments(plate, manifest.project_settings.as_ref())?;
+    // The slicer may ignore model_settings.config; a filament it never used must not pass.
+    // shortcut: checks each assigned filament is used, not which object uses it; match the
+    // sliced model_settings bindings per object once a real slicer run shows its id mapping.
+    if let Some(part) = request
+        .part_filaments
+        .iter()
+        .find(|part| !filaments.iter().any(|f| f.slot == part.filament))
+    {
+        return Err(PlateError::PlateLayout {
+            detail: format!(
+                "the slicer did not use filament {} assigned to '{}'",
+                part.filament, part.object
+            ),
+        });
+    }
     let slot_plan = plan_filament_slots(
         &request.topology,
         &request.loaded_trays,
@@ -217,4 +255,41 @@ fn slice_request(request: &CadToPlateRequest, models: Vec<PathBuf>) -> SliceRequ
     slice.arrange = Some(true);
     slice.ensure_on_bed = true;
     slice
+}
+
+/// Writes `part_filaments` into private `0700`-dir copies of the `.3mf` parts they name.
+///
+/// Returns the staging dir (removed on drop; `None` when no part filament is asked for) and one
+/// model path per part: the copy, or the original. Fails with `PartFilament` on a name matching
+/// no `.3mf` build object or several, or an input that already carries `model_settings.config`.
+fn stage_part_filaments(
+    request: &CadToPlateRequest,
+    parts: &[ResolvedPart],
+) -> Result<(Option<StagingDir>, Vec<PathBuf>), PlateError> {
+    let originals = || parts.iter().map(|p| p.path.clone()).collect();
+    if request.part_filaments.is_empty() {
+        return Ok((None, originals()));
+    }
+    let objects = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| is_3mf(&part.path))
+        .map(|(idx, part)| Ok((idx, build_objects(&part.path)?)))
+        .collect::<Result<Vec<_>, PlateError>>()?;
+    let matched = match_part_filaments(&objects, &request.part_filaments)?;
+
+    let staging = StagingDir::create(None)?;
+    let models = parts
+        .iter()
+        .enumerate()
+        .map(|(idx, part)| {
+            let Some(assigned) = matched.get(&idx) else {
+                return Ok(part.path.clone());
+            };
+            let dest = staging.path().join(format!("{idx}.3mf"));
+            stage_with_model_settings(&part.path, &dest, &model_settings_config(assigned)?)?;
+            Ok(dest)
+        })
+        .collect::<Result<Vec<_>, PlateError>>()?;
+    Ok((Some(staging), models))
 }

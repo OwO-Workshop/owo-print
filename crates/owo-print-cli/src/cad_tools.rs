@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `owo_print_cad_to_plate`: `build123d` `.step` / `.stl` or an `owo-hardware` manifest to a
-//! sliced, fit-checked plate with a validated Vortek / AMS slot plan.
+//! `owo_print_cad_to_plate`: `build123d` `.step` / `.stl` / `.3mf` or an `owo-hardware`
+//! manifest to a sliced, fit-checked plate with a validated Vortek / AMS slot plan, optionally
+//! with a filament per `.3mf` part.
 //!
 //! It reads live telemetry and runs the local slicer but never commands the printer. The
 //! returned `start_print_args` go to `owo_print_upload_and_start_print`, which only stages a
@@ -11,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use owo_print_core::PrinterProfile;
 use owo_print_slicer::{
-    CadInput, CadToPlateRequest, PlateWorkflow, SlotOverride, build_volume_mm, loaded_trays,
-    resolve_confined, topology_from_telemetry,
+    CadInput, CadToPlateRequest, PartFilament, PlateWorkflow, SlotOverride, build_volume_mm,
+    loaded_trays, resolve_confined, topology_from_telemetry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,7 +29,7 @@ struct CadArgs {
     printer_id: String,
     /// New `.gcode.3mf` name, or a path directly inside `slices/`.
     output_path: String,
-    /// `.step` / `.stp` / `.stl` files inside the home root.
+    /// `.step` / `.stp` / `.stl` / `.3mf` files inside the home root.
     #[serde(default)]
     models: Vec<String>,
     /// `mcad-manifest.json` or `pcbway-cnc-manifest.json` inside the home root.
@@ -51,6 +52,9 @@ struct CadArgs {
     /// Retry once with each part's STL if the STEP slice fails.
     #[serde(default)]
     allow_stl_fallback: bool,
+    /// Per-part filaments for `.3mf` models: `<object name>=<filament slot>`.
+    #[serde(default)]
+    part_filaments: Vec<String>,
 }
 
 impl PrintService {
@@ -70,6 +74,7 @@ impl PrintService {
             args.slots.len(),
             args.settings_files.len(),
             args.filament_files.len(),
+            args.part_filaments.len(),
         ];
         if lists.iter().any(|n| *n > MAX_SLICE_FILES) {
             return Err(format!("at most {MAX_SLICE_FILES} entries per list"));
@@ -79,6 +84,11 @@ impl PrintService {
             .slots
             .iter()
             .map(|s| s.parse::<SlotOverride>().map_err(|err| err.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let part_filaments = args
+            .part_filaments
+            .iter()
+            .map(|s| s.parse::<PartFilament>().map_err(|err| err.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let (settings_files, filament_files) = self.presets(profile, &args)?;
         let build_volume = build_volume_mm(&profile.model).ok_or_else(|| {
@@ -105,6 +115,7 @@ impl PrintService {
             filament_files,
             auto_orient: args.auto_orient,
             allow_stl_fallback: args.allow_stl_fallback,
+            part_filaments,
         };
         let mut plan = PlateWorkflow {
             backend: slicer.as_ref(),
@@ -136,8 +147,9 @@ impl PrintService {
             match ext.as_deref() {
                 Some("step" | "stp") => Ok(CadInput::StepFile(path)),
                 Some("stl") => Ok(CadInput::StlFile(path)),
+                Some("3mf") => Ok(CadInput::ThreeMfFile(path)),
                 _ => Err(format!(
-                    "models: {} is not a .step / .stp / .stl file",
+                    "models: {} is not a .step / .stp / .stl / .3mf file",
                     path.display()
                 )),
             }
