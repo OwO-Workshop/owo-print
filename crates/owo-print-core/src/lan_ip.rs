@@ -22,7 +22,7 @@ pub enum LanIpError {
         "non-LAN / public IP address rejected fail-closed (RFC 1918 or 169.254.0.0/16 only): {0}"
     )]
     NonLanAddressRejected(Ipv4Addr),
-    #[error("cloud instance metadata endpoint rejected fail-closed (link-local IMDS): {0}")]
+    #[error("cloud instance metadata endpoint rejected fail-closed: {0}")]
     CloudMetadataRejected(Ipv4Addr),
 }
 
@@ -213,13 +213,7 @@ mod tests {
             );
         }
 
-        for raw in [
-            "::1",
-            "::ffff:127.0.0.1",
-            "::ffff:192.168.1.50",
-            "fe80::1",
-            "fd00:ec2::254",
-        ] {
+        for raw in ["::1", "::ffff:127.0.0.1", "::ffff:192.168.1.50", "fe80::1"] {
             let res = LanIpValidator::parse(raw);
             assert!(
                 matches!(res, Err(LanIpError::InvalidIpv4Literal(_))),

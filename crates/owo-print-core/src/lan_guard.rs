@@ -118,7 +118,8 @@ impl fmt::Display for LanSocketAddr {
 /// Fail-closed firewall guard enforcing strict LAN-only IPv4 peripheral addressing.
 ///
 /// Permits ONLY RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and IPv4 link-local
-/// (`169.254.0.0/16`) addresses, with zero DNS resolution. Public IPs, CGNAT, loopback,
+/// (`169.254.0.0/16`) addresses, with zero DNS resolution. Public IPs, CGNAT, cloud metadata
+/// endpoints (`169.254.169.254`, `169.254.170.2`), loopback,
 /// all IPv6 (including IPv6-mapped IPv4), unspecified/broadcast/multicast, and DNS hostnames
 /// fail closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
