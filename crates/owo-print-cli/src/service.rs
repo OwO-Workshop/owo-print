@@ -1117,11 +1117,11 @@ fn klipper_start(
 ///
 /// Fails on an over-cap or non-numeric target, a `TARGET` for any other heater above the chamber cap, or a read error.
 /// Targets set inside printer-side macros are Klipper's own `max_temp` to enforce.
-fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), String> {
-    let file = fs::File::open(path).map_err(|err| format!("staged .gcode unreadable: {err}"))?;
+pub(crate) fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), String> {
+    let file = fs::File::open(path).map_err(|err| format!(".gcode unreadable: {err}"))?;
     let (mut nozzle, mut bed) = (0u16, 0u16);
     for line in io::BufReader::new(file).split(b'\n') {
-        let line = line.map_err(|err| format!("staged .gcode unreadable: {err}"))?;
+        let line = line.map_err(|err| format!(".gcode unreadable: {err}"))?;
         let text = String::from_utf8_lossy(&line);
         let code = text
             .split(';')
@@ -1170,7 +1170,7 @@ fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), Stri
             };
             let target: f64 = value.parse().map_err(|_| {
                 format!(
-                    "staged .gcode has a non-numeric {kind} target in '{}'",
+                    ".gcode has a non-numeric {kind} target in '{}'",
                     text.trim()
                 )
             })?;
@@ -1179,7 +1179,7 @@ fn gcode_heater_targets(path: &Path, caps: &TempCaps) -> Result<(u16, u16), Stri
                 "bed" => caps.validate_bed(target.ceil()),
                 _ => caps.validate_chamber(target.ceil()),
             }
-            .map_err(|err| format!("staged .gcode: {err}"))?;
+            .map_err(|err| format!(".gcode: {err}"))?;
             match kind {
                 "nozzle" => nozzle = nozzle.max(checked),
                 "bed" => bed = bed.max(checked),
@@ -1196,7 +1196,7 @@ pub(crate) fn artifact_name(field: &str, name: &str) -> Result<(), String> {
 }
 
 /// Requires a name ending in `extension`, of `[A-Za-z0-9._-]`, not hidden, at most 128 bytes.
-fn named_file(field: &str, name: &str, extension: &str) -> Result<(), String> {
+pub(crate) fn named_file(field: &str, name: &str, extension: &str) -> Result<(), String> {
     let ok = name.len() <= MAX_ARTIFACT_NAME_BYTES
         && name.len() > extension.len()
         && name.ends_with(extension)

@@ -33,7 +33,7 @@ use tokio_rustls::client::TlsStream;
 
 use crate::camera::{current_timestamp_ms, validate_jpeg_frame};
 use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config, lan_crypto_provider};
-use crate::transport::{encode_hex_lower, map_tls_error};
+use crate::transport::{encode_hex_lower, map_handshake_error};
 
 /// Moonraker's default `[server] ssl_port`. The print schema has no Moonraker port field.
 pub const MOONRAKER_TLS_PORT: u16 = 7130;
@@ -278,7 +278,7 @@ impl Inner {
         let mut tls = TlsConnector::from(Arc::clone(&self.tls))
             .connect(name, tcp)
             .await
-            .map_err(|err| map_tls_error(&self.verifier, "Moonraker TLS handshake", err))?;
+            .map_err(|err| map_handshake_error("Moonraker TLS handshake", &err))?;
         tls.write_all(head.as_bytes()).await?;
         // The key goes straight from the zeroizing AccessCode to the TLS writer, never into
         // a growable buffer whose freed copies would keep it.
@@ -510,14 +510,12 @@ impl Inner {
             let mut tls = TlsConnector::from(Arc::clone(&self.tls))
                 .connect(name, tcp)
                 .await
-                .map_err(
-                    |err| match map_tls_error(&self.verifier, "handshake", err) {
-                        PrintError::TlsPinMismatch { expected, actual } => fail(format!(
-                            "its certificate {actual} is not Moonraker's pinned {expected}"
-                        )),
-                        other => fail(format!("no TLS listener ({other})")),
-                    },
-                )?;
+                .map_err(|err| match map_handshake_error("handshake", &err) {
+                    PrintError::TlsPinMismatch { expected, actual } => fail(format!(
+                        "its certificate {actual} is not Moonraker's pinned {expected}"
+                    )),
+                    other => fail(format!("no TLS listener ({other})")),
+                })?;
             let head = format!(
                 "GET {path} HTTP/1.0\r\nHost: {at}\r\nAccept: image/jpeg\r\nConnection: close\r\n\r\n"
             );

@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalRecord, GcodeState, JobId, MAX_TELEMETRY_AGE,
-    PlateReadiness, PrintError, PrintQueue, PrinterId, PrinterProfile, PrinterTelemetry,
-    system_unix_ms,
+    PlateReadiness, PrintError, PrintQueue, PrinterBackendKind, PrinterId, PrinterProfile,
+    PrinterTelemetry, TempCaps, system_unix_ms,
 };
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde::Deserialize;
@@ -21,7 +21,10 @@ use serde_json::{Value, json};
 
 use crate::ipc::ToolCallResult;
 use crate::queue_store::QueueStore;
-use crate::service::{PrintService, PrinterArgs, action, artifact_name, copy_hashed, parse};
+use crate::service::{
+    PrintService, PrinterArgs, action, artifact_name, copy_hashed, gcode_heater_targets,
+    named_file, parse,
+};
 
 /// Tool whose human-approved card unlocks a plate; lives in core so plate-lock errors name it.
 pub use owo_print_core::PLATE_CLEAR_TOOL;
@@ -30,7 +33,7 @@ pub use owo_print_core::PLATE_CLEAR_TOOL;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AddArgs {
-    /// Sliced `.gcode.3mf` inside the home root.
+    /// Sliced `.gcode.3mf` inside the home root; a plain `.gcode` for a `klipper-moonraker` printer.
     file_path: String,
     /// Fleet printer; `default_printer` when absent.
     printer_id: Option<String>,
@@ -290,25 +293,36 @@ impl PrintService {
         Ok(json!({ "plates": plates, "jobs": jobs }))
     }
 
-    /// Checks the printer and that the file is a sliced `.gcode.3mf` inside the home root,
-    /// then queues it with its SHA-256.
+    /// Checks the printer and that the file inside the home root is a sliced `.gcode.3mf`
+    /// (a plain `.gcode` within the model's heater caps on `klipper-moonraker`), then queues it
+    /// with its SHA-256.
     fn queue_add(&self, store: &QueueStore, args: AddArgs) -> Result<Value, String> {
-        let printer = match args.printer_id.as_deref() {
-            None => self
-                .fleet
-                .default_printer
-                .clone()
-                .ok_or("print.toml has no default_printer; pass printer_id")?,
-            Some(raw) => self.printer(raw)?.id.clone(),
+        let profile = match args.printer_id.as_deref() {
+            None => self.printer(
+                self.fleet
+                    .default_printer
+                    .as_ref()
+                    .ok_or("print.toml has no default_printer; pass printer_id")?
+                    .as_str(),
+            )?,
+            Some(raw) => self.printer(raw)?,
         };
+        let printer = profile.id.clone();
         let path = self.input_file("file_path", &args.file_path)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_owned();
-        artifact_name("file_path", &name)?;
-        inspect_3mf(&path).map_err(|err| format!("file_path: {err}"))?;
+        // The same file checks the start card runs, so a job that queues can also stage.
+        if profile.backend == PrinterBackendKind::KlipperMoonraker {
+            named_file("file_path", &name, ".gcode")?;
+            gcode_heater_targets(&path, &TempCaps::for_model(&profile.model))
+                .map_err(|err| format!("file_path: {err}"))?;
+        } else {
+            artifact_name("file_path", &name)?;
+            inspect_3mf(&path).map_err(|err| format!("file_path: {err}"))?;
+        }
         let (sha256, size) = copy_hashed(&path, &mut io::sink(), MAX_ARCHIVE_FILE_BYTES)
             .map_err(|err| format!("file_path: {err}"))?;
         let title = args.title.unwrap_or(name);

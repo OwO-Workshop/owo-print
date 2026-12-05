@@ -156,6 +156,9 @@ fn add_refuses_non_lan_hosts_and_bad_fields_without_writing_or_prompting() -> Te
         ("--backend", "octoprint"),
         ("--tls-cert-sha256", "abc"),
         ("--label", ""),
+        ("--camera-port", "0"),
+        ("--camera-port", "65536"),
+        ("--camera-port", "443x"),
     ] {
         let mut args = ADD_H2C.to_vec();
         let at = args.iter().position(|a| *a == flag).unwrap_or(args.len());
@@ -307,10 +310,26 @@ fn klipper_api_key_goes_to_the_credential_store_only() -> TestResult {
     klipper[3] = "192.168.1.60";
     klipper[5] = "KLIP0001";
     klipper[7] = "klipper";
-    klipper.extend(["--backend", "klipper-moonraker", "--access-code"]);
+    klipper.extend([
+        "--backend",
+        "klipper-moonraker",
+        "--camera-port",
+        "8443",
+        "--access-code",
+    ]);
     fx.run(&klipper)?;
     assert_eq!(fx.prompts.get(), 1);
-    assert!(!fx.read()?.contains(SECRET));
+    let raw = fx.read()?;
+    assert!(!raw.contains(SECRET));
+    assert!(
+        raw.contains("camera_port = 8443"),
+        "an integer, as print.toml wants: {raw}"
+    );
+    let fleet = FleetConfig::from_toml(&raw)?;
+    assert_eq!(
+        fleet.printers.first().and_then(|p| p.camera_port),
+        Some(8443)
+    );
     let stored = fx.store.get_access_code("KLIP0001")?;
     assert_eq!(stored.as_ref().map(AccessCode::expose_secret), Some(SECRET));
     Ok(())

@@ -26,11 +26,14 @@ usage:
   owo-print fleet list
   owo-print fleet add <ID> --ip <LAN_IPV4> --serial <SERIAL> --model <MODEL>
                       [--label <LABEL>] [--backend bambu-lan|klipper-moonraker]
-                      [--tls-cert-sha256 <HEX64>] [--access-code]
+                      [--tls-cert-sha256 <HEX64>] [--camera-port <1-65535>]
+                      [--access-code]
   owo-print fleet set-default <ID>
   owo-print fleet test <ID>
 
 MODEL: bambu-h2c | bambu-h2d | bambu-x1c | bambu-p1s | bambu-a1 | klipper | custom
+--camera-port: the camera's TLS port (P1/A1: 6000; klipper-moonraker: the webcam's TLS
+front, default 443).
 --access-code takes no value: the code (for klipper-moonraker, the Moonraker API key) is
 read from a hidden prompt (or one line of stdin) and stored in the macOS Keychain, never in
 print.toml.
@@ -164,6 +167,8 @@ struct AddArgs {
     id: PrinterId,
     /// `(schema key, value)` pairs for the new `[printers.<id>]` table.
     fields: Vec<(&'static str, String)>,
+    /// `--camera-port`, written as a TOML integer.
+    camera_port: Option<u16>,
     /// `--access-code` was given.
     access_code: bool,
 }
@@ -188,6 +193,7 @@ fn parse_add(args: &[String]) -> Result<AddArgs, String> {
         .map_err(|_| "<ID> must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_owned())?;
     let mut fields: Vec<(&'static str, String)> = Vec::new();
     let mut access_code = false;
+    let mut camera_port = None;
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let key = match flag.as_str() {
@@ -201,6 +207,19 @@ fn parse_add(args: &[String]) -> Result<AddArgs, String> {
             "--label" => "label",
             "--backend" => "backend",
             "--tls-cert-sha256" => "tls_cert_sha256",
+            "--camera-port" => {
+                let port = it
+                    .next()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .filter(|p| *p > 0);
+                if camera_port
+                    .replace(port.ok_or("--camera-port needs a port 1-65535")?)
+                    .is_some()
+                {
+                    return Err("--camera-port given more than once".to_owned());
+                }
+                continue;
+            }
             _ => return Err(UNRECOGNIZED.to_owned()),
         };
         let v = it
@@ -218,6 +237,7 @@ fn parse_add(args: &[String]) -> Result<AddArgs, String> {
     let args = AddArgs {
         id,
         fields,
+        camera_port,
         access_code,
     };
     for (key, flag) in [
@@ -278,7 +298,7 @@ fn render(doc: &DocumentMut) -> Result<String, String> {
     let rendered = doc.to_string();
     FleetConfig::from_toml(&rendered).map_err(|_| {
         "refusing to write print.toml: the new profile fails the print.toml schema \
-         (check --serial, --model, --label, --backend and --tls-cert-sha256; see `owo-print fleet help`)"
+         (check --serial, --model, --label, --backend, --tls-cert-sha256 and --camera-port; see `owo-print fleet help`)"
             .to_owned()
     })?;
     Ok(rendered)
@@ -352,6 +372,9 @@ fn add(args: AddArgs, env: FleetEnv<'_>) -> Result<String, String> {
     let mut profile = Table::new();
     for (key, v) in &args.fields {
         profile.insert(key, value(v.as_str()));
+    }
+    if let Some(port) = args.camera_port {
+        profile.insert("camera_port", value(i64::from(port)));
     }
     printers.insert(args.id.as_str(), Item::Table(profile));
     let rendered = render(&doc)?;

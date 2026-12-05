@@ -13,7 +13,7 @@ use crate::queue_tools::PLATE_CLEAR_TOOL;
 /// Usage text for a bad `owo-print queue` invocation.
 const QUEUE_HELP: &str = "\
 usage: owo-print queue <command>
-  add <file.gcode.3mf> [--printer <id>] [--title <name>]
+  add <file.gcode.3mf|file.gcode> [--printer <id>] [--title <name>]   (.gcode: klipper-moonraker only)
   list [--printer <id>]
   reorder <job_id> --position <n>
   remove <job_id>
