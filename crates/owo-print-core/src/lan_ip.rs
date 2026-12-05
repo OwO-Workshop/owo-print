@@ -22,7 +22,15 @@ pub enum LanIpError {
         "non-LAN / public IP address rejected fail-closed (RFC 1918 or 169.254.0.0/16 only): {0}"
     )]
     NonLanAddressRejected(Ipv4Addr),
+    #[error("cloud instance metadata endpoint rejected fail-closed (link-local IMDS): {0}")]
+    CloudMetadataRejected(Ipv4Addr),
 }
+
+/// Link-local cloud metadata endpoints (IMDS, AWS ECS task metadata) that are never printers.
+const CLOUD_METADATA_IPS: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(169, 254, 169, 254),
+    Ipv4Addr::new(169, 254, 170, 2),
+];
 
 /// Validated LAN-only IPv4 literal strictly inside RFC 1918 or IPv4 link-local space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,9 +80,10 @@ impl<'de> Deserialize<'de> for LanPrinterIp {
 /// Fail-closed validator enforcing OwO Print's LAN-only local-hardware peripheral boundary.
 ///
 /// Accepts ONLY pinned IPv4 literals in RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`,
-/// `192.168.0.0/16`) or IPv4 link-local (`169.254.0.0/16`). Public IPs, CGNAT,
-/// loopback addresses, IPv6 / IPv6-mapped IPv4 literals, unspecified/broadcast/multicast
-/// addresses, and DNS hostnames are rejected fail-closed.
+/// `192.168.0.0/16`) or IPv4 link-local (`169.254.0.0/16`). Public IPs, CGNAT, cloud
+/// metadata endpoints (`169.254.169.254`, `169.254.170.2`), loopback addresses, IPv6 /
+/// IPv6-mapped IPv4 literals, unspecified/broadcast/multicast addresses, and DNS hostnames
+/// are rejected fail-closed.
 pub struct LanIpValidator;
 
 impl LanIpValidator {
@@ -103,6 +112,10 @@ impl LanIpValidator {
 
         if addr.is_unspecified() || addr.is_broadcast() || addr.is_multicast() {
             return Err(LanIpError::SpecialAddressRejected(addr));
+        }
+
+        if CLOUD_METADATA_IPS.contains(&addr) {
+            return Err(LanIpError::CloudMetadataRejected(addr));
         }
 
         // Strict RFC 1918 (10/8, 172.16/12, 192.168/16) or link-local (169.254/16).
@@ -170,6 +183,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_cloud_metadata_endpoints_but_keeps_link_local_printers() -> Result<(), LanIpError> {
+        for raw in ["169.254.169.254", "169.254.170.2"] {
+            let res = LanIpValidator::parse(raw);
+            assert!(
+                matches!(res, Err(LanIpError::CloudMetadataRejected(_))),
+                "expected CloudMetadataRejected for {raw}, got {res:?}"
+            );
+        }
+
+        for raw in [
+            "169.254.1.20",
+            "169.254.169.253",
+            "169.254.169.255",
+            "169.254.170.1",
+        ] {
+            assert_eq!(LanIpValidator::parse(raw)?.to_string(), raw);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_loopback_and_loopback_spoofs() {
         for raw in ["127.0.0.1", "127.0.1.1", "127.255.255.254"] {
             let res = LanIpValidator::parse(raw);
@@ -179,7 +213,13 @@ mod tests {
             );
         }
 
-        for raw in ["::1", "::ffff:127.0.0.1", "::ffff:192.168.1.50", "fe80::1"] {
+        for raw in [
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.50",
+            "fe80::1",
+            "fd00:ec2::254",
+        ] {
             let res = LanIpValidator::parse(raw);
             assert!(
                 matches!(res, Err(LanIpError::InvalidIpv4Literal(_))),

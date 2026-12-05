@@ -13,7 +13,7 @@ The canonical lowercase identifier (`PrinterId`, matching `^[a-z0-9][a-z0-9_-]{0
 _Avoid_: Name, slug, alias, handle
 
 **LAN Printer IP**:
-A validated, pinned IPv4 literal (`LanPrinterIp`) strictly inside RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) or IPv4 link-local (`169.254.0.0/16`). Public IPs, CGNAT, loopback, IPv6-mapped addresses, and DNS hostnames are rejected fail-closed.
+A validated, pinned IPv4 literal (`LanPrinterIp`) strictly inside RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) or IPv4 link-local (`169.254.0.0/16`). Public IPs, CGNAT, cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`), loopback, IPv6-mapped addresses, and DNS hostnames are rejected fail-closed.
 _Avoid_: Hostname, URL, remote IP, cloud address
 
 **Access Code**:
