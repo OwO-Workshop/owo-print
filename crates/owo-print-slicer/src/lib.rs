@@ -12,6 +12,7 @@ pub mod cad;
 pub mod discovery;
 pub mod error;
 pub mod inspect;
+pub mod profiles;
 pub mod vortek;
 pub mod workflow;
 
@@ -39,6 +40,7 @@ pub use inspect::{
     PlateThumbnail, ProjectSettingsSummary, SENTINEL_UNUSED_FILAMENT_ID, SlicedArchiveManifest,
     SlicedPlateManifest, inspect_3mf, inspect_3mf_reader, inspect_3mf_with_options,
 };
+pub use profiles::{MAX_PRESET_BYTES, Preset, PresetKind, check_presets, load_preset};
 pub use vortek::{
     FeedSide, FlowClass, FlowMode, H2C_MAX_HOTEND_TEMP_C, HotendSlot, LoadedTray, NozzleMaterial,
     PlateFilament, PrinterToolheadTopology, SlotAssignment, SlotMappingPlan, SlotOverride,

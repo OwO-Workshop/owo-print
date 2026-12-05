@@ -1,0 +1,8 @@
+{
+  "type": "filament",
+  "name": "OwO PETG @H2C",
+  "inherits": "Bambu PETG Basic @BBL H2C 0.4 nozzle",
+  "from": "User",
+  "instantiation": "true",
+  "filament_settings_id": ["OwO PETG @H2C"]
+}

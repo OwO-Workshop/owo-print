@@ -13,6 +13,7 @@ use crate::cad::{CadInput, ResolvedPart, check_build_volume};
 use crate::discovery::SlicerKind;
 use crate::error::PlateError;
 use crate::inspect::{SlicedArchiveManifest, SlicedPlateManifest};
+use crate::profiles::check_presets;
 use crate::vortek::{
     LoadedTray, PrinterToolheadTopology, SlotMappingPlan, SlotOverride, plan_filament_slots,
     plate_filaments,
@@ -25,7 +26,7 @@ pub struct CadToPlateRequest {
     pub inputs: Vec<CadInput>,
     /// Where the slicer places the `.gcode.3mf`; must not exist yet.
     pub output_path: PathBuf,
-    /// Printable volume `[x, y, z]` in millimeters.
+    /// Printable volume `[x, y, z]` in millimeters, used when no machine preset is given.
     pub build_volume_mm: [f64; 3],
     /// Printer toolhead the slots are planned for.
     pub topology: PrinterToolheadTopology,
@@ -33,7 +34,7 @@ pub struct CadToPlateRequest {
     pub loaded_trays: Vec<LoadedTray>,
     /// User slot overrides.
     pub overrides: Vec<SlotOverride>,
-    /// Machine and process preset files.
+    /// Machine and process preset files; a machine preset's printable volume wins.
     pub settings_files: Vec<PathBuf>,
     /// Filament preset files.
     pub filament_files: Vec<PathBuf>,
@@ -94,7 +95,7 @@ pub struct PlateWorkflow<'a, B: SlicerBackend + ?Sized> {
 }
 
 impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
-    /// Resolves every input, fit-checks every part, slices once (`--orient 0` unless
+    /// Checks every preset file, resolves every input, fit-checks every part, slices once (`--orient 0` unless
     /// `auto_orient`, `--arrange 1`, `--ensure-on-bed`), and plans the plate's filaments.
     ///
     /// Every check runs before the slicer does. A part with no manifest envelope uses the
@@ -106,10 +107,12 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
         if request.inputs.is_empty() {
             return Err(PlateError::NoInputs);
         }
+        let volume = check_presets(&request.settings_files, &request.filament_files)?
+            .unwrap_or(request.build_volume_mm);
         let parts = request
             .inputs
             .iter()
-            .map(|input| self.fit(input.resolve()?, request.build_volume_mm))
+            .map(|input| self.fit(input.resolve()?, volume))
             .collect::<Result<Vec<_>, PlateError>>()?;
 
         let primary = parts.iter().map(|p| p.path.clone()).collect();

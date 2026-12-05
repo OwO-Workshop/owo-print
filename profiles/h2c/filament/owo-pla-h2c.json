@@ -1,0 +1,8 @@
+{
+  "type": "filament",
+  "name": "OwO PLA @H2C",
+  "inherits": "Bambu PLA Basic @BBL H2C",
+  "from": "User",
+  "instantiation": "true",
+  "filament_settings_id": ["OwO PLA @H2C"]
+}

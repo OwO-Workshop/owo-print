@@ -239,6 +239,15 @@ pub enum PlateError {
         detail: String,
     },
 
+    /// A slicer preset file failed the strict shape check or sat in the wrong slot.
+    #[error("invalid slicer preset '{path}': {detail}", path = path.display())]
+    InvalidPreset {
+        /// Preset path.
+        path: PathBuf,
+        /// What was wrong.
+        detail: String,
+    },
+
     /// The requested part number is not in the manifest.
     #[error("part '{part_number}' not found in manifest")]
     PartNotFound {

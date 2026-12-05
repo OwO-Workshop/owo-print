@@ -408,6 +408,35 @@ fn oversize_part_fails_before_any_slice() -> TestResult {
 }
 
 #[test]
+fn machine_preset_volume_replaces_the_table_and_bad_presets_stop_the_slice() -> TestResult {
+    let root = TestTempDir::new("preset-volume")?;
+    let (pad, terminal) = hardware_fixture(root.path())?;
+    let machine = root.path().join("small.json");
+    write_file(
+        &machine,
+        r#"{"type":"machine","name":"Small","printable_area":["0x0","40x0","40x40","0x40"],"printable_height":"100"}"#,
+    )?;
+    let mut request = two_coupon_request(&pad, &terminal, root.path().join("plate.gcode.3mf"))?;
+    request.settings_files = vec![machine];
+    let backend = mock_backend(None);
+    let workflow = PlateWorkflow { backend: &backend };
+    assert!(matches!(
+        workflow.run(&request),
+        Err(PlateError::ExceedsBuildVolume { volume_mm, .. }) if volume_mm == [40.0, 40.0, 100.0]
+    ));
+
+    let junk = root.path().join("junk.json");
+    write_file(&junk, "{}")?;
+    request.settings_files = vec![junk];
+    assert!(matches!(
+        workflow.run(&request),
+        Err(PlateError::InvalidPreset { .. })
+    ));
+    assert!(backend.recorded_requests()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn missing_envelope_fails_closed_and_bbox_is_used_when_known() -> TestResult {
     let root = TestTempDir::new("bbox")?;
     let step = root.path().join("loose.step");
