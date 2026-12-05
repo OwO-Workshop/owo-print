@@ -6,24 +6,29 @@ use std::os::fd::RawFd;
 
 use crate::ipc::error::IpcError;
 
-// macOS <sys/un.h> SOL_LOCAL socket option constants (Darwin aarch64-apple-darwin).
+/// `SOL_LOCAL` option returning the peer's `pid_t`; value from macOS `<sys/un.h>`.
 const LOCAL_PEERPID: libc::c_int = 0x002;
+/// `SOL_LOCAL` option returning the peer's `audit_token_t`; value from macOS `<sys/un.h>`.
 const LOCAL_PEERTOKEN: libc::c_int = 0x006;
 
 /// Verified peer credentials extracted from a connected macOS `AF_UNIX` stream socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerCredentials {
+    /// Peer effective UID from `getpeereid`; always equals this process's euid once verified.
     pub uid: u32,
+    /// Peer effective GID from `getpeereid`.
     pub gid: u32,
+    /// Peer PID from `LOCAL_PEERPID`, or `None` if the query failed; logging only, never trusted.
     pub pid: Option<i32>,
     /// macOS `audit_token_t` (`[u32; 8]`, 32 bytes) from `LOCAL_PEERTOKEN`.
     pub audit_token: Option<[u32; 8]>,
 }
 
-/// Verifies peer credentials on a connected macOS `AF_UNIX` socket:
-/// 1. Calls `getpeereid()` and requires `peer_uid == geteuid()` (fail-closed).
-/// 2. Queries `LOCAL_PEERPID` via `getsockopt(SOL_LOCAL, LOCAL_PEERPID)`.
-/// 3. Queries `LOCAL_PEERTOKEN` (`audit_token_t`) via `getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN)`.
+/// Verifies peer credentials on a connected macOS `AF_UNIX` socket.
+///
+/// Fails closed with `PeerVerification` if `getpeereid()` fails and `PeerUidMismatch` if the
+/// peer UID is not `geteuid()`. The PID and audit token are best effort: a failed
+/// `getsockopt` leaves them `None` rather than refusing the peer.
 pub fn verify_peer(fd: RawFd) -> Result<PeerCredentials, IpcError> {
     let mut peer_uid: libc::uid_t = 0;
     let mut peer_gid: libc::gid_t = 0;

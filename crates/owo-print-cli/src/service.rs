@@ -51,12 +51,17 @@ pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 /// Snapshots older than this are pruned before a new one is written.
 pub const SNAPSHOT_RETENTION: Duration = Duration::from_secs(600);
 
+/// How long a snapshot waits for the first camera frame before failing the tool call.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Longest accepted `.gcode.3mf` file name; bounds a name that lands on disk, in a card
+/// summary, and on the printer.
 const MAX_ARTIFACT_NAME_BYTES: usize = 128;
 
+/// Per-process counter that makes `unique_stem` collision-free within one millisecond.
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
 
+/// A tool's JSON payload, or the message `call` returns as an `isError` result.
 type ToolResult = Result<Value, String>;
 
 /// Loads `print.toml` as a [`FleetConfig`]. Missing means no printers; any other failure
@@ -84,22 +89,31 @@ pub fn load_fleet(path: &Path) -> (FleetConfig, Option<String>) {
 
 /// Shared state behind every connection of one `owo-printd` process.
 pub struct PrintService {
+    /// Printer profiles from `print.toml`; empty when it is missing or invalid.
     pub fleet: FleetConfig,
     /// Set when `print.toml` failed to load; reported by `health` as degraded.
     pub config_error: Option<String>,
     /// Live printer connections. Empty in production until PRINT-06b (#23).
     pub backends: BTreeMap<PrinterId, Arc<dyn PrinterBackend>>,
+    /// Where physical tools stage their cards; the only effect a physical tool has.
     pub approvals: Arc<dyn ApprovalQueue>,
+    /// Local slicer CLI; `None` disables `slice_model`.
     pub slicer: Option<Arc<dyn SlicerBackend>>,
     /// Built from human-managed config only, never from tool arguments.
     pub gcode_filter: GcodeFilter,
     /// Root every input file argument must resolve inside.
     pub home: PathBuf,
+    /// Private `0700` dir for camera stills, pruned past [`SNAPSHOT_RETENTION`].
     pub snapshot_dir: PathBuf,
+    /// Private `0700` dir every slice output must land in.
     pub slices_dir: PathBuf,
+    /// Private `0700` dir holding the frozen copy each staged upload will send.
     pub upload_dir: PathBuf,
+    /// Largest camera frame written to disk; bigger frames fail the call.
     pub max_snapshot_bytes: usize,
+    /// Held for the length of a slice so only one slicer process runs at a time.
     slice_lock: Mutex<()>,
+    /// Process start, for `health` uptime.
     started: Instant,
 }
 
@@ -142,6 +156,7 @@ impl PrintService {
         }
     }
 
+    /// Parses `arguments` for tool `name` and runs it; unknown tools and bad arguments error.
     fn dispatch(&self, name: &str, arguments: Value) -> ToolResult {
         match name {
             "owo_print_list_printers" => {
@@ -234,6 +249,7 @@ impl PrintService {
         }
     }
 
+    /// Looks up a fleet profile; errors on an invalid or unknown printer id.
     fn printer(&self, raw_id: &str) -> Result<&PrinterProfile, String> {
         let id = PrinterId::parse(raw_id).map_err(|err| err.to_string())?;
         self.fleet
@@ -243,24 +259,28 @@ impl PrintService {
             .ok_or_else(|| format!("unknown printer_id '{id}'"))
     }
 
+    /// Live backend for `profile`; errors with [`BACKEND_NOT_CONNECTED`] when there is none.
     fn backend(&self, profile: &PrinterProfile) -> Result<&Arc<dyn PrinterBackend>, String> {
         self.backends
             .get(&profile.id)
             .ok_or_else(|| BACKEND_NOT_CONNECTED.to_owned())
     }
 
+    /// Last telemetry the backend has seen; `None` without a backend or before the first report.
     fn latest_telemetry(&self, id: &PrinterId) -> Option<PrinterTelemetry> {
         self.backends
             .get(id)
             .and_then(|b| b.telemetry_receiver().borrow().clone())
     }
 
+    /// Like `latest_telemetry`, but errors when no backend is connected or nothing arrived yet.
     fn telemetry(&self, profile: &PrinterProfile) -> Result<PrinterTelemetry, String> {
         self.backend(profile)?;
         self.latest_telemetry(&profile.id)
             .ok_or_else(|| format!("no telemetry received yet from '{}'", profile.id))
     }
 
+    /// Every fleet profile with its default flag, backend state, and last `gcode_state`.
     fn list_printers(&self) -> Value {
         let printers: Vec<Value> = self
             .fleet
@@ -404,6 +424,10 @@ impl PrintService {
         ))
     }
 
+    /// Slices confined inputs into a new file in `slices/` with the local slicer CLI.
+    ///
+    /// Errors when no slicer is configured, a list exceeds [`MAX_SLICE_FILES`], any path fails
+    /// confinement, the output exists, or another slice holds the lock (no queueing).
     fn slice_model(&self, args: SliceArgs) -> ToolResult {
         let slicer = self.slicer.as_ref().ok_or_else(|| {
             "no local OrcaSlicer/BambuStudio CLI found (set OWO_PRINT_SLICER_BIN)".to_owned()
@@ -441,6 +465,7 @@ impl PrintService {
         }))
     }
 
+    /// Status of one staged card; errors on a malformed or unknown id.
     fn get_approval(&self, args: &ApprovalArgs) -> ToolResult {
         let id = ApprovalId::parse(&args.approval_id).map_err(|err| err.to_string())?;
         let record = self
@@ -461,6 +486,10 @@ impl PrintService {
         }))
     }
 
+    /// Freezes a private copy of the `.gcode.3mf`, validates it, and stages an upload+start card
+    /// with a bed snapshot.
+    ///
+    /// The copy is deleted when validation rejects it; the source file is never touched.
     fn upload_and_start(&self, args: StartArgs) -> ToolResult {
         let profile = self.printer(&args.printer_id)?;
         let source = self.input_file("file_path", &args.file_path)?;
@@ -523,7 +552,11 @@ impl PrintService {
         })
     }
 
-    /// Validates the staged copy (archive, plate, heater targets, AMS mapping).
+    /// Validates the staged copy and builds the start request and card summary.
+    ///
+    /// Checks the archive parses, the plate exists (default 1), plate heater targets fit the
+    /// model's caps, and the AMS mapping fits the last telemetry (skipped with none). AMS
+    /// defaults to on only when a mapping is given; bed leveling defaults on, timelapse off.
     fn validate_upload(
         &self,
         profile: &PrinterProfile,
@@ -590,6 +623,9 @@ impl PrintService {
         Ok((request, summary))
     }
 
+    /// Stages one card for every heater target given, each bounded by the model's caps.
+    ///
+    /// `nozzle_index` 1 is only valid on dual-nozzle H2C/H2D. Errors when no target is given.
     fn set_temps(&self, args: TempArgs) -> ToolResult {
         let profile = self.printer(&args.printer_id)?;
         let caps = TempCaps::for_model(&profile.model);
@@ -651,6 +687,8 @@ impl PrintService {
         )
     }
 
+    /// Stages a pause, resume, or stop card. Stop is flagged as dangerous; resume carries a bed
+    /// snapshot so the human sees the bed before the print continues.
     fn job_control(&self, tool: &str, arguments: Value) -> ToolResult {
         let (cmd, verb, danger, snapshot) = match tool {
             "owo_print_pause_print" => (PrinterCommand::Pause, "Pause", false, false),
@@ -742,12 +780,16 @@ fn unique_stem() -> String {
     )
 }
 
+/// Lowercase hex encoding.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Copies at most `max_bytes` from `source` (`O_NOFOLLOW`) into a new `0600` `dest`,
 /// returning `(sha256 hex, size)`.
+///
+/// Fails if `source` is a symlink or not a regular file, `dest` exists, or the file is larger
+/// than `max_bytes`; a partial `dest` is left for the caller to remove.
 fn copy_hashed(source: &Path, dest: &Path, max_bytes: u64) -> io::Result<(String, u64)> {
     let src = OpenOptions::new()
         .read(true)
@@ -861,96 +903,138 @@ impl ServiceHandler for PrintService {
     }
 }
 
+/// Arguments for tools that take none; any key is rejected.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
 
+/// Arguments naming just a printer.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrinterArgs {
+    /// Fleet profile id.
     printer_id: String,
 }
 
+/// `owo_print_inspect_3mf` arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InspectArgs {
+    /// Absolute path to a `.3mf` inside the home root.
     path: String,
 }
 
+/// `owo_print_get_approval` arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApprovalArgs {
+    /// Id returned when the card was staged.
     approval_id: String,
 }
 
+/// `owo_print_slice_model` arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SliceArgs {
+    /// Absolute model paths inside the home root.
     input_models: Vec<String>,
+    /// New `.gcode.3mf` name, or a path directly inside `slices/`.
     output_path: String,
+    /// Optional process/machine preset files, confined like the models.
     #[serde(default)]
     settings_files: Vec<String>,
+    /// Optional filament preset files, confined like the models.
     #[serde(default)]
     filament_files: Vec<String>,
 }
 
+/// One filament slot in an `ams_mapping`, in plate filament order.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SlotArg {
+    /// AMS unit id; 128 and up are AMS HT units.
     ams_id: u8,
+    /// Tray within the unit.
     slot_id: u8,
 }
 
+/// `owo_print_upload_and_start_print` arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StartArgs {
+    /// Fleet profile id.
     printer_id: String,
+    /// Absolute `.gcode.3mf` path inside the home root.
     file_path: String,
+    /// Plate to print; defaults to 1.
     plate_index: Option<u32>,
+    /// Defaults to whether `ams_mapping` is given.
     use_ams: Option<bool>,
+    /// Slot per plate filament; checked against live AMS telemetry when there is some.
     ams_mapping: Option<Vec<SlotArg>>,
+    /// Defaults to on.
     bed_leveling: Option<bool>,
+    /// Defaults to off.
     timelapse: Option<bool>,
 }
 
+/// `owo_print_set_temps` arguments; at least one target is required.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TempArgs {
+    /// Fleet profile id.
     printer_id: String,
+    /// Nozzle target in Celsius.
     nozzle_c: Option<f64>,
+    /// Which nozzle `nozzle_c` sets; defaults to 0.
     nozzle_index: Option<u8>,
+    /// Bed target in Celsius.
     bed_c: Option<f64>,
+    /// Chamber target in Celsius.
     chamber_c: Option<f64>,
 }
 
+/// Chamber light state as the tool accepts it: `on` or `off` only, no flashing.
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum LightArg {
+    /// Light on.
     On,
+    /// Light off.
     Off,
 }
 
+/// `owo_print_set_chamber_light` arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LightArgs {
+    /// Fleet profile id.
     printer_id: String,
+    /// Target light state.
     mode: LightArg,
 }
 
+/// `owo_print_set_speed_profile` arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SpeedArgs {
+    /// Fleet profile id.
     printer_id: String,
+    /// Target speed profile.
     profile: SpeedProfile,
 }
 
+/// `owo_print_send_gcode` arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GcodeArgs {
+    /// Fleet profile id.
     printer_id: String,
+    /// Raw G-code lines, each checked by the strict filter before staging.
     lines: Vec<String>,
 }
 
+/// Deserializes tool arguments, treating a JSON `null` as `{}`.
 fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
     let arguments = if arguments.is_null() {
         json!({})
@@ -960,6 +1044,7 @@ fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
     serde_json::from_value(arguments).map_err(|err| format!("invalid arguments: {err}"))
 }
 
+/// Serializes a tool result to JSON.
 fn to_json<T: serde::Serialize>(value: &T) -> ToolResult {
     serde_json::to_value(value).map_err(|err| err.to_string())
 }

@@ -15,6 +15,7 @@ use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
 use owo_print_slicer::{CliSlicerBackend, SlicerKind};
 
+/// Runs the daemon; prints a startup error to stderr and exits non-zero.
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -25,6 +26,11 @@ fn main() -> ExitCode {
     }
 }
 
+/// Loads the fleet, binds the control socket, publishes the descriptor, then serves forever.
+///
+/// A broken `print.toml` or missing slicer degrades the service instead of stopping it.
+/// Fails only when paths resolve badly, the socket cannot bind, or the descriptor cannot be
+/// written; per-connection errors are logged and the loop keeps going.
 fn run() -> Result<(), String> {
     let paths = Paths::from_env().map_err(|err| err.to_string())?;
     let (fleet, config_error) = load_fleet(&paths.print_config());

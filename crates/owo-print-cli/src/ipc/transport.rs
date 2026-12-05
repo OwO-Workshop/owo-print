@@ -18,6 +18,7 @@ use crate::secure_fs::{ensure_private_dir, euid};
 /// macOS `sockaddr_un.sun_path` capacity minus trailing NUL byte.
 pub const MAX_SUN_PATH_BYTES: usize = 103;
 
+/// Serializes `umask` changes around `bind()`, since the umask is process-wide state.
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Validates a Unix socket path against traversal (`..`), NUL/control bytes, and macOS `sun_path` cap.
@@ -142,7 +143,9 @@ pub fn verify_socket_file(path: &Path) -> Result<(), IpcError> {
 
 /// Strict `0700`/`0600` macOS `AF_UNIX` server listener that authenticates every accepted peer.
 pub struct UnixIpcListener {
+    /// The bound listening socket.
     listener: UnixListener,
+    /// Socket path, unlinked on drop if it is still this listener's socket.
     path: PathBuf,
     /// `(dev, ino)` of the socket this listener bound, so `Drop` never unlinks a successor's.
     bound_id: (u64, u64),
@@ -151,7 +154,10 @@ pub struct UnixIpcListener {
 impl UnixIpcListener {
     /// Binds a `0600` `AF_UNIX` socket inside a verified `0700` directory.
     ///
-    /// Sets `umask(0o077)` around `bind()` and enforces `0600` permissions before returning.
+    /// Creates the parent as `0700` if missing. Removes a stale socket at `path`, but fails
+    /// with `InvalidPath` if a live listener answers or a non-socket file sits there, and
+    /// `SymlinkRefused` on a symlink. Sets `umask(0o077)` around `bind()` and enforces `0600`
+    /// before returning.
     pub fn bind(path: &Path) -> Result<Self, IpcError> {
         validate_socket_path(path)?;
         let parent = path.parent().ok_or_else(|| IpcError::InvalidPath {
@@ -167,7 +173,6 @@ impl UnixIpcListener {
         }
         verify_socket_dir(parent)?;
 
-        // Check if an entry already exists at `path`.
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -244,7 +249,9 @@ impl UnixIpcListener {
         &self.path
     }
 
-    /// Accepts one connection and immediately verifies peer credentials (`getpeereid` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`).
+    /// Blocks for one connection and verifies its peer with [`verify_peer`].
+    ///
+    /// Fails with `Io` if `accept` fails, or the `verify_peer` error (the stream is dropped).
     pub fn accept_verified(&self) -> Result<(UnixStream, PeerCredentials), IpcError> {
         let (stream, _addr) = self.listener.accept().map_err(|source| IpcError::Io {
             path: self.path.clone(),
@@ -268,6 +275,8 @@ impl Drop for UnixIpcListener {
 }
 
 /// Connects to a verified `0600` `AF_UNIX` socket and verifies peer credentials before returning.
+///
+/// `timeout` bounds each read and write on the returned stream, not the connect itself.
 pub fn connect_verified(
     path: &Path,
     timeout: Duration,

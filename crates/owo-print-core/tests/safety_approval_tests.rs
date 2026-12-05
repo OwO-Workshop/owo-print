@@ -11,6 +11,7 @@ use owo_print_core::{
     PrinterCommand, PrinterId, PrinterModel, StagedAction, TempCaps,
 };
 
+/// Owns `raw` as the `Vec<String>` the G-code filter takes.
 fn lines(raw: &[&str]) -> Vec<String> {
     raw.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -294,6 +295,7 @@ fn approval_id_is_prefixed_32_lowercase_hex_and_parse_is_strict() -> Result<(), 
     Ok(())
 }
 
+/// A benign pause on `h2c-desk` with no upload or snapshot.
 fn sample_action() -> Result<StagedAction, PrintError> {
     Ok(StagedAction {
         tool: "owo_print_pause_print".to_owned(),

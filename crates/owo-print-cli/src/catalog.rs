@@ -10,24 +10,29 @@ use serde_json::{Value, json};
 
 use crate::ipc::ServiceToolDef;
 
-/// Upper bound for untrusted path arguments.
+/// Upper bound, in bytes, for untrusted path arguments; real paths sit far below it.
 pub const MAX_PATH_ARG_BYTES: usize = 1024;
 
-/// Upper bound for the number of slice input/profile files.
+/// Upper bound for each list of slice input, settings or filament files, so one call
+/// cannot fan out into an unbounded slicer argv.
 pub const MAX_SLICE_FILES: usize = 16;
 
+/// JSON Schema for a `printer_id`: the `PrinterId` charset and 32-byte length cap.
 fn printer_id() -> Value {
     json!({ "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" })
 }
 
+/// JSON Schema for one non-empty path argument capped at `MAX_PATH_ARG_BYTES`.
 fn path() -> Value {
     json!({ "type": "string", "minLength": 1, "maxLength": MAX_PATH_ARG_BYTES })
 }
 
+/// JSON Schema for a list of `min..=MAX_SLICE_FILES` path arguments.
 fn paths(min: usize) -> Value {
     json!({ "type": "array", "items": path(), "minItems": min, "maxItems": MAX_SLICE_FILES })
 }
 
+/// Closed object schema: `properties`, the `required` keys, and no additional properties.
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -37,10 +42,12 @@ fn schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
+/// Input schema for tools that take only a `printer_id`.
 fn printer_only() -> Value {
     schema(json!({ "printer_id": printer_id() }), &["printer_id"])
 }
 
+/// Builds one catalog entry; `destructive` is always `false` (see module docs).
 fn tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> ServiceToolDef {
     ServiceToolDef {
         name: name.to_owned(),

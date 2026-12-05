@@ -51,7 +51,9 @@ type Command = (char, u32, u32);
 /// Per-model heater ceilings in whole degrees Celsius.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TempCaps {
+    /// Hottest nozzle target accepted, per hotend.
     pub nozzle_c: u16,
+    /// Hottest bed target accepted.
     pub bed_c: u16,
     /// `0` on printers without an active chamber heater.
     pub chamber_c: u16,
@@ -78,7 +80,10 @@ impl TempCaps {
         }
     }
 
-    /// Validates a nozzle target against `0..=nozzle_c`.
+    /// Validates a nozzle target against `0..=nozzle_c`, returning it as whole degrees.
+    ///
+    /// Fails with [`PrintError::SafetyRejected`] on a non-finite, negative, fractional, or
+    /// over-cap target; the bed and chamber validators below do the same.
     pub fn validate_nozzle(&self, target_c: f64) -> Result<u16, PrintError> {
         validate_temp("nozzle", target_c, self.nozzle_c)
     }
@@ -94,6 +99,9 @@ impl TempCaps {
     }
 }
 
+/// Checks `target_c` is a whole number in `0..=cap` and returns it as `u16`.
+///
+/// Fails with [`PrintError::SafetyRejected`] naming `heater` otherwise.
 fn validate_temp(heater: &str, target_c: f64, cap: u16) -> Result<u16, PrintError> {
     if !target_c.is_finite() || target_c < 0.0 || target_c.fract() != 0.0 {
         return Err(PrintError::SafetyRejected(format!(
@@ -112,6 +120,7 @@ fn validate_temp(heater: &str, target_c: f64, cap: u16) -> Result<u16, PrintErro
 /// Line-by-line G-code filter with a hard blocklist and an optional human-managed allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GcodeFilter {
+    /// Exact `(letter, major, minor)` commands exempt from [`GCODE_HARD_BLOCKLIST`].
     allowlist: BTreeSet<Command>,
 }
 
@@ -126,6 +135,7 @@ impl GcodeFilter {
     /// cover `M303.1`).
     ///
     /// Only for human-managed local config; never build one from MCP arguments.
+    /// Fails with [`PrintError::SafetyRejected`] if any code is not a G/M/T command.
     pub fn with_allowlist<I, S>(codes: I) -> Result<Self, PrintError>
     where
         I: IntoIterator<Item = S>,
@@ -165,6 +175,9 @@ impl GcodeFilter {
             .collect()
     }
 
+    /// Validates one line per [`Self::validate_lines`] and returns it normalized.
+    ///
+    /// Fails with a bare reason string; the caller adds the line number.
     fn validate_line(&self, line: &str, caps: &TempCaps) -> Result<String, String> {
         if line.len() > MAX_GCODE_LINE_BYTES {
             return Err(format!("exceeds {MAX_GCODE_LINE_BYTES} bytes"));

@@ -13,6 +13,7 @@ pub(crate) fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// `PermissionDenied` error naming `path` and why it was refused.
 fn denied(path: &Path, reason: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,

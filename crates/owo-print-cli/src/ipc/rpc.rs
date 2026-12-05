@@ -16,21 +16,25 @@ use crate::ipc::framing::{read_frame, write_frame};
 use crate::ipc::peer::PeerCredentials;
 use crate::ipc::transport::connect_verified;
 
-/// OwO Service RPC protocol version.
+/// OwO Service RPC protocol version reported in `service/describe`; must match `owo-ipc`.
 pub const SERVICE_RPC_VERSION: u32 = 1;
 
 /// JSON-RPC 2.0 request envelope used over `owo-ipc` sockets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcRequest {
+    /// Always `"2.0"`.
     pub jsonrpc: String,
+    /// Caller-chosen id echoed in the response.
     pub id: Value,
+    /// Service RPC method, e.g. `ping` or `tools/call`.
     pub method: String,
+    /// Method parameters; `null` when omitted.
     #[serde(default)]
     pub params: Value,
 }
 
 impl RpcRequest {
-    /// Creates a new JSON-RPC 2.0 request.
+    /// JSON-RPC 2.0 request with a numeric `id`.
     #[must_use]
     pub fn new(id: u64, method: impl Into<String>, params: Value) -> Self {
         Self {
@@ -45,8 +49,12 @@ impl RpcRequest {
 /// JSON-RPC 2.0 error payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcErrorObj {
+    /// JSON-RPC error code (`-32601` unknown method, `-32602` bad params, `-32603` encode
+    /// failure, `-32000` handler error).
     pub code: i32,
+    /// Human-readable error text.
     pub message: String,
+    /// Optional structured detail; never set by this crate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
@@ -54,10 +62,14 @@ pub struct RpcErrorObj {
 /// JSON-RPC 2.0 response envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcResponse {
+    /// Always `"2.0"`.
     pub jsonrpc: String,
+    /// The request's `id`.
     pub id: Value,
+    /// Success payload; exactly one of `result` and `error` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
+    /// Failure payload.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcErrorObj>,
 }
@@ -93,9 +105,13 @@ impl RpcResponse {
 /// Result for Service RPC v1 `ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PingResult {
+    /// Always `true` from a live service.
     pub ok: bool,
+    /// Service name, e.g. `print`.
     pub service: String,
+    /// Service crate version.
     pub version: String,
+    /// Daemon process id.
     pub pid: u32,
 }
 
@@ -103,18 +119,26 @@ pub struct PingResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HealthStatus {
+    /// Fully working.
     Ok,
+    /// Running with some capability missing.
     Degraded,
+    /// Not able to serve its tools.
     Error,
 }
 
 /// Result for Service RPC v1 `health`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HealthResult {
+    /// Overall state.
     pub status: HealthStatus,
+    /// Service name.
     pub service: String,
+    /// Service crate version.
     pub version: String,
+    /// Seconds since the daemon started.
     pub uptime_secs: u64,
+    /// Service-specific detail object; `null` when omitted.
     #[serde(default)]
     pub details: Value,
 }
@@ -124,11 +148,15 @@ pub struct HealthResult {
 pub struct ServiceToolDef {
     /// Action name (e.g. `list_sessions`) or fully qualified wire name (`owo_<svc>_<action>`).
     pub name: String,
+    /// Tool description shown to MCP clients.
     pub description: String,
+    /// JSON Schema for the tool's arguments (`inputSchema` on the wire).
     #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+    /// Tool only reads state; `owo mcp` policy tiers gate on this.
     #[serde(default)]
     pub read_only: bool,
+    /// Tool can destroy state; `owo-control` hard-denies these for unknown services.
     #[serde(default)]
     pub destructive: bool,
 }
@@ -136,16 +164,22 @@ pub struct ServiceToolDef {
 /// Result for Service RPC v1 `service/describe`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceDescribeResult {
+    /// Service name.
     pub service: String,
+    /// Service crate version.
     pub version: String,
+    /// Always `SERVICE_RPC_VERSION`.
     pub protocol_version: u32,
+    /// Every tool the service exposes.
     pub tools: Vec<ServiceToolDef>,
 }
 
 /// Parameters for Service RPC v1 `tools/call`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallParams {
+    /// Tool name to dispatch.
     pub name: String,
+    /// Tool arguments, validated by the handler; `null` when omitted.
     #[serde(default)]
     pub arguments: Value,
 }
@@ -153,13 +187,15 @@ pub struct ToolCallParams {
 /// Text/structured content item returned by `tools/call`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolContent {
+    /// MCP content type (`type` on the wire); this crate only emits `text`.
     #[serde(rename = "type")]
     pub kind: String,
+    /// The content body.
     pub text: String,
 }
 
 impl ToolContent {
-    /// Convenience constructor for a plain text MCP content block.
+    /// Plain text MCP content block.
     #[must_use]
     pub fn text(text: impl Into<String>) -> Self {
         Self {
@@ -172,21 +208,29 @@ impl ToolContent {
 /// Result for Service RPC v1 `tools/call`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallResult {
+    /// Result content blocks.
     pub content: Vec<ToolContent>,
+    /// Tool-level failure (`isError` on the wire), distinct from an RPC error.
     #[serde(default, rename = "isError")]
     pub is_error: bool,
 }
 
 /// Synchronous Service RPC v1 client over a peer-verified `0600` `AF_UNIX` socket.
 pub struct RpcClient {
+    /// Buffered read half for response frames.
     reader: BufReader<UnixStream>,
+    /// Cloned write half for request frames.
     writer: UnixStream,
+    /// Server credentials verified at connect.
     peer: PeerCredentials,
+    /// Next request id, starting at 1.
     next_id: AtomicU64,
 }
 
 impl RpcClient {
-    /// Connects to `socket_path` with `0600` & `getpeereid()` verification.
+    /// Connects to `socket_path` with `0600` and `getpeereid()` verification.
+    ///
+    /// Fails with any [`connect_verified`] error, or `StreamIo` if the stream cannot be cloned.
     pub fn connect(socket_path: &Path, timeout: Duration) -> Result<Self, IpcError> {
         let (stream, peer) = connect_verified(socket_path, timeout)?;
         let writer = stream.try_clone()?;
@@ -206,6 +250,9 @@ impl RpcClient {
     }
 
     /// Sends one RPC request and waits for the matching bounded response frame.
+    ///
+    /// Returns the `result` payload. Fails with `Rpc` on a server error, `Protocol` on EOF,
+    /// an id mismatch, or a response with neither field, and framing/I/O errors otherwise.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, IpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = RpcRequest::new(id, method, params);
@@ -229,25 +276,25 @@ impl RpcClient {
             .ok_or_else(|| IpcError::Protocol("response missing both result and error".into()))
     }
 
-    /// Calls `ping`.
+    /// Calls `ping`; errors as [`Self::call`], plus `Json` on a malformed result.
     pub fn ping(&mut self) -> Result<PingResult, IpcError> {
         let val = self.call("ping", Value::Object(serde_json::Map::new()))?;
         Ok(serde_json::from_value(val)?)
     }
 
-    /// Calls `health`.
+    /// Calls `health`; errors as [`Self::call`], plus `Json` on a malformed result.
     pub fn health(&mut self) -> Result<HealthResult, IpcError> {
         let val = self.call("health", Value::Object(serde_json::Map::new()))?;
         Ok(serde_json::from_value(val)?)
     }
 
-    /// Calls `service/describe`.
+    /// Calls `service/describe`; errors as [`Self::call`], plus `Json` on a malformed result.
     pub fn describe(&mut self) -> Result<ServiceDescribeResult, IpcError> {
         let val = self.call("service/describe", Value::Object(serde_json::Map::new()))?;
         Ok(serde_json::from_value(val)?)
     }
 
-    /// Calls `tools/call`.
+    /// Calls `tools/call`; errors as [`Self::call`], plus `Json` on a malformed result.
     pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<ToolCallResult, IpcError> {
         let params = serde_json::to_value(ToolCallParams {
             name: name.to_string(),
@@ -259,10 +306,16 @@ impl RpcClient {
 }
 
 /// Server-side handler trait for Service RPC v1.
+///
+/// Each method gets the verified `peer`; an `Err` becomes a `-32000` RPC error.
 pub trait ServiceHandler {
+    /// Answers `ping`.
     fn ping(&self, peer: &PeerCredentials) -> Result<PingResult, IpcError>;
+    /// Answers `health`.
     fn health(&self, peer: &PeerCredentials) -> Result<HealthResult, IpcError>;
+    /// Answers `service/describe` with the tool catalog.
     fn describe(&self, peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError>;
+    /// Runs one `tools/call`; tool-level failures belong in `ToolCallResult::is_error`.
     fn call_tool(
         &self,
         peer: &PeerCredentials,
@@ -271,6 +324,9 @@ pub trait ServiceHandler {
 }
 
 /// Serves bounded Service RPC v1 frames on an already-verified peer `UnixStream` until EOF.
+///
+/// Per-request failures are answered as JSON-RPC errors. Returns `Err` only when a frame
+/// cannot be read, decoded or written, which ends the connection.
 pub fn serve_rpc_connection<H: ServiceHandler>(
     stream: UnixStream,
     peer: &PeerCredentials,

@@ -23,8 +23,11 @@ use crate::ipc::{
 use crate::paths::Paths;
 use crate::secure_fs::{ensure_private_dir, euid, read_private_file};
 
+/// MCP spec revision this bridge speaks, returned from `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
+/// Read cap for `mcp-policy.toml`; a real policy is a few hundred bytes, so 64 KiB only
+/// stops a planted huge file from being read into memory.
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
 
 /// Covers the slowest tool (`slice_model`, 300 s slicer timeout) plus margin.
@@ -34,15 +37,20 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(DEFAULT_SLICE_TIM
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyTier {
+    /// No tools listed or callable.
     Off,
+    /// Read-only telemetry, snapshot, and slicing tools only.
     ReadOnly,
+    /// Every non-destructive tool; physical actions still stage an approval card.
     PromptUser,
+    /// Same tool set as `PromptUser`: the bridge never lets a policy skip the approval card.
     Allow,
 }
 
 /// `[audit]` settings honored by the bridge. Argument bodies are always redacted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditSettings {
+    /// When false, `tools/call` writes no audit line.
     pub enabled: bool,
     /// The log rotates to `<path>.1` before a write would exceed this.
     pub max_file_bytes: u64,
@@ -62,80 +70,118 @@ impl Default for AuditSettings {
 pub struct Policy {
     /// Effective `print` tier: `services.print.mode`, else `default_action`.
     pub tier: PolicyTier,
+    /// `[audit]` table, or defaults when it is absent.
     pub audit: AuditSettings,
 }
 
+/// Audit log size before rotation when `[audit]` omits `max_file_bytes`; the schema default.
 const DEFAULT_AUDIT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
+/// Serde default for booleans the schema defaults to `true`.
 fn yes() -> bool {
     true
 }
 
+/// Serde default for `audit.max_file_bytes`.
 fn default_audit_max() -> u64 {
     DEFAULT_AUDIT_MAX_BYTES
 }
 
-// Mirrors mcp-policy.schema.json closely enough that unknown keys and const violations fail
-// closed; other services' tables are owo-control's to validate.
+/// Raw `mcp-policy.toml`, mirroring `mcp-policy.schema.json` closely enough that unknown keys
+/// and `const` violations fail closed.
+///
+/// Other services' tables are owo-control's to validate, so they parse as opaque tables.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
+    /// Must be `1`; checked in `parse_policy`.
     schema_version: i64,
+    /// Tier for `print` when `services.print` is absent.
     default_action: PolicyTier,
+    /// Schema `const true`; `false` is rejected.
     #[serde(default = "yes")]
     fail_closed_on_invalid: bool,
+    /// Schema `const true`; `false` is rejected.
     #[serde(default = "yes")]
     immutable_via_mcp: bool,
+    /// Per-service overrides.
     #[serde(default)]
     services: ServicesPolicy,
+    /// Accepted so a valid shared policy parses; unused by the print bridge.
     #[serde(default)]
     #[allow(dead_code)]
     profiles: Option<toml::Table>,
+    /// Audit log settings; defaults apply when absent.
     #[serde(default)]
     audit: Option<AuditPolicy>,
 }
 
+/// `[services]`: only `print` is read. The other known service tables are accepted unparsed,
+/// and a typo'd service name still fails closed.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct ServicesPolicy {
+    /// The print service's override; the only table this bridge reads.
     print: Option<PrintPolicy>,
+    /// Accepted unparsed; owo-control validates it.
     control: Option<toml::Table>,
+    /// Accepted unparsed; owo-control validates it.
     mux: Option<toml::Table>,
+    /// Accepted unparsed; owo-control validates it.
     speak: Option<toml::Table>,
+    /// Accepted unparsed; owo-control validates it.
     hardware: Option<toml::Table>,
+    /// Accepted unparsed; owo-control validates it.
     config: Option<toml::Table>,
+    /// Accepted unparsed; owo-control validates it.
     harness: Option<toml::Table>,
 }
 
+/// `[services.print]`. Every waiver flag is a schema `const` that `parse_policy` rejects when
+/// set to the unsafe value, so a policy can narrow the tier but never skip approval or LAN-only.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrintPolicy {
+    /// Effective tier for print tools, overriding `default_action`.
     mode: PolicyTier,
+    /// Must stay `true`.
     #[serde(default = "yes")]
     require_approval_for_physical_actions: bool,
+    /// Must stay `false`.
     #[serde(default)]
     allow_unapproved_start_print: bool,
+    /// Must stay `false`.
     #[serde(default)]
     allow_unapproved_temps: bool,
+    /// Must stay `false`.
     #[serde(default)]
     allow_unapproved_stop_print: bool,
+    /// Must stay `false`.
     #[serde(default)]
     allow_unapproved_gcode: bool,
+    /// Must stay `false`: printer traffic is LAN-only.
     #[serde(default)]
     allow_public_ip_connections: bool,
 }
 
+/// `[audit]`. Only `enabled` and `max_file_bytes` are honored; the rest parse so a valid
+/// shared policy is accepted, but the log path is fixed and arguments are always redacted.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct AuditPolicy {
+    /// Turns audit lines on or off.
     #[serde(default = "yes")]
     enabled: bool,
+    /// Ignored: the bridge always writes to `Paths::audit_log`.
     log_path: Option<String>,
+    /// Ignored: argument bodies are never logged.
     redact_arguments: Option<bool>,
+    /// Rotation threshold; `parse_policy` bounds it to 64 KiB..=50 MiB.
     #[serde(default = "default_audit_max")]
     max_file_bytes: u64,
+    /// Ignored: only one rotated file (`<path>.1`) is kept.
     retention_days: Option<u32>,
 }
 
@@ -195,7 +241,8 @@ pub fn load_policy(path: &Path) -> Result<Policy, String> {
     }
 }
 
-/// Tools visible at `tier`: none when `off`, read tools only when `read-only`.
+/// Tools visible at `tier`: none when `off`, read tools only when `read-only`, every
+/// non-destructive tool otherwise.
 #[must_use]
 pub fn tools_for_tier(tier: PolicyTier) -> Vec<ServiceToolDef> {
     catalog::tools()
@@ -211,13 +258,18 @@ pub fn tools_for_tier(tier: PolicyTier) -> Vec<ServiceToolDef> {
 /// Stdio MCP server forwarding permitted tool calls to the daemon socket.
 #[derive(Debug, Clone)]
 pub struct McpBridge {
+    /// `mcp-policy.toml`, re-read on every `tools/list` and `tools/call` so edits apply live.
     pub policy_path: PathBuf,
+    /// JSONL audit log, rotated to `<path>.1` at the policy's size cap.
     pub audit_path: PathBuf,
+    /// `owo-printd` control socket.
     pub socket_path: PathBuf,
+    /// Per-call RPC read/write timeout.
     pub call_timeout: Duration,
 }
 
 impl McpBridge {
+    /// Bridge on the standard paths with `DEFAULT_CALL_TIMEOUT`.
     #[must_use]
     pub fn new(paths: &Paths) -> Self {
         Self {
@@ -266,6 +318,10 @@ impl McpBridge {
         }
     }
 
+    /// Answers one JSON-RPC request; `None` for notifications (no `id`).
+    ///
+    /// Unknown methods get `-32601`; a denied or malformed `tools/call` gets the error from
+    /// `call_tool`.
     fn handle(&self, req: &Value) -> Option<Value> {
         // No id: a notification (e.g. notifications/initialized) gets no reply.
         let id = req.get("id")?.clone();
@@ -294,6 +350,7 @@ impl McpBridge {
         Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
 
+    /// Loads the policy fresh, collapsing to tier `off` (and logging why to stderr) on any error.
     fn policy(&self) -> Policy {
         load_policy(&self.policy_path).unwrap_or_else(|reason| {
             eprintln!("owo-print mcp: policy fails closed to off: {reason}");
@@ -304,6 +361,11 @@ impl McpBridge {
         })
     }
 
+    /// Forwards a permitted `tools/call` to the daemon and audits the outcome.
+    ///
+    /// Errors with `-32602` when `name` is missing and `-32003` when the tool is not visible at
+    /// the current tier (audited as `denied`). Daemon failures come back as an `is_error`
+    /// result, not an RPC error.
     fn call_tool(&self, params: &Value) -> Result<ToolCallResult, (i32, String)> {
         let name = params
             .get("name")
@@ -366,6 +428,10 @@ impl McpBridge {
     }
 }
 
+/// Writes one redacted JSONL line, creating the private parent dir if needed.
+///
+/// Rotates the log to `<path>.1` first when the line would push it past `max_file_bytes`,
+/// replacing any older rotation. Fails on any I/O or ownership/mode check error.
 fn append_audit(
     path: &Path,
     max_file_bytes: u64,
@@ -419,6 +485,7 @@ fn open_audit(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// JSON-RPC 2.0 error response.
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }

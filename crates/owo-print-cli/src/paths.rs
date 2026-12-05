@@ -19,6 +19,7 @@ pub const DEFAULT_SOCKET_DISPLAY: &str = "~/Library/Application Support/owo/prin
 /// All filesystem locations used by `owo-printd` and `owo-print mcp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
+    /// Validated absolute root (`OWO_PRINT_HOME` or `$HOME`) every path hangs off.
     pub home: PathBuf,
     /// `true` when `home` is the real `$HOME` (descriptor then uses `~/…`).
     pub is_user_home: bool,
@@ -55,6 +56,7 @@ impl Paths {
         }
     }
 
+    /// `~/.config/owo`, or the `OWO_CONFIG_DIR` override.
     #[must_use]
     pub fn config_dir(&self) -> PathBuf {
         self.config_dir_override
@@ -68,6 +70,7 @@ impl Paths {
         self.config_dir().join("print.toml")
     }
 
+    /// `~/.config/owo/mcp-policy.toml` (shared OwO MCP policy).
     #[must_use]
     pub fn mcp_policy(&self) -> PathBuf {
         self.config_dir().join("mcp-policy.toml")
@@ -79,6 +82,7 @@ impl Paths {
         self.config_dir().join("services").join("print.json")
     }
 
+    /// `~/Library/Application Support/owo`, shared by every OwO product.
     fn support_dir(&self) -> PathBuf {
         self.home
             .join("Library")
@@ -86,11 +90,13 @@ impl Paths {
             .join("owo")
     }
 
+    /// `~/Library/Application Support/owo/print/control.sock` (Service RPC v1 socket).
     #[must_use]
     pub fn socket(&self) -> PathBuf {
         self.support_dir().join("print").join("control.sock")
     }
 
+    /// Private dir for bed camera snapshots referenced by approval cards.
     #[must_use]
     pub fn snapshot_dir(&self) -> PathBuf {
         self.support_dir().join("print").join("snapshots")
@@ -108,6 +114,7 @@ impl Paths {
         self.support_dir().join("print").join("uploads")
     }
 
+    /// `~/Library/Application Support/owo/mcp/audit.jsonl`, the shared OwO MCP audit log.
     #[must_use]
     pub fn audit_log(&self) -> PathBuf {
         self.support_dir().join("mcp").join("audit.jsonl")
@@ -124,6 +131,9 @@ impl Paths {
     }
 }
 
+/// Accepts `raw` as a root dir only if absolute, free of `..` and control characters.
+///
+/// Fails with `InvalidInput` otherwise; no filesystem access.
 fn validate_home(raw: OsString) -> io::Result<PathBuf> {
     let path = PathBuf::from(raw);
     let bad = !path.is_absolute()
