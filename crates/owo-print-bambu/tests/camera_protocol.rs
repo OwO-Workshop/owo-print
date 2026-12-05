@@ -106,19 +106,16 @@ fn legacy_6000_auth_packet_exact_bytes_and_debug_redaction() -> Result<(), Print
 #[test]
 fn legacy_6000_header_and_jpeg_validation_reject_oversized_zero_and_corrupt()
 -> Result<(), PrintError> {
-    // Zero length rejected.
     assert!(matches!(
         parse_legacy_frame_header(&make_legacy_header(0), MAX_FRAME_BYTES),
         Err(PrintError::ProtocolError(_))
     ));
 
-    // Sub-JPEG length (< 4 bytes) rejected.
     assert!(matches!(
         parse_legacy_frame_header(&make_legacy_header(3), MAX_FRAME_BYTES),
         Err(PrintError::ProtocolError(_))
     ));
 
-    // Boundary on both sides: MAX_FRAME_BYTES allowed, MAX_FRAME_BYTES + 1 rejected.
     let ok_hdr =
         parse_legacy_frame_header(&make_legacy_header(MAX_FRAME_BYTES as u32), MAX_FRAME_BYTES)?;
     assert_eq!(ok_hdr.payload_len as usize, MAX_FRAME_BYTES);
@@ -134,7 +131,6 @@ fn legacy_6000_header_and_jpeg_validation_reject_oversized_zero_and_corrupt()
         Err(PrintError::ProtocolError(_))
     ));
 
-    // JPEG SOI / EOI validation.
     assert!(validate_jpeg_frame(&[0xFF, 0xD8, 0xFF, 0xD9]).is_ok());
     assert!(matches!(
         validate_jpeg_frame(&[0x00, 0xD8, 0xFF, 0xD9]),
@@ -190,7 +186,6 @@ async fn legacy_6000_mock_tls_server_streams_three_frames_and_closes_on_drop()
         }
         let _ = tls.flush().await;
 
-        // Wait for the client to close the socket when CameraFrameStream is dropped.
         let mut eof_probe = [0u8; 16];
         loop {
             match tls.read(&mut eof_probe).await {
@@ -223,7 +218,6 @@ async fn legacy_6000_mock_tls_server_streams_three_frames_and_closes_on_drop()
         Some(cert_sha256_hex.as_str())
     );
 
-    // Assert exact 80-byte auth packet arrived on the mock server.
     let received_auth = timeout(TEST_TIMEOUT, auth_rx)
         .await
         .map_err(|_| {
@@ -234,7 +228,6 @@ async fn legacy_6000_mock_tls_server_streams_three_frames_and_closes_on_drop()
         build_legacy_auth_packet(BAMBU_CAMERA_USERNAME, &AccessCode::parse(TEST_ACCESS_CODE)?)?;
     assert_eq!(&received_auth, expected_auth.as_bytes());
 
-    // Assert all 3 synthetic JPEG frames arrive in exact order.
     for expected in &expected_frames {
         let frame_res = timeout(TEST_TIMEOUT, stream.recv())
             .await
@@ -245,7 +238,6 @@ async fn legacy_6000_mock_tls_server_streams_three_frames_and_closes_on_drop()
         assert_eq!(&frame.bytes, expected);
     }
 
-    // Dropping the stream must cleanly terminate the reader task and close the socket.
     drop(stream);
     timeout(TEST_TIMEOUT, closed_rx)
         .await
@@ -261,7 +253,6 @@ async fn legacy_6000_mock_tls_server_streams_three_frames_and_closes_on_drop()
 #[tokio::test]
 async fn legacy_6000_mock_tls_server_rejects_oversized_and_corrupt_wire_frames()
 -> Result<(), PrintError> {
-    // Case A: header claims > 16 MiB (without sending payload) -> immediate ProtocolError without OOM.
     let (acceptor, cert_sha256_hex) = generate_self_signed_acceptor()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let lan_addr =
@@ -300,7 +291,6 @@ async fn legacy_6000_mock_tls_server_rejects_oversized_and_corrupt_wire_frames()
     assert!(matches!(item, Err(PrintError::ProtocolError(_))));
     server_oversized.abort();
 
-    // Case B: corrupt payload missing JPEG SOI/EOI -> ProtocolError.
     let (acceptor2, cert_sha2) = generate_self_signed_acceptor()?;
     let listener2 = TcpListener::bind("127.0.0.1:0").await?;
     let lan_addr2 =
@@ -437,7 +427,6 @@ fn build_interleaved_rtp_packet(
 #[tokio::test]
 async fn rtsps_322_mock_tls_server_streams_interleaved_h264_and_redacts_auth_errors()
 -> Result<(), PrintError> {
-    // 1. Verify Apple Silicon VideoToolbox ffmpeg argv contains zero credentials or URLs.
     let h264_args = build_ffmpeg_videotoolbox_args(RtspsVideoCodec::H264);
     assert!(h264_args.contains(&"-hwaccel"));
     assert!(h264_args.contains(&"videotoolbox"));
@@ -451,7 +440,6 @@ async fn rtsps_322_mock_tls_server_streams_interleaved_h264_and_redacts_auth_err
             .any(|a| a.contains("rtsps://") || a.contains("bblp"))
     );
 
-    // 2. Spin up mock RTSPS TLS server and verify interleaved H.264 depacketization.
     let (acceptor, cert_sha) = generate_self_signed_acceptor()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let lan_addr =
@@ -521,14 +509,12 @@ async fn rtsps_322_mock_tls_server_streams_interleaved_h264_and_redacts_auth_err
                 }
                 let _ = reader.get_mut().flush().await;
 
-                // Send single-NAL IDR frame on RTP channel 0 (marker=1).
                 let idr_nal = [0x65u8, 0x88, 0x84, 0x21];
                 let pkt1 = build_interleaved_rtp_packet(0, true, 1, 90_000, &idr_nal);
                 if reader.get_mut().write_all(&pkt1).await.is_err() {
                     return;
                 }
 
-                // Send FU-A fragmented P-frame across 2 RTP packets on channel 0.
                 // Original NAL header 0x41 (type=1, NRI=2) -> FU indicator 0x5C (NRI=2, type=28).
                 let fua_start = [0x5Cu8, 0x81, 0xAA, 0xBB]; // S=1, E=0, type=1
                 let fua_end = [0x5Cu8, 0x41, 0xCC, 0xDD]; // S=0, E=1, type=1
@@ -556,7 +542,6 @@ async fn rtsps_322_mock_tls_server_streams_interleaved_h264_and_redacts_auth_err
     let streamer = BambuCameraStreamer::new(config, Arc::clone(&creds))?;
     let mut stream = streamer.start_stream().await?;
 
-    // Frame 1: SPS/PPS (from SDP) + IDR NAL with Annex-B start codes.
     let frame1 = timeout(TEST_TIMEOUT, stream.recv())
         .await
         .map_err(|_| PrintError::ProtocolError("timed out waiting for RTSPS frame 1".to_owned()))?
@@ -570,7 +555,6 @@ async fn rtsps_322_mock_tls_server_streams_interleaved_h264_and_redacts_auth_err
     expected_f1.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21]);
     assert_eq!(frame1.bytes, expected_f1);
 
-    // Frame 2: FU-A reassembled NAL with Annex-B start code.
     let frame2 = timeout(TEST_TIMEOUT, stream.recv())
         .await
         .map_err(|_| PrintError::ProtocolError("timed out waiting for RTSPS frame 2".to_owned()))?
@@ -583,7 +567,6 @@ async fn rtsps_322_mock_tls_server_streams_interleaved_h264_and_redacts_auth_err
         vec![0x00, 0x00, 0x00, 0x01, 0x41, 0xAA, 0xBB, 0xCC, 0xDD]
     );
 
-    // Verify RTSP request lines never contained the Access Code in the URL.
     {
         let reqs = observed_requests
             .lock()
@@ -604,7 +587,6 @@ async fn rtsps_322_mock_tls_server_streams_interleaved_h264_and_redacts_auth_err
     }
     server_handle.abort();
 
-    // 3. RTSP 401 Unauthorized error must never leak AccessCode in Display/Debug.
     let (acceptor_401, cert_sha_401) = generate_self_signed_acceptor()?;
     let listener_401 = TcpListener::bind("127.0.0.1:0").await?;
     let lan_addr_401 =
@@ -651,7 +633,6 @@ async fn rtsps_322_mock_tls_server_streams_interleaved_h264_and_redacts_auth_err
 
 #[tokio::test]
 async fn camera_protocol_auto_selection_and_tls_pin_mismatch() -> Result<(), PrintError> {
-    // Auto selection matrix.
     for rtsps_model in [
         PrinterModel::H2C,
         PrinterModel::H2D,
@@ -684,7 +665,6 @@ async fn camera_protocol_auto_selection_and_tls_pin_mismatch() -> Result<(), Pri
         );
     }
 
-    // Mismatched TLS pin must fail closed with TlsPinMismatch.
     let (acceptor, actual_sha) = generate_self_signed_acceptor()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let lan_addr: LanSocketAddr =
@@ -727,7 +707,6 @@ async fn camera_protocol_auto_selection_and_tls_pin_mismatch() -> Result<(), Pri
 
 #[test]
 fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result<(), PrintError> {
-    // SDP a=control pointing to a foreign host MUST fail closed with NonLanAddressRejected.
     let base_url = "rtsps://192.168.1.50:322/streaming/live/1";
     let spoofed_sdp = concat!(
         "v=0\r\n",
@@ -740,7 +719,6 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
         Err(PrintError::NonLanAddressRejected(_))
     ));
 
-    // STAP-A aggregation and FU-A max_frame_bytes enforcement in H264RtpDepacketizer.
     let mut depkt = H264RtpDepacketizer::new(16, Vec::new());
     let stap_a_payload = [
         24u8, // STAP-A
@@ -756,7 +734,6 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
         ]]
     );
 
-    // Oversized FU-A fragment exceeding max_frame_bytes (16) fails closed.
     let mut big_fua = vec![0x5Cu8, 0x81];
     big_fua.extend(std::iter::repeat_n(0xAA, 20));
     let big_rtp = build_interleaved_rtp_packet(0, false, 2, 93_000, &big_fua);
@@ -765,7 +742,6 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
         Err(PrintError::ProtocolError(_))
     ));
 
-    // Timestamp boundary after marker-less frame + single-packet marker=true emits BOTH frames.
     let mut depkt2 = H264RtpDepacketizer::new(64, Vec::new());
     let p1 = build_interleaved_rtp_packet(0, false, 1, 1000, &[0x65, 0x11]);
     assert!(depkt2.push_rtp_packet(&p1[4..])?.is_empty());
@@ -779,7 +755,6 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
         ]
     );
 
-    // Stale FU-A start at ts=3000 is discarded on ts=4000, and S=1&&E=1 is rejected.
     let fua_start = build_interleaved_rtp_packet(0, false, 3, 3000, &[0x5C, 0x81, 0xAA]);
     assert!(depkt2.push_rtp_packet(&fua_start[4..])?.is_empty());
     let fua_end_wrong_ts = build_interleaved_rtp_packet(0, true, 4, 4000, &[0x5C, 0x41, 0xBB]);
@@ -790,7 +765,6 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
         Err(PrintError::ProtocolError(_))
     ));
 
-    // HEVC RFC 7798 depacketizer: single NAL and FU reassembly.
     let mut hevc = HevcRtpDepacketizer::new(64, Vec::new());
     let hevc_single = build_interleaved_rtp_packet(0, true, 1, 90_000, &[0x26, 0x01, 0xAA]);
     assert_eq!(
@@ -807,8 +781,6 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
         vec![vec![0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x11, 0x22]]
     );
 
-    // SDP a=control hardening: uppercase scheme, http scheme, prefix-bypass, injection rejected;
-    // rtsp:// same-host and root-relative /track resolved safely.
     for bad_ctrl in [
         "RTSPS://8.8.8.8:322/streaming/live/1",
         "http://192.168.1.50:322/streaming/live/1",
@@ -838,7 +810,6 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
         "rtsps://192.168.1.50:322/streaming/live/1/trackID=0"
     );
 
-    // BambuCameraConfig::for_printer selects :322 for H2C and :6000 for P1S under strict LAN guard.
     let lan_ip = LanGuard::strict().parse_ip("192.168.1.50")?;
     let h2c_cfg = BambuCameraConfig::for_printer(
         lan_ip,
@@ -849,7 +820,6 @@ fn sdp_redirect_guard_h264_depacketizer_bounds_and_for_printer_ports() -> Result
     )?;
     assert_eq!(h2c_cfg.addr.port(), BAMBU_RTSPS_PORT);
 
-    // CustomBinary path validation rejects empty and `..`.
     let mut bad_bin_cfg = h2c_cfg.clone();
     bad_bin_cfg.decoder_mode = RtspsDecoderMode::CustomBinary(std::path::PathBuf::new());
     assert!(matches!(

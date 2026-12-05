@@ -463,7 +463,6 @@ async fn implicit_ftps_upload_enforces_tls_session_reuse_and_returns_cache_url()
         Some(server.cert_sha256_hex.as_str())
     );
 
-    // Progress callback must fire monotonically and end at 100%.
     let events = progress_events
         .lock()
         .map_err(|_| PrintError::ProtocolError("progress lock poisoned".to_owned()))?
@@ -580,7 +579,6 @@ async fn mock_ftps_server_rejects_non_resumed_data_handshake_with_522() -> Resul
     let mut ctrl = BufReader::new(ctrl_tls);
 
     let mut line = String::new();
-    // Read 2-line greeting
     ctrl.read_line(&mut line).await?;
     line.clear();
     ctrl.read_line(&mut line).await?;
@@ -669,7 +667,6 @@ async fn malicious_pasv_public_ip_is_rejected_by_lan_firewall_guard() -> Result<
         "expected NonLanAddressRejected for spoofed 8.8.8.8 PASV, got: {err:?}"
     );
 
-    // Direct unit checks on parse_pasv_response boundaries.
     let lan_ctrl = LanGuard::strict().parse_socket_addr("192.168.1.50:990")?;
     assert!(matches!(
         parse_pasv_response("227 Entering Passive Mode (8,8,8,8,10,20).", lan_ctrl),
@@ -704,7 +701,6 @@ async fn threemf_validation_and_injection_guard_reject_before_network_connect()
     let config = BambuFtpsConfig::new(dead_addr, TEST_SERIAL, None)?;
     let uploader = BambuFtpsUploader::new(config, creds)?;
 
-    // 1. Non-ZIP file rejected before network.
     let non_zip = TempTestFile::write("bad.3mf", b"not a zip archive at all")?;
     let err = uploader
         .upload_3mf(
@@ -718,7 +714,6 @@ async fn threemf_validation_and_injection_guard_reject_before_network_connect()
         .await;
     assert!(matches!(err, Err(PrintError::ProtocolError(_))));
 
-    // 2. Valid ZIP missing Metadata/plate_1.gcode rejected before network.
     let missing_plate_bytes = build_synthetic_zip(&[("3D/3dmodel.model", b"<model/>")]);
     let missing_plate = TempTestFile::write("noplate.3mf", &missing_plate_bytes)?;
     let err = uploader
@@ -733,7 +728,6 @@ async fn threemf_validation_and_injection_guard_reject_before_network_connect()
         .await;
     assert!(matches!(err, Err(PrintError::ProtocolError(_))));
 
-    // 3. Valid ZIP with plate_2 passes plate_index=2 and fails plate_index=1 & plate_index=0.
     let plate2_bytes = build_synthetic_zip(&[("Metadata/plate_2.gcode", b"G28\n")]);
     assert!(validate_3mf_bytes(&plate2_bytes, 2).is_ok());
     assert!(matches!(
@@ -745,7 +739,6 @@ async fn threemf_validation_and_injection_guard_reject_before_network_connect()
         Err(PrintError::ProtocolError(_))
     ));
 
-    // 4. Malicious filenames with CR/LF/NUL/path-traversal rejected before network.
     let valid_zip = build_synthetic_zip(&[("Metadata/plate_1.gcode", b"G28\n")]);
     let valid_file = TempTestFile::write("valid.gcode.3mf", &valid_zip)?;
     for bad_name in [
@@ -786,7 +779,6 @@ async fn threemf_validation_and_injection_guard_reject_before_network_connect()
         );
     }
 
-    // 5. Malicious remote_dir rejected.
     for bad_dir in [
         "",
         "..",
@@ -809,7 +801,6 @@ async fn threemf_validation_and_injection_guard_reject_before_network_connect()
         );
     }
 
-    // 6. Valid UploadTarget mappings.
     let cache_resolved = resolve_upload_paths(&UploadTarget {
         remote_filename: "part.gcode.3mf".to_owned(),
         remote_dir: Some("cache".to_owned()),
@@ -838,7 +829,6 @@ async fn ftps_tls_pin_mismatch_and_credential_redaction() -> Result<(), PrintErr
     let zip_bytes = build_synthetic_zip(&[("Metadata/plate_1.gcode", b"G28\n")]);
     let temp_file = TempTestFile::write("pin.gcode.3mf", &zip_bytes)?;
 
-    // Mismatched pin must surface TlsPinMismatch.
     let wrong_pin = "0".repeat(64);
     let bad_pin_cfg = BambuFtpsConfig::new(server.addr, TEST_SERIAL, Some(wrong_pin.clone()))?;
     let bad_pin_uploader = BambuFtpsUploader::new(bad_pin_cfg, Arc::clone(&creds))?;
@@ -863,7 +853,6 @@ async fn ftps_tls_pin_mismatch_and_credential_redaction() -> Result<(), PrintErr
     assert_eq!(expected, wrong_pin);
     assert_eq!(actual, server.cert_sha256_hex);
 
-    // Auth failure (530) must never leak AccessCode even if server echoes it in the reply.
     let good_pin_cfg = BambuFtpsConfig::new(
         server.addr,
         TEST_SERIAL,
@@ -894,7 +883,6 @@ async fn ftps_tls_pin_mismatch_and_credential_redaction() -> Result<(), PrintErr
 
 #[test]
 fn ftps_validate_boundaries_symlink_traversal_and_zip64_fail_closed() -> Result<(), PrintError> {
-    // Filename length boundaries: 255 ok, 256 rejected.
     let max_ok = "a".repeat(MAX_REMOTE_SEGMENT_LEN);
     assert_eq!(sanitize_remote_filename(&max_ok)?, max_ok.as_str());
     let too_long = "a".repeat(MAX_REMOTE_SEGMENT_LEN + 1);
@@ -903,13 +891,11 @@ fn ftps_validate_boundaries_symlink_traversal_and_zip64_fail_closed() -> Result<
         Err(PrintError::ProtocolError(_))
     ));
 
-    // Parent traversal in local path rejected before opening.
     assert!(matches!(
         validate_3mf_file(std::path::Path::new("../escape.3mf"), 1),
         Err(PrintError::ProtocolError(_))
     ));
 
-    // Symlink local .3mf path rejected fail-closed.
     #[cfg(unix)]
     {
         let valid_zip = build_synthetic_zip(&[("Metadata/plate_1.gcode", b"G28\n")]);
@@ -925,7 +911,6 @@ fn ftps_validate_boundaries_symlink_traversal_and_zip64_fail_closed() -> Result<
         assert!(matches!(res, Err(PrintError::ProtocolError(_))));
     }
 
-    // ZIP64 sentinel in EOCD fails closed cleanly.
     let mut zip64_eocd = build_synthetic_zip(&[("Metadata/plate_1.gcode", b"G28\n")]);
     let eocd_start = zip64_eocd.len() - 22;
     zip64_eocd[eocd_start + 10..eocd_start + 12].copy_from_slice(&u16::MAX.to_le_bytes());

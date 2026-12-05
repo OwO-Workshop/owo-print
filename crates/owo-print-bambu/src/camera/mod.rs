@@ -57,7 +57,9 @@ pub(crate) const CAMERA_SHUTDOWN_TIMEOUT_SECS: u64 = 2;
 /// Concrete camera transport selected for a printer after applying model-based auto-selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResolvedCameraProtocol {
+    /// RTSPS over TLS on `:322` (H2C / H2D / X1 and unknown models).
     Rtsps322,
+    /// Bambu's custom JPEG-over-TLS framing on `:6000` (P1 / A1).
     LegacyJpeg6000,
 }
 
@@ -109,21 +111,36 @@ pub enum RtspsDecoderMode {
 }
 
 /// Validated configuration for `BambuCameraStreamer`.
+///
+/// Fields are public, so a caller that mutates one after construction must call
+/// `validate` again; `BambuCameraStreamer::new` re-validates for that reason.
 #[derive(Debug, Clone)]
 pub struct BambuCameraConfig {
+    /// LAN-guarded printer socket address the camera stream connects to.
     pub addr: LanSocketAddr,
+    /// Printer serial used as the TLS server name and the Keychain lookup key.
     pub serial: String,
+    /// Printer model driving `CameraProtocol::Auto` transport selection.
     pub model: PrinterModel,
+    /// Requested camera transport, or `Auto` to pick by `model`.
     pub camera_mode: CameraProtocol,
+    /// Optional lowercase hex SHA-256 certificate pin; `None` captures one on first use (TOFU).
     pub tls_cert_sha256: Option<String>,
+    /// Upper bound on a single frame or access unit, `MIN_JPEG_BYTES..=MAX_FRAME_BYTES`.
     pub max_frame_bytes: usize,
+    /// Bounded frame channel depth, `1..=MAX_CAMERA_CHANNEL_CAPACITY`, capping undelivered frames.
     pub channel_capacity: usize,
+    /// Non-zero connect, handshake and per-read timeout.
     pub io_timeout: Duration,
+    /// How RTSPS video is turned into frames; ignored by the `:6000` transport.
     pub decoder_mode: RtspsDecoderMode,
 }
 
 impl BambuCameraConfig {
     /// Creates a camera configuration with an explicit validated `LanSocketAddr`.
+    ///
+    /// Fills frame, channel, timeout and decoder fields with their defaults, then fails with
+    /// `validate`'s errors.
     pub fn new(
         addr: LanSocketAddr,
         serial: impl Into<String>,
@@ -148,6 +165,8 @@ impl BambuCameraConfig {
 
     /// Creates a production LAN camera configuration deriving the standard port (`:322` or `:6000`)
     /// from the printer model and `camera_mode` under `LanGuard::strict()`.
+    ///
+    /// Fails when `lan_ip` is outside the strict LAN guard or the config fails `validate`.
     pub fn for_printer(
         lan_ip: LanIp,
         serial: impl Into<String>,
@@ -168,6 +187,9 @@ impl BambuCameraConfig {
 
     /// Validates serial, optional SHA-256 TLS pin, frame/channel bounds, decoder binary path,
     /// and timeout (`PROG-075`).
+    ///
+    /// Fails with `ConfigError` on a bound or decoder-path violation, or with the serial or pin
+    /// parser's error.
     pub fn validate(&self) -> Result<(), PrintError> {
         validate_printer_serial(&self.serial)?;
         if let Some(ref pin) = self.tls_cert_sha256 {
@@ -213,11 +235,15 @@ impl BambuCameraConfig {
 /// LAN-only Bambu Lab local bed camera streamer supporting both RTSPS (`:322`) and
 /// legacy `:6000` JPEG-over-TLS transports.
 pub struct BambuCameraStreamer {
+    /// Validated camera configuration.
     config: BambuCameraConfig,
+    /// Keychain-backed store the Access Code is loaded from on every `start_stream`.
     credentials: Arc<dyn CredentialStore>,
+    /// Fingerprint verified or TOFU-captured by the last successful stream, pinned for later ones.
     last_captured_fingerprint: Mutex<Option<String>>,
 }
 
+/// Prints address, serial, model and transport only, so credentials never reach logs.
 impl fmt::Debug for BambuCameraStreamer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BambuCameraStreamer")
@@ -231,6 +257,8 @@ impl fmt::Debug for BambuCameraStreamer {
 
 impl BambuCameraStreamer {
     /// Creates a new `BambuCameraStreamer` with validated config and credential store.
+    ///
+    /// Fails with `BambuCameraConfig::validate`'s errors.
     pub fn new(
         config: BambuCameraConfig,
         credentials: Arc<dyn CredentialStore>,
@@ -261,10 +289,13 @@ impl BambuCameraStreamer {
     /// Opens the local LAN camera TLS stream and returns a bounded `CameraFrameStream`.
     ///
     /// Dropping the returned receiver terminates the background reader task and closes the socket.
+    /// On success, records the verified or TOFU-captured fingerprint so later streams pin it.
+    ///
+    /// Fails with `KeychainError` when no Access Code is stored, `TlsPinMismatch` on a pin
+    /// mismatch, or the transport's connect, auth and protocol errors.
     pub async fn start_stream(&self) -> Result<CameraFrameStream, PrintError> {
         let access_code = load_access_code(self.credentials.as_ref(), &self.config.serial)?;
 
-        // Lock subsequent streams on this streamer to the TOFU-captured fingerprint if no static pin.
         let effective_pin = self
             .config
             .tls_cert_sha256

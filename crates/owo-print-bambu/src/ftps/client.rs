@@ -45,15 +45,23 @@ const FTPS_MAX_RESPONSE_LINES: usize = 64;
 /// Maximum timeout in seconds when polling control channel after a data-channel failure.
 const FTPS_ERROR_REPLY_TIMEOUT_SECS: u64 = 2;
 
-/// Standard RFC 959 / RFC 4217 FTP response status codes used in the upload sequence.
+/// RFC 959 `125`: data connection already open, transfer starting (accepted STOR preliminary).
 const FTP_CODE_DATA_ALREADY_OPEN: u16 = 125;
+/// RFC 959 `150`: file status okay, about to open data connection (vsftpd's STOR preliminary).
 const FTP_CODE_FILE_OK_OPENING_DATA: u16 = 150;
+/// RFC 959 `200`: command okay; the reply to `PBSZ 0`, `PROT P` and `TYPE I`.
 const FTP_CODE_COMMAND_OK: u16 = 200;
+/// RFC 959 `220`: service ready; the greeting expected right after the Implicit TLS handshake.
 const FTP_CODE_SERVICE_READY: u16 = 220;
+/// RFC 959 `226`: transfer complete, data connection closed.
 const FTP_CODE_TRANSFER_COMPLETE: u16 = 226;
+/// RFC 959 `227`: entering passive mode; its `(h1,h2,h3,h4,p1,p2)` tuple names the data port.
 const FTP_CODE_ENTERING_PASSIVE: u16 = 227;
+/// RFC 959 `230`: user logged in.
 const FTP_CODE_USER_LOGGED_IN: u16 = 230;
+/// RFC 959 `250`: requested file action completed; some servers end STOR with it instead of `226`.
 const FTP_CODE_FILE_ACTION_OK: u16 = 250;
+/// RFC 959 `331`: user name okay, password needed.
 const FTP_CODE_NEED_PASSWORD: u16 = 331;
 
 /// Validated configuration for `BambuFtpsUploader`.
@@ -102,8 +110,12 @@ impl BambuFtpsConfig {
 
 /// Async LAN-only Bambu Lab Implicit FTPS (`:990`) uploader.
 pub struct BambuFtpsUploader {
+    /// Validated printer address, serial, optional TLS pin and I/O timeout.
     config: BambuFtpsConfig,
+    /// Keychain-backed store the Access Code is loaded from per upload; never cached here.
     credentials: Arc<dyn CredentialStore>,
+    /// SHA-256 leaf fingerprint seen on the last handshake; with no static pin, later uploads
+    /// pin to it (TOFU).
     last_captured_fingerprint: Mutex<Option<String>>,
 }
 
@@ -171,7 +183,8 @@ impl BambuFtpsUploader {
 
         let access_code = load_access_code(self.credentials.as_ref(), &self.config.serial)?;
 
-        // Lock subsequent uploads on this uploader to the TOFU-captured fingerprint if no static pin.
+        // TOFU: with no static pin, later uploads must present the first-seen cert, so a LAN MITM
+        // swapping certs between uploads fails closed.
         let effective_pin = self
             .config
             .tls_cert_sha256
@@ -219,7 +232,6 @@ impl BambuFtpsUploader {
         let greeting = read_ftp_reply(&mut ctrl, self.config.io_timeout).await?;
         expect_ftp_code(&greeting, &[FTP_CODE_SERVICE_READY], "FTPS greeting")?;
 
-        // Authenticate with USER bblp + zeroized PASS <access_code>.
         let user_cmd = format!("USER {BAMBU_FTPS_USERNAME}\r\n");
         let user_reply =
             send_ftp_command(&mut ctrl, user_cmd.as_bytes(), self.config.io_timeout).await?;
@@ -263,7 +275,7 @@ impl BambuFtpsUploader {
         let pasv_reply = send_ftp_command(&mut ctrl, b"PASV\r\n", self.config.io_timeout).await?;
         expect_ftp_code(&pasv_reply, &[FTP_CODE_ENTERING_PASSIVE], "PASV")?;
 
-        // Fail closed if server returns a non-LAN or foreign IP in 227 response.
+        // A 227 naming any IP but the pinned printer fails closed, blocking PASV bounce/SSRF.
         let data_addr = parse_pasv_response(&pasv_reply.text, self.config.addr)?;
 
         // Open data TCP socket into server backlog before STOR so vsftpd accepts it immediately
@@ -337,7 +349,7 @@ impl BambuFtpsUploader {
             "STOR completion",
         )?;
 
-        // Best-effort clean QUIT + TLS close_notify on control channel.
+        // Best-effort QUIT: the file is already stored, so a failed goodbye must not fail the upload.
         let _ = send_ftp_command(
             &mut ctrl,
             b"QUIT\r\n",
@@ -359,6 +371,11 @@ impl BambuFtpsUploader {
     }
 }
 
+/// Turns a data-channel failure into the control channel's own rejection when one arrives.
+///
+/// Polls `ctrl` for one reply for at most `FTPS_ERROR_REPLY_TIMEOUT_SECS`. Returns a
+/// `ProtocolError` carrying that reply's code and text, or `fallback` when no reply parses
+/// in time.
 async fn surface_control_rejection_or(
     ctrl: &mut BufReader<TlsStream<TcpStream>>,
     fallback: PrintError,
@@ -438,12 +455,19 @@ pub fn parse_pasv_response(
     control_addr.with_port(pasv_port)
 }
 
+/// One complete (possibly multi-line) RFC 959 FTP reply.
 #[derive(Debug)]
 struct FtpReply {
+    /// Three-digit status code.
     code: u16,
+    /// Final status line, CR/LF trimmed; may echo attacker-controlled server text.
     text: String,
 }
 
+/// Writes `cmd_bytes` (already CRLF-terminated) to the control channel and reads its reply.
+///
+/// The write, flush and read each get `io_timeout`. Fails with `ProtocolError` on timeout or
+/// a malformed reply, and with the I/O error on a broken socket.
 async fn send_ftp_command(
     ctrl: &mut BufReader<TlsStream<TcpStream>>,
     cmd_bytes: &[u8],
@@ -459,6 +483,12 @@ async fn send_ftp_command(
     read_ftp_reply(ctrl, io_timeout).await
 }
 
+/// Reads one RFC 959 reply, following `NNN-` continuation lines to the closing `NNN ` line.
+///
+/// Each line is capped at `FTPS_MAX_RESPONSE_LINE_BYTES` and the reply at
+/// `FTPS_MAX_RESPONSE_LINES`, so a hostile server cannot grow memory without bound. Fails with
+/// `ProtocolError` past either cap, on a first line with no 3-digit code or a bad separator,
+/// or on timeout.
 async fn read_ftp_reply<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     io_timeout: Duration,
@@ -515,6 +545,8 @@ async fn read_ftp_reply<R: AsyncRead + Unpin>(
     }
 }
 
+/// Fails with `ProtocolError` naming `stage`, the code and the reply text unless
+/// `reply.code` is in `allowed`.
 fn expect_ftp_code(reply: &FtpReply, allowed: &[u16], stage: &str) -> Result<(), PrintError> {
     if allowed.contains(&reply.code) {
         return Ok(());
@@ -525,6 +557,12 @@ fn expect_ftp_code(reply: &FtpReply, allowed: &[u16], stage: &str) -> Result<(),
     )))
 }
 
+/// Streams `file` over the TLS data channel in `FTPS_UPLOAD_CHUNK_BYTES` chunks, then flushes
+/// and sends TLS `close_notify`.
+///
+/// Calls `on_progress(sent, total)` after each chunk and returns the bytes sent with their
+/// lowercase SHA-256 hex. Fails with `ProtocolError` if the file grows past or ends short of
+/// `expected_total_bytes`, or a write or shutdown passes `io_timeout`.
 async fn stream_file_to_data_socket(
     mut file: File,
     expected_total_bytes: u64,
