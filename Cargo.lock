@@ -543,6 +543,8 @@ name = "owo-print-slicer"
 version = "0.1.0"
 dependencies = [
  "md-5",
+ "owo-print-core",
+ "owo-print-slicer",
  "quick-xml",
  "serde",
  "serde_json",

@@ -400,6 +400,7 @@ tls_cert_sha256 = "{pin}"
 keychain_account = "studio-h2c"
 vortek_hotends = 6
 ams_units = 2
+machine_profile = "Bambu Lab H2C 0.4 nozzle.json"
 
 [printers.p1s]
 lan_ip = "10.0.0.20"
@@ -429,8 +430,21 @@ camera_port = 6000
         (8883, 990, None)
     );
     assert_eq!(h2c.keychain_account.as_deref(), Some("studio-h2c"));
+    assert_eq!((h2c.vortek_hotends, h2c.ams_units), (Some(6), Some(2)));
+    assert_eq!(
+        h2c.machine_profile.as_deref(),
+        Some("Bambu Lab H2C 0.4 nozzle.json")
+    );
     let p1s = &parsed.printers[1];
     assert_eq!(p1s.name, "p1s");
+    assert_eq!(
+        (
+            p1s.vortek_hotends,
+            p1s.ams_units,
+            p1s.machine_profile.as_deref()
+        ),
+        (None, None, None)
+    );
     assert_eq!((p1s.mqtt_port, p1s.camera_port), (18883, Some(6000)));
 
     let defaults = FleetConfig::from_toml("schema_version = 1\n")?;

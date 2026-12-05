@@ -5,11 +5,12 @@ use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use owo_print_cli::cad_cmd;
 use owo_print_cli::daemon::with_configured_socket;
 use owo_print_cli::ipc::RpcClient;
 use owo_print_cli::mcp::McpBridge;
 use owo_print_cli::paths::Paths;
-use owo_print_cli::queue_cmd;
+use owo_print_cli::queue_cmd::{self, CallFn};
 use owo_print_cli::queue_tools::tool_result;
 use owo_print_core::{LanIpValidator, PrinterId};
 
@@ -18,6 +19,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Bound on connecting to `owo-printd` and staging one card (snapshot plus `.3mf` hashing).
 const STAGE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bound on one `cad-to-plate` call: a STEP slice and its STL retry at the largest
+/// `[slicer].timeout_secs` (1800 s each), plus a minute to stage.
+const CAD_TIMEOUT: Duration = Duration::from_secs(2 * 1800 + 60);
 
 /// Usage text for `--help` and a bare `owo-print`.
 const HELP_TEXT: &str = "\
@@ -35,6 +40,7 @@ COMMANDS:
   validate-id <PRINTER_ID>   Validate a canonical printer profile ID
   mcp                        Serve owo_print_* MCP over stdio (bridges to owo-printd)
   queue <COMMAND>            Local print queue and build-plate gate via owo-printd
+  cad-to-plate <ARGS>        Slice + slot-plan a build123d plate via owo-printd (--help)
 ";
 
 /// Result of a one-shot subcommand, kept as text so tests can assert on it without a process.
@@ -98,15 +104,19 @@ fn run_mcp() -> ExitCode {
     }
 }
 
-/// Runs `owo-print queue …` against the `owo-printd` socket.
-fn run_queue(args: &[String]) -> ExitCode {
+/// Runs a socket subcommand (`queue`, `cad-to-plate`) against `owo-printd`.
+fn run_socket_cmd(
+    args: &[String],
+    run: fn(&[String], &mut CallFn<'_>) -> Result<String, String>,
+    timeout: Duration,
+) -> ExitCode {
     let out = Paths::from_env()
         .and_then(with_configured_socket)
         .map_err(|err| err.to_string())
         .and_then(|paths| {
             let socket = paths.socket();
-            queue_cmd::run(args, &mut |tool, tool_args| {
-                let mut client = RpcClient::connect(&socket, STAGE_TIMEOUT)
+            run(args, &mut |tool, tool_args| {
+                let mut client = RpcClient::connect(&socket, timeout)
                     .map_err(|err| format!("owo-printd unreachable ({err}); is it running?"))?;
                 let result = client
                     .call_tool(tool, tool_args)
@@ -130,7 +140,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     match args.get(1..).unwrap_or(&[]) {
         [cmd] if cmd == "mcp" => return run_mcp(),
-        [cmd, rest @ ..] if cmd == "queue" => return run_queue(rest),
+        [cmd, rest @ ..] if cmd == "queue" => {
+            return run_socket_cmd(rest, queue_cmd::run, STAGE_TIMEOUT);
+        }
+        [cmd, rest @ ..] if cmd == "cad-to-plate" => {
+            return run_socket_cmd(rest, cad_cmd::run, CAD_TIMEOUT);
+        }
         _ => {}
     }
     match run_args(&args) {

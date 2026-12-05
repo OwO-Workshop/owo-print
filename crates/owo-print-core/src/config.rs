@@ -99,6 +99,12 @@ pub struct PrinterProfile {
     pub tls_cert_sha256: Option<String>,
     /// Keychain lookup key for the Access Code; `None` looks it up by `serial`.
     pub keychain_account: Option<String>,
+    /// Vortek rack hotends the printer must report before a plate is planned (`1..=12`).
+    pub vortek_hotends: Option<u8>,
+    /// AMS units the printer must report before a plate is planned (`0..=4`).
+    pub ams_units: Option<u8>,
+    /// Machine preset file under `[slicer].profiles_dir`, overriding `default_machine_profile`.
+    pub machine_profile: Option<String>,
 }
 
 /// `[safety]`: the three hard invariants plus approval timing.
@@ -165,13 +171,13 @@ pub struct SlicerConfig {
     pub backend: SlicerBackendKind,
     /// Explicit slicer CLI path, validated by slicer discovery.
     pub binary_path: Option<String>,
-    /// Length-checked; preset selection is deferred to PRINT-05 (#7).
+    /// Absolute dir the `cad_to_plate` preset files below must resolve inside.
     pub profiles_dir: Option<String>,
-    /// Length-checked; deferred to PRINT-05 (#7).
+    /// Machine preset file under `profiles_dir` for `cad_to_plate`.
     pub default_machine_profile: Option<String>,
-    /// Length-checked; deferred to PRINT-05 (#7).
+    /// Process preset file under `profiles_dir` for `cad_to_plate`.
     pub default_process_profile: Option<String>,
-    /// Length-checked; deferred to PRINT-05 (#7).
+    /// Filament preset file under `profiles_dir` for `cad_to_plate`.
     pub default_filament_profile: Option<String>,
     /// Parsed and length-checked; slices always land in the private `slices/` dir.
     pub output_dir: Option<String>,
@@ -261,11 +267,11 @@ struct PrinterProfileToml {
     tls_cert_sha256: Option<String>,
     /// Keychain lookup key; must meet both the schema and the Keychain item-key rule.
     keychain_account: Option<String>,
-    /// Range-checked (`1..=12`), then dropped until PRINT-05 (#7) maps Vortek hotends.
+    /// Range-checked, `1..=12`.
     vortek_hotends: Option<u8>,
-    /// Range-checked (`0..=4`), then dropped until PRINT-05 (#7) maps AMS slots.
+    /// Range-checked, `0..=4`.
     ams_units: Option<u8>,
-    /// Length-checked (`1..=256`), then dropped until PRINT-05 (#7) picks machine presets.
+    /// Length-checked, `1..=256` bytes.
     machine_profile: Option<String>,
 }
 
@@ -342,6 +348,9 @@ fn to_profile(id: PrinterId, p: PrinterProfileToml) -> Result<PrinterProfile, St
         camera_port: p.camera_port,
         tls_cert_sha256: p.tls_cert_sha256,
         keychain_account: p.keychain_account,
+        vortek_hotends: p.vortek_hotends,
+        ams_units: p.ams_units,
+        machine_profile: p.machine_profile,
     })
 }
 
@@ -368,9 +377,8 @@ fn opt_len(field: &str, value: Option<&String>, max: usize) -> Result<(), PrintE
 impl FleetConfig {
     /// Parses and validates a `print.toml` document (capped at `MAX_CONFIG_TOML_BYTES`).
     ///
-    /// Validated but not yet consumed: per-printer `vortek_hotends`, `ams_units` and
-    /// `machine_profile`, and the `[slicer]` profile fields, all deferred to PRINT-05 (#7);
-    /// `[slicer].output_dir`, since slices always land in the private `slices/` dir.
+    /// Validated but not consumed: `[slicer].output_dir`, since slices always land in the
+    /// private `slices/` dir.
     pub fn from_toml(raw: &str) -> Result<Self, PrintError> {
         if raw.len() > MAX_CONFIG_TOML_BYTES {
             return Err(PrintError::ConfigError(format!(

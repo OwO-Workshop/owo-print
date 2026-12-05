@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `owo_print_cad_to_plate` end to end on a sim printer and a fake slicer, and the
+//! `owo-print cad-to-plate` argument mapping.
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use common::{BoxResult, SimBackend, TestDir, TestResult, fleet, sliced_archive, write_file};
+use owo_print_bambu::build_command_json;
+use owo_print_cli::cad_cmd;
+use owo_print_cli::ipc::ToolCallResult;
+use owo_print_cli::paths::Paths;
+use owo_print_cli::service::PrintService;
+use owo_print_core::{
+    AmsUnit, ApprovalId, FilamentTray, NozzleState, PrinterCommand, PrinterId, PrinterModel,
+    PrinterTelemetry,
+};
+use owo_print_slicer::{
+    FilamentUsage, ModelInfo, ProjectSettingsSummary, SliceOutput, SliceRequest,
+    SlicedArchiveManifest, SlicedPlateManifest, SlicerBackend, SlicerError, SlicerKind,
+    SlicerProbe,
+};
+use serde_json::{Value, json};
+
+/// Trimmed `owo-hardware` `mcad-manifest.json` with one coupon.
+const PAD_MANIFEST: &str = r#"{
+  "parts": [
+    {
+      "part_number": "OWO-PAD-COUPON-001",
+      "name": "OwO_Pad_Dock_Test_Coupon",
+      "pcbway_dir": "pcbway/06-dock-test-coupon",
+      "material": "PLA",
+      "process": "FDM",
+      "envelope_mm": [50.0, 20.95, 22.0],
+      "step_relpath": "pcbway/06-dock-test-coupon/OWO-PAD-COUPON-001.step",
+      "stl_relpath": "pcbway/06-dock-test-coupon/OWO-PAD-COUPON-001.stl"
+    },
+    {
+      "part_number": "OWO-EVIL-001",
+      "name": "escape",
+      "material": "PLA",
+      "process": "FDM",
+      "envelope_mm": [1.0, 1.0, 1.0],
+      "step_relpath": "../../outside.step"
+    }
+  ]
+}"#;
+
+/// Slicer double: records requests, writes a real archive at the output, returns `manifest`.
+struct PlateSlicer {
+    /// Every slice request, in order.
+    requests: Mutex<Vec<SliceRequest>>,
+    /// Manifest each slice reports.
+    manifest: SlicedArchiveManifest,
+}
+
+impl PlateSlicer {
+    fn new() -> Self {
+        let filament = |id, kind: &str, grams| FilamentUsage {
+            id,
+            filament_type: Some(kind.to_owned()),
+            used_g: Some(grams),
+            nozzle_diameter: Some(0.4),
+            group_id: Some("0".to_owned()),
+            ..FilamentUsage::default()
+        };
+        Self {
+            requests: Mutex::new(Vec::new()),
+            manifest: SlicedArchiveManifest {
+                plates: vec![SlicedPlateManifest {
+                    index: 1,
+                    outside: Some(false),
+                    filaments: vec![filament(1, "PLA", 14.0), filament(2, "PETG", 6.0)],
+                    ..SlicedPlateManifest::default()
+                }],
+                project_settings: Some(ProjectSettingsSummary {
+                    nozzle_temperatures_c: vec![220.0, 250.0],
+                    ..ProjectSettingsSummary::default()
+                }),
+                ..SlicedArchiveManifest::default()
+            },
+        }
+    }
+
+    fn recorded(&self) -> BoxResult<Vec<SliceRequest>> {
+        Ok(self.requests.lock().map_err(|_| "poisoned")?.clone())
+    }
+}
+
+fn refused(field: &'static str) -> SlicerError {
+    SlicerError::InvalidArgument {
+        field,
+        reason: "not used by this test".to_owned(),
+    }
+}
+
+impl SlicerBackend for PlateSlicer {
+    fn probe(&self) -> Result<SlicerProbe, SlicerError> {
+        Err(refused("probe"))
+    }
+
+    fn inspect_model(&self, _model_path: &Path) -> Result<ModelInfo, SlicerError> {
+        Err(refused("inspect"))
+    }
+
+    fn slice(&self, request: &SliceRequest) -> Result<SliceOutput, SlicerError> {
+        self.requests
+            .lock()
+            .map_err(|_| refused("lock"))?
+            .push(request.clone());
+        let archive = sliced_archive(220).map_err(|_| refused("archive"))?;
+        fs::write(&request.output_path, archive)?;
+        Ok(SliceOutput {
+            output_path: request.output_path.clone(),
+            manifest: self.manifest.clone(),
+            duration_ms: 3,
+            slicer_kind: SlicerKind::OrcaSlicer,
+        })
+    }
+}
+
+/// H2C with a hardened 0.4 left nozzle, PLA in AMS 0 tray 0, PETG on the external spool.
+fn loaded_h2c() -> PrinterTelemetry {
+    let tray = |id, material: &str| FilamentTray {
+        id,
+        material: Some(material.to_owned()),
+        color_rgba: None,
+        remain_percent: None,
+        nozzle_temp_min_c: None,
+        nozzle_temp_max_c: None,
+        bed_temp_c: None,
+        tag_uid: None,
+    };
+    PrinterTelemetry {
+        nozzles: vec![NozzleState {
+            index: 0,
+            temp_c: 25.0,
+            target_temp_c: 0.0,
+            nozzle_type: "hardened_steel".to_owned(),
+            nozzle_diameter_mm: 0.4,
+            is_active: true,
+        }],
+        ams_units: vec![AmsUnit {
+            id: 0,
+            humidity_level: None,
+            temp_c: None,
+            trays: vec![tray(0, "PLA")],
+        }],
+        vt_tray: Some(tray(254, "PETG")),
+        ..PrinterTelemetry::default()
+    }
+}
+
+/// Service on `dir` with a loaded sim H2C as `h2c-desk`, a [`PlateSlicer`], and the pad
+/// manifest fixture under `dir/hw/owo-pad`.
+fn setup(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>, Arc<PlateSlicer>)> {
+    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    let sim = Arc::new(SimBackend::new(
+        Some(loaded_h2c()),
+        vec![0xFF, 0xD8, 0xFF, 0xD9],
+    ));
+    service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, sim.clone());
+    let slicer = Arc::new(PlateSlicer::new());
+    service.slicer = Some(slicer.clone());
+    let pad = dir.path().join("hw/owo-pad");
+    write_file(&pad.join("mcad-manifest.json"), PAD_MANIFEST.as_bytes())?;
+    for rel in [
+        "pcbway/06-dock-test-coupon/OWO-PAD-COUPON-001.step",
+        "pcbway/06-dock-test-coupon/OWO-PAD-COUPON-001.stl",
+    ] {
+        write_file(&pad.join(rel), b"solid dummy\n")?;
+    }
+    write_file(&dir.path().join("outside.step"), b"solid outside\n")?;
+    Ok((service, sim, slicer))
+}
+
+fn ok_json(result: &ToolCallResult) -> BoxResult<Value> {
+    let text: String = result.content.iter().map(|c| c.text.as_str()).collect();
+    if result.is_error {
+        return Err(format!("unexpected tool error: {text}").into());
+    }
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn err_text(result: &ToolCallResult) -> String {
+    assert!(result.is_error, "expected isError result");
+    result.content.iter().map(|c| c.text.as_str()).collect()
+}
+
+fn coupon_args(dir: &TestDir, output: &str) -> Value {
+    json!({
+        "printer_id": "h2c-desk",
+        "manifest": dir.path().join("hw/owo-pad/mcad-manifest.json"),
+        "parts": ["OWO-PAD-COUPON-001"],
+        "output_path": output,
+        "slots": ["2=ext"],
+    })
+}
+
+#[test]
+fn cad_to_plate_plans_a_plate_and_only_a_human_card_can_start_it() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim, slicer) = setup(&dir)?;
+
+    let plan = ok_json(&service.call(
+        "owo_print_cad_to_plate",
+        coupon_args(&dir, "gate1.gcode.3mf"),
+    ))?;
+    let recorded = slicer.recorded()?;
+    let [request] = recorded.as_slice() else {
+        return Err(format!("expected one slice, got {}", recorded.len()).into());
+    };
+    assert_eq!(request.orient, Some(false), "build123d Z-up kept");
+    assert_eq!(request.arrange, Some(true));
+    assert!(request.ensure_on_bed);
+    assert_eq!(
+        request.output_path,
+        service.slices_dir.join("gate1.gcode.3mf")
+    );
+    assert!(request.input_models[0].ends_with("OWO-PAD-COUPON-001.step"));
+
+    let slots = &plan["plan"]["slot_plan"];
+    assert!(slots["use_ams"].is_boolean());
+    assert_eq!(slots["mapping"]["ams_mapping"], json!([0, 254]));
+    let start = plan["start_print_args"].clone();
+    assert_eq!(start["use_ams"], Value::Bool(true));
+    assert_eq!(
+        start["ams_mapping"],
+        json!([{ "ams_id": 0, "slot_id": 0 }, { "ams_id": 254, "slot_id": 254 }])
+    );
+    assert_eq!(sim.mutations(), 0, "planning never touches the printer");
+
+    let staged = ok_json(&service.call("owo_print_upload_and_start_print", start))?;
+    assert_eq!(staged["status"], json!("prompt_user_required"));
+    assert_eq!(sim.mutations(), 0, "dispatch only stages a card");
+    let id = ApprovalId::parse(staged["approval_id"].as_str().ok_or("no id")?)?;
+    let record = service.approvals.get(&id)?.ok_or("record missing")?;
+    let [cmd @ PrinterCommand::StartProjectFile(req)] = record.action.commands.as_slice() else {
+        return Err("expected one StartProjectFile".into());
+    };
+    assert!(req.use_ams);
+    let wire = build_command_json(cmd, 1, &PrinterModel::H2C, Some(&loaded_h2c()))?;
+    assert!(wire["print"]["use_ams"].is_boolean(), "never an integer");
+    assert_eq!(wire["print"]["ams_mapping"], json!([0, 254]));
+    Ok(())
+}
+
+#[test]
+fn cad_to_plate_fails_closed_before_slicing() -> TestResult {
+    let dir = TestDir::new()?;
+    let (mut service, _sim, slicer) = setup(&dir)?;
+    let manifest = dir.path().join("hw/owo-pad/mcad-manifest.json");
+    let call = |service: &PrintService, args: Value| {
+        err_text(&service.call("owo_print_cad_to_plate", args))
+    };
+
+    let mut escape = coupon_args(&dir, "a.gcode.3mf");
+    escape["parts"] = json!(["OWO-EVIL-001"]);
+    assert!(call(&service, escape).contains("unsafe path"));
+
+    let mut no_manifest = coupon_args(&dir, "a.gcode.3mf");
+    no_manifest["manifest"] = Value::Null;
+    assert!(call(&service, no_manifest).contains("manifest"));
+
+    let nothing = json!({ "printer_id": "h2c-desk", "output_path": "a.gcode.3mf" });
+    assert!(call(&service, nothing).contains("no CAD inputs"));
+
+    let mut not_cad = coupon_args(&dir, "a.gcode.3mf");
+    not_cad["parts"] = json!([]);
+    assert!(call(&service, not_cad.clone()).contains("without parts"));
+    not_cad["manifest"] = Value::Null;
+    not_cad["models"] = json!([manifest]);
+    assert!(call(&service, not_cad).contains(".step"));
+
+    let mut bad_slot = coupon_args(&dir, "a.gcode.3mf");
+    bad_slot["slots"] = json!(["2=ams254:0"]);
+    assert!(call(&service, bad_slot).contains("invalid override"));
+
+    service.fleet.printers[0].ams_units = Some(0);
+    assert!(call(&service, coupon_args(&dir, "a.gcode.3mf")).contains("AMS units"));
+    service.fleet.printers[0].ams_units = None;
+
+    service.fleet.slicer.default_machine_profile = Some("h2c.json".to_owned());
+    assert!(call(&service, coupon_args(&dir, "a.gcode.3mf")).contains("profiles_dir"));
+    service.fleet.slicer.profiles_dir = Some(dir.path().join("profiles").display().to_string());
+    service.fleet.printers[0].machine_profile = Some("../outside.step".to_owned());
+    assert!(call(&service, coupon_args(&dir, "a.gcode.3mf")).contains("unsafe path"));
+
+    assert!(slicer.recorded()?.is_empty(), "no slice ran");
+    Ok(())
+}
+
+#[test]
+fn print_toml_presets_feed_the_slice() -> TestResult {
+    let dir = TestDir::new()?;
+    let (mut service, _sim, slicer) = setup(&dir)?;
+    let profiles = dir.path().join("profiles");
+    let machine = write_file(&profiles.join("h2c-0.4.json"), b"{}")?;
+    let process = write_file(&profiles.join("process/standard.json"), b"{}")?;
+    let filament = write_file(&profiles.join("pla.json"), b"{}")?;
+    service.fleet.slicer.profiles_dir = Some(profiles.display().to_string());
+    service.fleet.slicer.default_machine_profile = Some("not-used.json".to_owned());
+    service.fleet.slicer.default_process_profile = Some("process/standard.json".to_owned());
+    service.fleet.slicer.default_filament_profile = Some("pla.json".to_owned());
+    service.fleet.printers[0].machine_profile = Some("h2c-0.4.json".to_owned());
+
+    ok_json(&service.call("owo_print_cad_to_plate", coupon_args(&dir, "p.gcode.3mf")))?;
+    let recorded = slicer.recorded()?;
+    let request = recorded.first().ok_or("no slice")?;
+    assert_eq!(
+        request.settings_files,
+        vec![machine.canonicalize()?, process.canonicalize()?]
+    );
+    assert_eq!(request.filament_files, vec![filament.canonicalize()?]);
+    Ok(())
+}
+
+#[test]
+fn cli_maps_flags_to_one_plan_call_and_dispatch_to_a_second() -> TestResult {
+    let calls = Mutex::new(Vec::new());
+    let mut call = |tool: &str, args: Value| -> Result<Value, String> {
+        calls
+            .lock()
+            .map_err(|_| "poisoned".to_owned())?
+            .push((tool.to_owned(), args));
+        Ok(json!({ "start_print_args": { "printer_id": "h2c-desk" } }))
+    };
+    let argv: Vec<String> = [
+        "/hw/owo-pad/a.step",
+        "--printer",
+        "h2c-desk",
+        "--output",
+        "gate1.gcode.3mf",
+        "--manifest",
+        "/hw/owo-pad/mcad-manifest.json",
+        "--part",
+        "OWO-PAD-COUPON-001",
+        "--part",
+        "OWO-PAD-SHL-001",
+        "--slot",
+        "2=ext",
+        "--auto-orient",
+        "--dispatch",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    cad_cmd::run(&argv, &mut call)?;
+    let calls = calls.into_inner().map_err(|_| "poisoned")?;
+    let [(plan_tool, plan_args), (start_tool, start_args)] = calls.as_slice() else {
+        return Err(format!("expected two calls, got {calls:?}").into());
+    };
+    assert_eq!(plan_tool, "owo_print_cad_to_plate");
+    assert_eq!(
+        *plan_args,
+        json!({
+            "printer_id": "h2c-desk",
+            "output_path": "gate1.gcode.3mf",
+            "models": ["/hw/owo-pad/a.step"],
+            "manifest": "/hw/owo-pad/mcad-manifest.json",
+            "parts": ["OWO-PAD-COUPON-001", "OWO-PAD-SHL-001"],
+            "slots": ["2=ext"],
+            "auto_orient": true,
+        })
+    );
+    assert_eq!(start_tool, "owo_print_upload_and_start_print");
+    assert_eq!(*start_args, json!({ "printer_id": "h2c-desk" }));
+
+    let mut never = |_: &str, _: Value| -> Result<Value, String> { Err("called".to_owned()) };
+    for bad in [&["--printer"][..], &["--bogus", "x"], &["--dispatch"]] {
+        let argv: Vec<String> = bad.iter().map(|s| (*s).to_owned()).collect();
+        assert!(cad_cmd::run(&argv, &mut never).is_err(), "{bad:?}");
+    }
+    Ok(())
+}

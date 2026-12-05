@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use owo_print_bambu::BambuLanBackend;
@@ -283,6 +283,7 @@ impl PrintService {
                 Ok(json!({ "printer_id": profile.id, "files": files }))
             }
             "owo_print_slice_model" => self.slice_model(parse(arguments)?),
+            "owo_print_cad_to_plate" => self.cad_to_plate(arguments),
             "owo_print_inspect_3mf" => {
                 let path = self.input_file("path", &parse::<InspectArgs>(arguments)?.path)?;
                 let manifest = inspect_3mf(&path).map_err(|err| err.to_string())?;
@@ -454,7 +455,7 @@ impl PrintService {
 
     /// Resolves a slice destination: a bare `.gcode.3mf` name or a path directly inside the
     /// private `slices/` dir, which must not exist yet.
-    fn slice_output(&self, raw: &str) -> Result<PathBuf, String> {
+    pub(crate) fn slice_output(&self, raw: &str) -> Result<PathBuf, String> {
         ensure_private_dir(&self.slices_dir).map_err(|err| err.to_string())?;
         let name = if raw.contains('/') {
             let path = local_path("output_path", raw)?;
@@ -545,14 +546,30 @@ impl PrintService {
         ))
     }
 
+    /// The local slicer, or the error telling the user how to point at one.
+    pub(crate) fn slicer(&self) -> Result<&Arc<dyn SlicerBackend>, String> {
+        self.slicer.as_ref().ok_or_else(|| {
+            "no local OrcaSlicer/BambuStudio CLI found (set OWO_PRINT_SLICER_BIN)".to_owned()
+        })
+    }
+
+    /// Holds the one-slice-at-a-time lock; errors instead of queueing when it is taken.
+    pub(crate) fn slice_guard(&self) -> Result<MutexGuard<'_, ()>, String> {
+        match self.slice_lock.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::WouldBlock) => {
+                Err("another slice is already running; retry when it finishes".to_owned())
+            }
+            Err(TryLockError::Poisoned(_)) => Err("slice lock poisoned".to_owned()),
+        }
+    }
+
     /// Slices confined inputs into a new file in `slices/` with the local slicer CLI.
     ///
     /// Errors when no slicer is configured, a list exceeds [`MAX_SLICE_FILES`], any path fails
     /// confinement, the output exists, or another slice holds the lock (no queueing).
     fn slice_model(&self, args: SliceArgs) -> ToolResult {
-        let slicer = self.slicer.as_ref().ok_or_else(|| {
-            "no local OrcaSlicer/BambuStudio CLI found (set OWO_PRINT_SLICER_BIN)".to_owned()
-        })?;
+        let slicer = self.slicer()?;
         if args.input_models.len() > MAX_SLICE_FILES
             || args.settings_files.len() > MAX_SLICE_FILES
             || args.filament_files.len() > MAX_SLICE_FILES
@@ -568,13 +585,7 @@ impl PrintService {
         );
         request.settings_files = all("settings_files", &args.settings_files)?;
         request.filament_files = all("filament_files", &args.filament_files)?;
-        let _one_slice = match self.slice_lock.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => {
-                return Err("another slice is already running; retry when it finishes".to_owned());
-            }
-            Err(TryLockError::Poisoned(_)) => return Err("slice lock poisoned".to_owned()),
-        };
+        let _one_slice = self.slice_guard()?;
         let output = slicer.slice(&request).map_err(|err| err.to_string())?;
         Ok(json!({
             "output_path": output.output_path,
