@@ -29,6 +29,7 @@ libc.workspace = true
 owo-print-bambu.workspace = true
 owo-print-core.workspace = true
 owo-print-slicer.workspace = true
+owo-print-ui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

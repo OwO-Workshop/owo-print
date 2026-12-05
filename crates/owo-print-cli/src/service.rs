@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use owo_print_bambu::BambuLanBackend;
 use owo_print_core::{
-    AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
-    CredentialStore, FleetConfig, GcodeFilter, InMemoryApprovalQueue, LightMode,
+    AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrame, CameraFrameFormat,
+    CameraSnapshotRef, CredentialStore, FleetConfig, GcodeFilter, InMemoryApprovalQueue, LightMode,
     MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrinterBackend, PrinterCommand, PrinterId,
     PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction,
     StagedUpload, TempCaps, UploadTarget, system_unix_ms,
@@ -461,14 +461,13 @@ impl PrintService {
         }
     }
 
-    /// Writes one bounded camera frame atomically as `0600` in the `0700` snapshot dir,
-    /// pruning snapshots older than [`SNAPSHOT_RETENTION`] first.
-    fn capture_snapshot(
-        &self,
-        profile: &PrinterProfile,
-    ) -> Result<(CameraSnapshotRef, Value), String> {
+    /// Opens the camera stream and returns its first frame within [`SNAPSHOT_TIMEOUT`].
+    ///
+    /// Blocking: waits on the shared printer runtime. Errors without a backend or on stream
+    /// failure.
+    pub(crate) fn grab_frame(&self, profile: &PrinterProfile) -> Result<CameraFrame, String> {
         let backend = Arc::clone(self.backend(profile)?);
-        let frame = runtime()?.block_on(async move {
+        runtime()?.block_on(async move {
             let first = async {
                 let mut stream = backend
                     .start_camera_stream()
@@ -482,7 +481,16 @@ impl PrintService {
             tokio::time::timeout(SNAPSHOT_TIMEOUT, first)
                 .await
                 .map_err(|_| "timed out waiting for a camera frame".to_owned())?
-        })?;
+        })
+    }
+
+    /// Writes one bounded camera frame atomically as `0600` in the `0700` snapshot dir,
+    /// pruning snapshots older than [`SNAPSHOT_RETENTION`] first.
+    fn capture_snapshot(
+        &self,
+        profile: &PrinterProfile,
+    ) -> Result<(CameraSnapshotRef, Value), String> {
+        let frame = self.grab_frame(profile)?;
         if frame.bytes.len() > self.max_snapshot_bytes {
             return Err(format!(
                 "camera frame of {} bytes exceeds the {} byte snapshot cap",

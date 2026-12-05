@@ -96,6 +96,12 @@ impl Paths {
         self.support_dir().join("print").join("control.sock")
     }
 
+    /// `~/Library/Application Support/owo/print/ui.sock` (`owo ui print` human transport).
+    #[must_use]
+    pub fn ui_socket(&self) -> PathBuf {
+        self.support_dir().join("print").join("ui.sock")
+    }
+
     /// Private dir for bed camera snapshots referenced by approval cards.
     #[must_use]
     pub fn snapshot_dir(&self) -> PathBuf {

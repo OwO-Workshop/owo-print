@@ -26,6 +26,7 @@ COMMANDS:
   validate-ip <IPV4>         Validate a pinned RFC 1918 / link-local LAN printer IP
   validate-id <PRINTER_ID>   Validate a canonical printer profile ID
   mcp                        Serve owo_print_* MCP over stdio (bridges to owo-printd)
+  ui [--idle-timeout-secs N] Open the owo ui print dashboard in a browser (needs owo-printd)
 ";
 
 /// Result of a one-shot subcommand, kept as text so tests can assert on it without a process.
@@ -91,6 +92,10 @@ fn run_mcp() -> ExitCode {
 fn main() -> ExitCode {
     if env::args().skip(1).eq(["mcp"]) {
         return run_mcp();
+    }
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).is_some_and(|a| a == "ui") {
+        return owo_print_cli::ui_cmd::run_ui(args.get(2..).unwrap_or(&[]));
     }
     match run_args(env::args()) {
         CommandOutput::Ok(out) => {

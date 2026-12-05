@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en" data-owo-theme="owo_brass">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>OwO Print</title>
+<link rel="stylesheet" href="./tokens/tokens.css">
+<link rel="stylesheet" href="./themes/themes.css">
+<link rel="stylesheet" href="./ui-kit/owo-ui.css">
+<link rel="stylesheet" href="./print.css">
+<script src="./ui-kit/owo-ui.js" defer></script>
+<script src="./print.js" defer></script>
+</head>
+<body>
+<div class="owo-shell print-shell">
+  <header class="owo-topbar">
+    <h1 class="owo-topbar-title owo-display">OwO Print</h1>
+    <div class="owo-topbar-actions">
+      <span id="printer-name" class="owo-muted">No printer</span>
+      <span id="status-pill" class="owo-pill owo-pill--sleeping">offline</span>
+    </div>
+  </header>
+  <main class="owo-main print-main">
+    <section class="owo-card print-approvals" aria-labelledby="approvals-title">
+      <div class="owo-card-header"><h2 id="approvals-title">Micro-Approval Cards</h2>
+        <span id="approvals-count" class="owo-pill owo-pill--idle">0 pending</span></div>
+      <div id="approvals" class="owo-card-body owo-stack"><p class="owo-muted">No pending approvals.</p></div>
+    </section>
+
+    <section class="owo-card print-camera" aria-labelledby="camera-title">
+      <div class="owo-card-header"><h2 id="camera-title">Bed camera</h2>
+        <span id="camera-age" class="owo-pill owo-pill--sleeping">offline</span>
+        <button id="camera-toggle" type="button" class="owo-btn owo-btn-ghost">Pause</button></div>
+      <div class="owo-card-body">
+        <canvas id="camera-canvas" class="print-camera-canvas" width="1280" height="720" aria-label="Live bed camera"></canvas>
+        <p id="camera-empty" class="owo-muted">Camera offline.</p>
+      </div>
+    </section>
+
+    <section class="owo-card print-telemetry" aria-labelledby="telemetry-title">
+      <div class="owo-card-header"><h2 id="telemetry-title">Thermals &amp; progress</h2></div>
+      <div class="owo-card-body owo-stack">
+        <p id="telemetry-error" class="owo-muted">Backend not connected.</p>
+        <div id="alerts" class="owo-stack"></div>
+        <dl id="temps" class="print-kv owo-mono"></dl>
+        <div class="print-progress">
+          <progress id="layer-progress" max="100" value="0"></progress>
+          <span id="layer-label" class="owo-mono">–</span>
+        </div>
+        <dl id="job" class="print-kv owo-mono"></dl>
+      </div>
+    </section>
+
+    <section class="owo-card print-hardware" aria-labelledby="hardware-title">
+      <div class="owo-card-header"><h2 id="hardware-title">Vortek hotends &amp; AMS</h2></div>
+      <div class="owo-card-body owo-stack">
+        <div id="vortek" class="print-slots"></div>
+        <div id="ams" class="print-slots"></div>
+      </div>
+    </section>
+  </main>
+</div>
+</body>
+</html>

@@ -513,6 +513,7 @@ dependencies = [
  "owo-print-bambu",
  "owo-print-core",
  "owo-print-slicer",
+ "owo-print-ui",
  "serde",
  "serde_json",
  "sha2",
@@ -548,6 +549,16 @@ dependencies = [
  "serde_json",
  "thiserror",
  "zip",
+]
+
+[[package]]
+name = "owo-print-ui"
+version = "0.1.0"
+dependencies = [
+ "owo-print-core",
+ "owo-print-slicer",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
