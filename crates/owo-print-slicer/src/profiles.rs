@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::backend::StagingDir;
 use crate::cad::read_capped_file;
+use crate::discovery::has_control_or_bidi;
 use crate::error::PlateError;
 
 /// Maximum accepted preset size; upstream machine presets with embedded G-code are under
@@ -215,16 +216,6 @@ fn is_preset_value(value: &Value) -> bool {
         Value::Array(items) => items.iter().all(Value::is_string),
         _ => false,
     }
-}
-
-/// Bidi embeddings, overrides, isolates and marks, which can make a name display as another.
-fn is_bidi_format(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
-/// Whether `s` holds a control (C0, DEL, C1) or bidi formatting character.
-pub(crate) fn has_control_or_bidi(s: &str) -> bool {
-    s.chars().any(|c| c.is_control() || is_bidi_format(c))
 }
 
 /// Reads an optional name-like string field, rejecting blank, oversize, control (C0, DEL, C1)

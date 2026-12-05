@@ -17,11 +17,11 @@ use quick_xml::events::{BytesStart, Event};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::discovery::has_control_or_bidi;
 use crate::error::{PlateError, SlicerError};
 use crate::inspect::{
     InspectOptions, MAX_ARCHIVE_FILE_BYTES, collect_xml_attrs, inspect_3mf_with_options,
 };
-use crate::profiles::has_control_or_bidi;
 
 /// Highest filament slot a part may name; Bambu Studio projects hold at most 32 filaments.
 pub const MAX_PART_FILAMENT: u32 = 32;

@@ -203,8 +203,8 @@ fn require_regular_file(path: &Path) -> Result<(), PlateError> {
 /// Reads a regular non-symlink file, rejecting anything larger than `max_bytes`.
 ///
 /// The type and size checks run on the opened handle, so a leaf swapped after any earlier
-/// path check is still refused: `O_NOFOLLOW` fails a symlink, `O_NONBLOCK` keeps a FIFO from
-/// blocking the open.
+/// path check is still refused: `O_NOFOLLOW` fails a symlinked leaf (parent dirs are the
+/// caller's to confine) and `O_NONBLOCK` keeps a FIFO from blocking the open.
 pub(crate) fn read_capped_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PlateError> {
     let file = fs::OpenOptions::new()
         .read(true)
