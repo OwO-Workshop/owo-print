@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `owo-printd` Service RPC v1 handler: dispatches the 22 `owo_print_*` tools.
+//! `owo-printd` Service RPC v1 handler: dispatches the 23 `owo_print_*` tools.
 //!
 //! Read tools run directly. Physical tools validate their input and then only call
 //! [`ApprovalQueue::stage`]; nothing reachable from a tool call ever calls
