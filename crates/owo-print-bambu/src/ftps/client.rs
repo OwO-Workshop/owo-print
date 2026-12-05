@@ -75,9 +75,13 @@ const FTP_CODE_NEED_PASSWORD: u16 = 331;
 /// by construction.
 #[derive(Debug, Clone)]
 pub struct BambuFtpsConfig {
+    /// Printer's LAN-validated FTPS control address (`:990`); PASV data IPs must match it.
     pub addr: LanSocketAddr,
+    /// Printer serial, used to look up the Access Code in the credential store.
     pub serial: String,
+    /// Static SHA-256 leaf-certificate pin (64 hex chars); `None` means TOFU.
     pub tls_cert_sha256: Option<String>,
+    /// Per-step connect, handshake and reply timeout; non-zero.
     pub io_timeout: Duration,
 }
 
