@@ -133,7 +133,8 @@ impl Default for SafetyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
-    /// Not honoured yet: `owo-printd` reports health degraded when it is set.
+    /// Moves the control socket; `owo-printd` and `owo-print mcp` refuse a relative, `..`
+    /// or symlinked path (`Paths::with_socket_path`).
     pub socket_path: Option<String>,
     /// Idle seconds before a printer's MQTT connection is dropped; `0` keeps it open.
     /// (The schema describes daemon auto-exit; owo-printd never auto-exits.)
@@ -163,17 +164,17 @@ pub struct SlicerConfig {
     pub backend: SlicerBackendKind,
     /// Explicit slicer CLI path, validated by slicer discovery.
     pub binary_path: Option<String>,
-    /// Parsed and length-checked; not used yet.
+    /// Length-checked; preset selection is deferred to PRINT-05 (#7).
     pub profiles_dir: Option<String>,
-    /// Parsed and length-checked; not used yet.
+    /// Length-checked; deferred to PRINT-05 (#7).
     pub default_machine_profile: Option<String>,
-    /// Parsed and length-checked; not used yet.
+    /// Length-checked; deferred to PRINT-05 (#7).
     pub default_process_profile: Option<String>,
-    /// Parsed and length-checked; not used yet.
+    /// Length-checked; deferred to PRINT-05 (#7).
     pub default_filament_profile: Option<String>,
     /// Parsed and length-checked; slices always land in the private `slices/` dir.
     pub output_dir: Option<String>,
-    /// Parsed and range-checked (`10..=1800`); the slicer keeps its own timeout.
+    /// Slice timeout handed to the CLI slicer, `10..=1800` s.
     pub timeout_secs: u64,
 }
 
@@ -245,7 +246,8 @@ struct PrinterProfileToml {
     model: String,
     /// Protocol adapter enum.
     backend: PrinterBackendKind,
-    /// Accepted for schema conformance; not used.
+    /// Accepted for schema conformance; Developer Mode is detected live from the printer's
+    /// MQTT rejection instead.
     #[serde(rename = "developer_mode")]
     _developer_mode: Option<bool>,
     /// MQTT port override, `1..=65535`.
@@ -258,11 +260,11 @@ struct PrinterProfileToml {
     tls_cert_sha256: Option<String>,
     /// Keychain lookup key; must meet both the schema and the Keychain item-key rule.
     keychain_account: Option<String>,
-    /// Range-checked (`1..=12`), then dropped.
+    /// Range-checked (`1..=12`), then dropped until PRINT-05 (#7) maps Vortek hotends.
     vortek_hotends: Option<u8>,
-    /// Range-checked (`0..=4`), then dropped.
+    /// Range-checked (`0..=4`), then dropped until PRINT-05 (#7) maps AMS slots.
     ams_units: Option<u8>,
-    /// Length-checked (`1..=256`), then dropped.
+    /// Length-checked (`1..=256`), then dropped until PRINT-05 (#7) picks machine presets.
     machine_profile: Option<String>,
 }
 
@@ -364,6 +366,10 @@ fn opt_len(field: &str, value: Option<&String>, max: usize) -> Result<(), PrintE
 
 impl FleetConfig {
     /// Parses and validates a `print.toml` document (capped at `MAX_CONFIG_TOML_BYTES`).
+    ///
+    /// Validated but not yet consumed: per-printer `vortek_hotends`, `ams_units` and
+    /// `machine_profile`, and the `[slicer]` profile fields, all deferred to PRINT-05 (#7);
+    /// `[slicer].output_dir`, since slices always land in the private `slices/` dir.
     pub fn from_toml(raw: &str) -> Result<Self, PrintError> {
         if raw.len() > MAX_CONFIG_TOML_BYTES {
             return Err(PrintError::ConfigError(format!(

@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use common::{TestDir, TestResult, fleet};
+use owo_print_cli::daemon::with_configured_socket;
 use owo_print_cli::descriptor::{SERVICE_DESCRIPTION, ServiceDescriptor, write_descriptor};
 use owo_print_cli::ipc::{UnixIpcListener, serve_rpc_connection};
 use owo_print_cli::mcp::{
@@ -345,6 +346,7 @@ fn descriptor_is_0600_in_0700_dir_and_matches_service_descriptor_shape() -> Test
         home: dir.path().to_path_buf(),
         is_user_home: true,
         config_dir_override: None,
+        socket_override: None,
     };
     assert_eq!(user_home.socket_display(), DEFAULT_SOCKET_DISPLAY);
 
@@ -626,6 +628,7 @@ fn owo_config_dir_override_moves_policy_and_descriptor() {
         home: Path::new("/h").to_path_buf(),
         is_user_home: false,
         config_dir_override: Some(Path::new("/cfg").to_path_buf()),
+        socket_override: None,
     };
     assert_eq!(paths.mcp_policy(), Path::new("/cfg/mcp-policy.toml"));
     assert_eq!(paths.print_config(), Path::new("/cfg/print.toml"));
@@ -637,4 +640,60 @@ fn owo_config_dir_override_moves_policy_and_descriptor() {
         paths.socket(),
         Path::new("/h/Library/Application Support/owo/print/control.sock")
     );
+}
+
+#[test]
+fn daemon_socket_path_moves_bind_descriptor_and_bridge() -> TestResult {
+    let dir = TestDir::new()?;
+    let paths = Paths::rooted_at(dir.path()).with_socket_path(Some("~/run/owo/p.sock"))?;
+    let expected = dir.path().join("run/owo/p.sock");
+    assert_eq!(paths.socket(), expected);
+    assert_eq!(Path::new(&paths.socket_display()), expected);
+    assert_eq!(McpBridge::new(&paths).socket_path, expected);
+    assert_eq!(Path::new(&write_descriptor(&paths)?.socket_path), expected);
+
+    let listener = UnixIpcListener::bind(&paths.socket())?;
+    let parent = expected.parent().ok_or("no parent")?;
+    assert_eq!(fs::metadata(parent)?.mode() & 0o777, 0o700);
+    assert_eq!(fs::symlink_metadata(&expected)?.mode() & 0o777, 0o600);
+    drop(listener);
+
+    let config = Paths::rooted_at(dir.path()).print_config();
+    fs::create_dir_all(config.parent().ok_or("no parent")?)?;
+    fs::write(
+        &config,
+        "schema_version = 1\n[daemon]\nsocket_path = \"~/run/owo/p.sock\"\n",
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let configured = with_configured_socket(Paths::rooted_at(dir.path()))?;
+    assert_eq!(configured.socket(), expected, "mcp and queue dial the daemon's socket");
+
+    let unset = Paths::rooted_at(dir.path()).with_socket_path(None)?;
+    assert_eq!(unset.socket(), Paths::rooted_at(dir.path()).socket());
+    Ok(())
+}
+
+#[test]
+fn bad_daemon_socket_paths_fail_closed() -> TestResult {
+    let dir = TestDir::new()?;
+    let real = dir.path().join("real");
+    fs::create_dir_all(&real)?;
+    symlink(&real, dir.path().join("link"))?;
+    let link = dir.path().join("link/p.sock");
+    let bad = [
+        "relative/p.sock".to_owned(),
+        "~user/p.sock".to_owned(),
+        format!("{}/../p.sock", dir.path().display()),
+        format!("{}/a\u{7}.sock", dir.path().display()),
+        link.display().to_string(),
+    ];
+    for raw in bad {
+        assert!(
+            Paths::rooted_at(dir.path())
+                .with_socket_path(Some(&raw))
+                .is_err(),
+            "{raw} must be refused"
+        );
+    }
+    Ok(())
 }

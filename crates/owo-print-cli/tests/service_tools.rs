@@ -20,6 +20,7 @@ use common::{
     sliced_archive, write_file,
 };
 use owo_print_cli::catalog;
+use owo_print_cli::daemon::slicer_from_config;
 use owo_print_cli::ipc::{PeerCredentials, ServiceHandler, ToolCallResult};
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{BACKEND_NOT_CONNECTED, PrintService, load_fleet};
@@ -816,5 +817,29 @@ fn access_code_in_print_toml_never_leaks_into_health_or_tool_output() -> TestRes
     }
     combined.push_str(&serde_json::to_string(&catalog::tools())?);
     assert!(!combined.contains(ACCESS_CODE_SENTINEL));
+    Ok(())
+}
+
+#[test]
+fn slicer_config_drives_discovery_kind_and_timeout() -> TestResult {
+    let dir = TestDir::new()?;
+    let bin = dir.path().join("bin/studio-cli");
+    fs::create_dir_all(bin.parent().ok_or("no parent")?)?;
+    fs::write(&bin, "#!/bin/sh\necho BambuStudio 1.10.0\n")?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+
+    let fleet = FleetConfig::from_toml(&format!(
+        "schema_version = 1\n[slicer]\nbackend = \"bambu-studio\"\nbinary_path = \"{}\"\ntimeout_secs = 42\n",
+        bin.display()
+    ))?;
+    let slicer = slicer_from_config(&fleet.slicer)?;
+    assert_eq!(slicer.binary().kind, SlicerKind::BambuStudio);
+    assert_eq!(slicer.default_timeout(), Duration::from_secs(42));
+
+    let missing = FleetConfig::from_toml(&format!(
+        "schema_version = 1\n[slicer]\nbinary_path = \"{}\"\n",
+        dir.path().join("bin/nope").display()
+    ))?;
+    assert!(slicer_from_config(&missing.slicer).is_err());
     Ok(())
 }

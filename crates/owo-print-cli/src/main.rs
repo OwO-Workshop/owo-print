@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use owo_print_cli::ipc::RpcClient;
 use owo_print_cli::mcp::McpBridge;
+use owo_print_cli::daemon::with_configured_socket;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::queue_cmd;
 use owo_print_cli::queue_tools::tool_result;
@@ -81,6 +82,7 @@ where
 /// Prints the error and exits non-zero if paths cannot resolve or the bridge fails.
 fn run_mcp() -> ExitCode {
     let served = Paths::from_env()
+        .and_then(with_configured_socket)
         .map_err(|err| err.to_string())
         .and_then(|paths| {
             McpBridge::new(&paths)
@@ -99,6 +101,7 @@ fn run_mcp() -> ExitCode {
 /// Runs `owo-print queue …` against the `owo-printd` socket.
 fn run_queue(args: &[String]) -> ExitCode {
     let out = Paths::from_env()
+        .and_then(with_configured_socket)
         .map_err(|err| err.to_string())
         .and_then(|paths| {
             let socket = paths.socket();

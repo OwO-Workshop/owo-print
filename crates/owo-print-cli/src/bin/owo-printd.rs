@@ -3,19 +3,19 @@
 //! `owo-printd`: serves Service RPC v1 on the `0600` control socket and publishes the
 //! `services/print.json` descriptor for `owo mcp` discovery.
 
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use owo_print_cli::daemon::{CONNECTION_IO_TIMEOUT, ConnectionGate, MAX_CONNECTIONS, serve_next};
+use owo_print_cli::daemon::{
+    CONNECTION_IO_TIMEOUT, ConnectionGate, MAX_CONNECTIONS, serve_next, slicer_from_config,
+};
 use owo_print_cli::descriptor::write_descriptor;
 use owo_print_cli::ipc::UnixIpcListener;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
-use owo_print_core::{MacOsKeychainStore, SlicerBackendKind};
-use owo_print_slicer::{CliSlicerBackend, SlicerKind};
+use owo_print_core::MacOsKeychainStore;
 
 /// Longest gap between idle-reaper sweeps.
 const MAX_IDLE_SWEEP: Duration = Duration::from_secs(30);
@@ -41,12 +41,10 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let paths = Paths::from_env().map_err(|err| err.to_string())?;
     let (fleet, config_error) = load_fleet(&paths.print_config());
-    // shortcut: [daemon].socket_path is not honoured yet; flag it rather than bind silently elsewhere.
-    let config_error = config_error.or_else(|| {
-        fleet.daemon.socket_path.as_ref().map(|_| {
-            "[daemon].socket_path is not supported yet; using the default socket".to_owned()
-        })
-    });
+    // A bad socket_path stops the daemon rather than binding somewhere the user didn't ask.
+    let paths = paths
+        .with_socket_path(fleet.daemon.socket_path.as_deref())
+        .map_err(|err| err.to_string())?;
     if let Some(ref err) = config_error {
         eprintln!("owo-printd: {err}");
     }
@@ -55,15 +53,7 @@ fn run() -> Result<(), String> {
     for skipped in service.register_bambu_backends(Arc::new(MacOsKeychainStore::new())) {
         eprintln!("owo-printd: {skipped}");
     }
-    let slicer_cfg = &service.fleet.slicer;
-    let explicit = slicer_cfg.binary_path.as_deref().map(Path::new);
-    // An explicit binary names its kind; otherwise keep auto-discovery.
-    let kind = match (explicit, slicer_cfg.backend) {
-        (None, _) => SlicerKind::Auto,
-        (Some(_), SlicerBackendKind::OrcaSlicer) => SlicerKind::OrcaSlicer,
-        (Some(_), SlicerBackendKind::BambuStudio) => SlicerKind::BambuStudio,
-    };
-    match CliSlicerBackend::discover(kind, explicit) {
+    match slicer_from_config(&service.fleet.slicer) {
         Ok(slicer) => service.slicer = Some(Arc::new(slicer)),
         Err(err) => eprintln!("owo-printd: slicing disabled: {err}"),
     }
