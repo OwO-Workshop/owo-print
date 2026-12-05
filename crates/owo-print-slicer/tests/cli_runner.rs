@@ -319,6 +319,8 @@ exit 0
         kind: SlicerKind::OrcaSlicer,
         path: fs::canonicalize(&mock_bin)?,
     })
+    // macOS assesses a freshly written script at first exec; under load that alone outlasts 15 s.
+    .with_probe_timeout(Duration::from_secs(300))
     .with_staging_root(staging_root.clone());
 
     let probe = backend.probe()?;
