@@ -1,0 +1,8 @@
+{
+  "type": "process",
+  "name": "OwO 0.24mm Draft @H2C",
+  "inherits": "0.24mm Standard @BBL H2C",
+  "from": "User",
+  "instantiation": "true",
+  "print_settings_id": "OwO 0.24mm Draft @H2C"
+}

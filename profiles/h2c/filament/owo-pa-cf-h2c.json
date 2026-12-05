@@ -1,0 +1,8 @@
+{
+  "type": "filament",
+  "name": "OwO PA-CF @H2C",
+  "inherits": "Bambu PA-CF @BBL H2C 0.4 nozzle",
+  "from": "User",
+  "instantiation": "true",
+  "filament_settings_id": ["OwO PA-CF @H2C"]
+}

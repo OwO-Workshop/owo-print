@@ -1,0 +1,8 @@
+{
+  "type": "filament",
+  "name": "OwO Support-PLA @H2C",
+  "inherits": "Bambu Support For PLA @BBL H2C 0.4 nozzle",
+  "from": "User",
+  "instantiation": "true",
+  "filament_settings_id": ["OwO Support-PLA @H2C"]
+}

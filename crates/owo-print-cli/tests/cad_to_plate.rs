@@ -303,9 +303,17 @@ fn print_toml_presets_feed_the_slice() -> TestResult {
     let dir = TestDir::new()?;
     let (mut service, _sim, slicer) = setup(&dir)?;
     let profiles = dir.path().join("profiles");
-    let machine = write_file(&profiles.join("h2c-0.4.json"), b"{}")?;
-    let process = write_file(&profiles.join("process/standard.json"), b"{}")?;
-    let filament = write_file(&profiles.join("pla.json"), b"{}")?;
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/h2c");
+    let copy = |from: &str, to: &str| -> BoxResult<std::path::PathBuf> {
+        write_file(&profiles.join(to), &fs::read(bundle.join(from))?)
+    };
+    let machine = copy("machine/owo-h2c-0.4.json", "h2c-0.4.json")?;
+    let process = copy(
+        "process/owo-0.20mm-standard-h2c.json",
+        "process/standard.json",
+    )?;
+    let filament = copy("filament/owo-pla-h2c.json", "pla.json")?;
+    let junk = write_file(&profiles.join("junk.json"), b"{}")?;
     service.fleet.slicer.profiles_dir = Some(profiles.display().to_string());
     service.fleet.slicer.default_machine_profile = Some("not-used.json".to_owned());
     service.fleet.slicer.default_process_profile = Some("process/standard.json".to_owned());
@@ -320,6 +328,19 @@ fn print_toml_presets_feed_the_slice() -> TestResult {
         vec![machine.canonicalize()?, process.canonicalize()?]
     );
     assert_eq!(request.filament_files, vec![filament.canonicalize()?]);
+
+    service.fleet.slicer.default_filament_profile = Some("junk.json".to_owned());
+    assert!(
+        err_text(&service.call("owo_print_cad_to_plate", coupon_args(&dir, "q.gcode.3mf")))
+            .contains("invalid slicer preset"),
+        "{} must fail closed",
+        junk.display()
+    );
+    assert_eq!(
+        slicer.recorded()?.len(),
+        1,
+        "the bad preset never reached the slicer"
+    );
     Ok(())
 }
 

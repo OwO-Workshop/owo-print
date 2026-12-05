@@ -25,13 +25,12 @@ pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Printable volume `[x, y, z]` in millimeters for a model; `None` when unknown (fit fails closed).
 ///
-/// H2C/H2D use the smaller dual-nozzle figure so a part fits whichever nozzle prints it.
-/// shortcut: fixed per-model table, unverified on H2C hardware; read the machine preset's
-/// `printable_area`/`printable_height` once H2C presets ship.
+/// H2C/H2D use the region both nozzles reach (the left nozzle tops out at 320 mm). This is
+/// the fallback when no machine preset is given; a machine preset's printable volume wins.
 #[must_use]
 pub fn build_volume_mm(model: &PrinterModel) -> Option<[f64; 3]> {
     match model {
-        PrinterModel::H2C | PrinterModel::H2D => Some([300.0, 320.0, 325.0]),
+        PrinterModel::H2C | PrinterModel::H2D => Some([300.0, 320.0, 320.0]),
         PrinterModel::X1C
         | PrinterModel::X1E
         | PrinterModel::P1S

@@ -530,6 +530,20 @@ fn slice_output_is_confined_to_the_private_slices_dir_and_never_overwrites() -> 
     let inside = service.slices_dir.join("two.gcode.3mf");
     ok_json(&service.call("owo_print_slice_model", args(&inside.to_string_lossy())))?;
 
+    let hook = write_file(
+        &dir.path().join("presets/hook.json"),
+        br#"{"type":"process","name":"x","post_process":["/bin/sh"]}"#,
+    )?;
+    let mut hooked = args("hook.gcode.3mf");
+    hooked["settings_files"] = json!([hook]);
+    let refused = service.call("owo_print_slice_model", hooked);
+    assert!(err_text(&refused).contains("post_process"));
+    assert_eq!(
+        slicer.recorded()?.len(),
+        2,
+        "a scripted preset never reached the slicer"
+    );
+
     let zshrc = write_file(&dir.path().join(".zshrc"), b"export PATH=keep")?;
     fs::write(service.slices_dir.join("taken.gcode.3mf"), b"old")?;
     let elsewhere = dir.path().join("elsewhere.gcode.3mf");
