@@ -48,6 +48,8 @@ pub const JPEG_EOI: [u8; 2] = [0xFF, 0xD9];
 pub const MIN_JPEG_BYTES: usize = 4;
 
 /// Zeroizing 80-byte Bambu `:6000` camera authentication packet.
+///
+/// Holds the Access Code in clear, so its bytes are wiped on drop and `Debug` redacts them.
 #[derive(Clone)]
 pub struct LegacyAuthPacket([u8; LEGACY_AUTH_PACKET_LEN]);
 
@@ -85,8 +87,11 @@ impl LegacyAuthPacket {
 /// Parsed 16-byte little-endian `:6000` camera frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LegacyFrameHeader {
+    /// JPEG payload length in bytes, already bounded to `MIN_JPEG_BYTES..=max_frame_bytes`.
     pub payload_len: u32,
+    /// Bytes `4..8`, kept verbatim; their meaning is undocumented by Bambu.
     pub flags: u32,
+    /// Bytes `8..16`, kept verbatim; their meaning is undocumented by Bambu.
     pub reserved: [u8; 8],
 }
 
@@ -96,6 +101,9 @@ pub struct LegacyFrameHeader {
 /// - `0x08..0x10`: `0x00000000`, `0x00000000`
 /// - `0x10..0x30`: `username` right-padded with `0x00` to 32 bytes
 /// - `0x30..0x50`: `access_code` right-padded with `0x00` to 32 bytes.
+///
+/// Fails with `ProtocolError` for a username, or `InvalidAccessCode` for an Access Code, that is
+/// empty, longer than 32 bytes or contains NUL.
 pub fn build_legacy_auth_packet(
     username: &str,
     access_code: &AccessCode,
@@ -126,6 +134,9 @@ pub fn build_legacy_auth_packet(
 }
 
 /// Validates a 16-byte `:6000` frame header before any payload buffer allocation.
+///
+/// Fails with `ProtocolError` when the payload length is below `MIN_JPEG_BYTES` or above
+/// `max_frame_bytes`.
 pub fn parse_legacy_frame_header(
     header: &[u8; LEGACY_FRAME_HEADER_LEN],
     max_frame_bytes: usize,
@@ -157,6 +168,8 @@ pub fn parse_legacy_frame_header(
 }
 
 /// Validates that `bytes` begins with JPEG SOI (`0xFF 0xD8`) and ends with JPEG EOI (`0xFF 0xD9`).
+///
+/// Fails with `ProtocolError` when shorter than `MIN_JPEG_BYTES` or either marker is missing.
 pub fn validate_jpeg_frame(bytes: &[u8]) -> Result<(), PrintError> {
     if bytes.len() < MIN_JPEG_BYTES {
         return Err(PrintError::ProtocolError(format!(
@@ -223,6 +236,11 @@ pub async fn read_legacy_frame<R: AsyncRead + Unpin>(
 
 /// Connects to `<lan_ip>:6000` over pinned TLS, transmits the 80-byte auth packet, and spawns
 /// a bounded reader task emitting validated JPEG `CameraFrame`s.
+///
+/// The Access Code and auth packet are dropped as soon as the packet is written. The task sends
+/// at most one error, then ends and closes TLS on EOF, on that error, or when the receiver drops.
+/// Fails with `ProtocolError` on connect, handshake or auth-write timeout or failure, or
+/// `TlsPinMismatch` on a pin mismatch.
 pub(crate) async fn start_legacy_6000_stream(
     config: &BambuCameraConfig,
     access_code: AccessCode,

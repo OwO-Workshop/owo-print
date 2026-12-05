@@ -29,18 +29,26 @@ const ZIP_CD_HEADER_LEN: usize = 46;
 /// Fixed size of a ZIP local file header before variable fields.
 const ZIP_LOCAL_HEADER_LEN: usize = 30;
 
-/// EOCD field byte offsets per APPNOTE.TXT §4.3.16.
+/// EOCD offset of "number of this disk" (u16), per APPNOTE.TXT §4.3.16.
 const EOCD_OFF_DISK_NUM: usize = 4;
+/// EOCD offset of "disk where the central directory starts" (u16), per APPNOTE.TXT §4.3.16.
 const EOCD_OFF_CD_DISK: usize = 6;
+/// EOCD offset of "total central directory entries" (u16), per APPNOTE.TXT §4.3.16.
 const EOCD_OFF_TOTAL_ENTRIES: usize = 10;
+/// EOCD offset of "central directory size" (u32), per APPNOTE.TXT §4.3.16.
 const EOCD_OFF_CD_SIZE: usize = 12;
+/// EOCD offset of "central directory start offset" (u32), per APPNOTE.TXT §4.3.16.
 const EOCD_OFF_CD_OFFSET: usize = 16;
+/// EOCD offset of "archive comment length" (u16), per APPNOTE.TXT §4.3.16.
 const EOCD_OFF_COMMENT_LEN: usize = 20;
 
-/// Central directory header field byte offsets per APPNOTE.TXT §4.3.12.
+/// Central directory header offset of "file name length" (u16), per APPNOTE.TXT §4.3.12.
 const CD_OFF_NAME_LEN: usize = 28;
+/// Central directory header offset of "extra field length" (u16), per APPNOTE.TXT §4.3.12.
 const CD_OFF_EXTRA_LEN: usize = 30;
+/// Central directory header offset of "file comment length" (u16), per APPNOTE.TXT §4.3.12.
 const CD_OFF_COMMENT_LEN: usize = 32;
+/// Central directory header offset of "local header offset" (u32), per APPNOTE.TXT §4.3.12.
 const CD_OFF_LOCAL_HEADER_OFFSET: usize = 42;
 
 /// Local file header field byte offset for filename length per APPNOTE.TXT §4.3.7.
@@ -252,12 +260,23 @@ pub(crate) fn open_and_validate_3mf_file(
     Ok((file, meta))
 }
 
+/// Central directory position read from a single-disk, non-ZIP64 EOCD record.
 struct CentralDirectoryLocator {
+    /// Total entry count from the EOCD (not yet range-checked).
     entry_count: u64,
+    /// Central directory length in bytes (not yet bounds-checked against the file).
     central_dir_size: u64,
+    /// Absolute byte offset of the central directory's first header.
     central_dir_offset: u64,
 }
 
+/// Structurally validates a `.gcode.3mf` ZIP and confirms it holds `Metadata/plate_<n>.gcode`.
+///
+/// Reads only the headers: the leading local-header magic, the EOCD, the central directory
+/// (capped at `MAX_ZIP_ENTRIES` and `MAX_ZIP_CENTRAL_DIR_BYTES`), and the matched entry's
+/// local header. Moves `reader`'s cursor. Fails with `ProtocolError` on `plate_index == 0`, a
+/// too-small or non-ZIP file, ZIP64 or multi-disk archives, out-of-range offsets, a missing
+/// plate entry, or a local header whose name disagrees with the central directory.
 fn validate_3mf_reader<R: Read + Seek>(
     reader: &mut R,
     file_size: u64,
@@ -341,6 +360,13 @@ fn validate_3mf_reader<R: Read + Seek>(
     })
 }
 
+/// Finds the EOCD in the last `MAX_EOCD_SEARCH_BYTES` and reads the central directory's
+/// position from it.
+///
+/// Scans backwards and accepts the last signature whose comment length ends exactly at end
+/// of file.
+/// Fails with `ProtocolError` when no such record exists, on any ZIP64 sentinel, or on a
+/// multi-disk archive.
 fn locate_central_directory<R: Read + Seek>(
     reader: &mut R,
     file_size: u64,
@@ -417,6 +443,12 @@ fn locate_central_directory<R: Read + Seek>(
     })
 }
 
+/// Walks `entry_count` central directory headers and returns the local-header offset of the
+/// first entry named `target_entry`, or `None` if absent.
+///
+/// Every entry, matched or not, must have a valid signature, fit inside `central_dir_bytes`,
+/// carry no ZIP64 offset sentinel, and point its local header inside `file_size`; otherwise
+/// fails with `ProtocolError`.
 fn find_central_directory_entry(
     central_dir_bytes: &[u8],
     entry_count: u64,
@@ -483,6 +515,11 @@ fn find_central_directory_entry(
     Ok(matched_offset)
 }
 
+/// Confirms the local file header at `local_offset` has a valid signature and the same name as
+/// its central directory entry, defeating ZIP parser-differential tricks.
+///
+/// Moves `reader`'s cursor. Fails with `ProtocolError` on a bad signature, a name running past
+/// `file_size`, or a name that differs from `expected_name`.
 fn verify_local_entry_header<R: Read + Seek>(
     reader: &mut R,
     local_offset: u64,
@@ -526,11 +563,13 @@ fn verify_local_entry_header<R: Read + Seek>(
     Ok(())
 }
 
+/// `usize` addition that fails with `ProtocolError` on overflow instead of wrapping.
 fn checked_add(lhs: usize, rhs: usize) -> Result<usize, PrintError> {
     lhs.checked_add(rhs)
         .ok_or_else(|| PrintError::ProtocolError("ZIP offset arithmetic overflow".to_owned()))
 }
 
+/// Reads a little-endian `u16` at `offset`; fails with `ProtocolError` if `buf` is too short.
 fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, PrintError> {
     let end = checked_add(offset, 2)?;
     let slice = buf
@@ -539,6 +578,7 @@ fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, PrintError> {
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
+/// Reads a little-endian `u32` at `offset`; fails with `ProtocolError` if `buf` is too short.
 fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, PrintError> {
     let end = checked_add(offset, 4)?;
     let slice = buf

@@ -79,27 +79,38 @@ const DECODER_STDOUT_CHUNK_BYTES: usize = 16 * 1024;
 /// Default `ffmpeg` binary name looked up in `PATH` under `RtspsDecoderMode::AutoVideoToolbox`.
 const DEFAULT_FFMPEG_BIN: &str = "ffmpeg";
 
-/// JPEG marker byte constants used by `JpegStreamExtractor`.
+/// JPEG marker prefix byte (`0xFF`) that starts every marker in a JPEG stream.
 const JPEG_MARKER_PREFIX: u8 = 0xFF;
+/// Second byte of the Start-of-Image marker (`FF D8`).
 const JPEG_MARKER_SOI_LO: u8 = 0xD8;
+/// Second byte of the End-of-Image marker (`FF D9`).
 const JPEG_MARKER_EOI_LO: u8 = 0xD9;
+/// Second byte of the Start-of-Scan marker (`FF DA`), after which entropy-coded data begins.
 const JPEG_MARKER_SOS_LO: u8 = 0xDA;
+/// Second byte of the first restart marker (`FF D0`), which carries no length field.
 const JPEG_MARKER_RST0_LO: u8 = 0xD0;
+/// Second byte of the last restart marker (`FF D7`), which carries no length field.
 const JPEG_MARKER_RST7_LO: u8 = 0xD7;
+/// Second byte of the standalone TEM marker (`FF 01`), which carries no length field.
 const JPEG_MARKER_TEM_LO: u8 = 0x01;
 
 /// Video codec announced in the RTSPS `DESCRIBE` SDP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RtspsVideoCodec {
+    /// H.264 / AVC, depacketized per RFC 6184; the default when the SDP names no codec.
     H264,
+    /// H.265 / HEVC, depacketized per RFC 7798.
     Hevc,
 }
 
 /// Parsed video track metadata extracted from an RTSPS `DESCRIBE` SDP document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtspsSdpInfo {
+    /// Absolute `rtsps://` track URI for `SETUP`, pinned to the base URL's authority.
     pub control_uri: String,
+    /// Video codec from the track's `a=rtpmap`.
     pub codec: RtspsVideoCodec,
+    /// Decoded parameter-set NAL units (VPS/SPS/PPS) from `a=fmtp`, in SDP order.
     pub sprop_nalus: Vec<Vec<u8>>,
 }
 
@@ -137,6 +148,10 @@ pub fn build_ffmpeg_videotoolbox_args(codec: RtspsVideoCodec) -> Vec<&'static st
 
 /// Parses an RTSP `DESCRIBE` SDP payload for the video track control URI, codec, and H.264/HEVC
 /// parameter-set NAL units (`sprop-parameter-sets`, `sprop-vps`, `sprop-sps`, `sprop-pps`).
+///
+/// Only lines inside `m=video` sections count. Fails with `ProtocolError` when there is no video
+/// section, a parameter set is not valid base64 or `base_url` is not `rtsps://`, and with
+/// `NonLanAddressRejected` when `a=control` points away from `base_url`'s authority.
 pub fn parse_sdp_video_track(sdp: &str, base_url: &str) -> Result<RtspsSdpInfo, PrintError> {
     let mut in_video_section = false;
     let mut saw_video_section = false;
@@ -210,6 +225,12 @@ pub fn parse_sdp_video_track(sdp: &str, base_url: &str) -> Result<RtspsSdpInfo, 
     })
 }
 
+/// Resolves the SDP `a=control` value against `base_url` into an absolute `rtsps://` URI.
+///
+/// `None` returns `base_url`. Absolute `rtsp`/`rtsps` values must name the base authority, or
+/// its bare host when the base uses `:322`, and are rewritten onto the base authority. Relative
+/// values are joined to the base. Fails with `ProtocolError` on whitespace or control bytes, and
+/// `NonLanAddressRejected` on any other scheme, `@` userinfo or a foreign authority.
 fn resolve_sdp_control_uri(
     track_control: Option<&str>,
     base_url: &str,
@@ -273,6 +294,9 @@ fn resolve_sdp_control_uri(
     }
 }
 
+/// Splits an `rtsps://host[:port]/...` URL into its `host[:port]` authority and bare host.
+///
+/// Fails with `ProtocolError` when the scheme is not `rtsps://` or the authority is empty.
 fn parse_base_rtsp_authority(base_url: &str) -> Result<(&str, &str), PrintError> {
     let rest = base_url.strip_prefix("rtsps://").ok_or_else(|| {
         PrintError::ProtocolError("RTSPS base_url must start with 'rtsps://'".to_owned())
@@ -289,12 +313,20 @@ fn parse_base_rtsp_authority(base_url: &str) -> Result<(&str, &str), PrintError>
     Ok((authority, host_only))
 }
 
+/// Fields of an RFC 3550 RTP packet the depacketizers need, borrowing the payload.
 struct ParsedRtpPacket<'a> {
+    /// Marker bit, set on the last packet of an access unit.
     marker: bool,
+    /// RTP timestamp; a change starts a new access unit.
     timestamp: u32,
+    /// Payload after the CSRC list and header extension, with padding stripped.
     payload: &'a [u8],
 }
 
+/// Parses an RFC 3550 RTP packet header and slices out its payload.
+///
+/// Fails with `ProtocolError` when the packet is shorter than its header, CSRC list, extension or
+/// padding claims, or its version is not 2.
 fn parse_rtp_packet(rtp_packet: &[u8]) -> Result<ParsedRtpPacket<'_>, PrintError> {
     if rtp_packet.len() < RTP_MIN_HEADER_LEN {
         return Err(PrintError::ProtocolError(format!(
@@ -375,11 +407,17 @@ fn parse_rtp_packet(rtp_packet: &[u8]) -> Result<ParsedRtpPacket<'_>, PrintError
 /// Pure RFC 6184 H.264 RTP depacketizer assembling bounded Annex-B access units.
 #[derive(Debug)]
 pub struct H264RtpDepacketizer {
+    /// Upper bound on one access unit and on one reassembled FU-A NAL.
     max_frame_bytes: usize,
+    /// SDP parameter sets still to prepend; emptied by the first appended NAL.
     pending_sprop_nalus: Vec<Vec<u8>>,
+    /// RTP timestamp of the access unit being assembled.
     current_timestamp: Option<u32>,
+    /// Annex-B bytes of the access unit being assembled.
     access_unit: Vec<u8>,
+    /// FU-A NAL being reassembled, starting with its rebuilt NAL header.
     fragment_buffer: Vec<u8>,
+    /// Whether an FU-A start was seen and its end is still pending.
     in_fragment: bool,
 }
 
@@ -399,6 +437,12 @@ impl H264RtpDepacketizer {
     }
 
     /// Consumes one raw RTP packet and returns zero, one, or two completed Annex-B access units.
+    ///
+    /// A timestamp change flushes the pending unit and drops any unfinished FU-A; the marker bit
+    /// flushes the current one. Unknown NAL types are ignored, and FU-A middles or ends with no
+    /// start are dropped. Fails with `ProtocolError` on a malformed RTP header, a truncated
+    /// STAP-A or FU-A, an FU-A with both S and E set, or a unit over `max_frame_bytes`; an
+    /// oversize clears the unit being built.
     pub fn push_rtp_packet(&mut self, rtp_packet: &[u8]) -> Result<Vec<Vec<u8>>, PrintError> {
         let parsed = parse_rtp_packet(rtp_packet)?;
         if parsed.payload.is_empty() {
@@ -409,7 +453,7 @@ impl H264RtpDepacketizer {
         if let Some(prev_ts) = self.current_timestamp
             && prev_ts != parsed.timestamp
         {
-            // Always discard incomplete FU-A state across timestamp boundaries.
+            // A fragment whose end packet was lost must not glue onto the next access unit.
             self.in_fragment = false;
             self.fragment_buffer.clear();
             if !self.access_unit.is_empty() {
@@ -521,6 +565,9 @@ impl H264RtpDepacketizer {
         Ok(completed)
     }
 
+    /// Appends `nal` to the access unit, first flushing any pending SDP parameter sets.
+    ///
+    /// Fails with `push_bounded_nal`'s error.
     fn append_annex_b_nal(&mut self, nal: &[u8]) -> Result<(), PrintError> {
         if !self.pending_sprop_nalus.is_empty() {
             let sprops = std::mem::take(&mut self.pending_sprop_nalus);
@@ -531,6 +578,9 @@ impl H264RtpDepacketizer {
         self.push_bounded_nal(nal)
     }
 
+    /// Appends one Annex-B start code plus `nal` to the access unit.
+    ///
+    /// Fails with `ProtocolError` and clears the unit when it would exceed `max_frame_bytes`.
     fn push_bounded_nal(&mut self, nal: &[u8]) -> Result<(), PrintError> {
         let added = ANNEX_B_START_CODE
             .len()
@@ -555,11 +605,17 @@ impl H264RtpDepacketizer {
 /// Pure RFC 7798 HEVC/H.265 RTP depacketizer assembling bounded Annex-B access units.
 #[derive(Debug)]
 pub struct HevcRtpDepacketizer {
+    /// Upper bound on one access unit and on one reassembled FU NAL.
     max_frame_bytes: usize,
+    /// SDP parameter sets still to prepend; emptied by the first appended NAL.
     pending_sprop_nalus: Vec<Vec<u8>>,
+    /// RTP timestamp of the access unit being assembled.
     current_timestamp: Option<u32>,
+    /// Annex-B bytes of the access unit being assembled.
     access_unit: Vec<u8>,
+    /// FU NAL being reassembled, starting with its rebuilt 2-byte NAL header.
     fragment_buffer: Vec<u8>,
+    /// Whether an FU start was seen and its end is still pending.
     in_fragment: bool,
 }
 
@@ -578,6 +634,12 @@ impl HevcRtpDepacketizer {
     }
 
     /// Consumes one raw HEVC RTP packet and returns zero, one, or two completed Annex-B units.
+    ///
+    /// Payloads shorter than the 2-byte NAL header are ignored. A timestamp change flushes the
+    /// pending unit and drops any unfinished FU; the marker bit flushes the current one. PACI and
+    /// other unknown types are ignored, and FU middles or ends with no start are dropped. Fails
+    /// with `ProtocolError` on a malformed RTP header, a truncated AP or FU, an FU with both S and
+    /// E set, or a unit over `max_frame_bytes`.
     pub fn push_rtp_packet(&mut self, rtp_packet: &[u8]) -> Result<Vec<Vec<u8>>, PrintError> {
         let parsed = parse_rtp_packet(rtp_packet)?;
         if parsed.payload.len() < 2 {
@@ -703,6 +765,9 @@ impl HevcRtpDepacketizer {
         Ok(completed)
     }
 
+    /// Appends `nal` to the access unit, first flushing any pending SDP parameter sets.
+    ///
+    /// Fails with `push_bounded_nal`'s error.
     fn append_annex_b_nal(&mut self, nal: &[u8]) -> Result<(), PrintError> {
         if !self.pending_sprop_nalus.is_empty() {
             let sprops = std::mem::take(&mut self.pending_sprop_nalus);
@@ -713,6 +778,9 @@ impl HevcRtpDepacketizer {
         self.push_bounded_nal(nal)
     }
 
+    /// Appends one Annex-B start code plus `nal` to the access unit.
+    ///
+    /// Fails with `ProtocolError` and clears the unit when it would exceed `max_frame_bytes`.
     fn push_bounded_nal(&mut self, nal: &[u8]) -> Result<(), PrintError> {
         let added = ANNEX_B_START_CODE
             .len()
@@ -734,14 +802,25 @@ impl HevcRtpDepacketizer {
     }
 }
 
+/// Position of `JpegStreamExtractor` inside the JPEG byte stream.
+///
+/// `is_sos` marks a Start-of-Scan segment, after which entropy-coded data follows instead of
+/// another header marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JpegScanState {
+    /// Discarding bytes until `FF D8`; `prev_ff` is whether the last byte was `0xFF`.
     SeekingSoi { prev_ff: bool },
+    /// In the header section, expecting the `0xFF` that starts the next marker.
     HeadersExpectPrefix,
+    /// Just read a header `0xFF`; the next byte names the marker.
     HeadersMarkerType,
+    /// Expecting the high byte of a segment length.
     SegmentLenHi { is_sos: bool },
+    /// Expecting the low byte of a segment length whose high byte is `hi`.
     SegmentLenLo { hi: u8, is_sos: bool },
+    /// Copying a segment body with `remaining` bytes left.
     SegmentBody { remaining: usize, is_sos: bool },
+    /// Copying entropy-coded data, watching for an unstuffed marker after `0xFF`.
     EntropyScan { prev_ff: bool },
 }
 
@@ -749,8 +828,11 @@ enum JpegScanState {
 /// `DQT`, `DHT`, `COM`, `SOF`, `SOS`) before scanning entropy-coded data for unstuffed `0xFF 0xD9`.
 #[derive(Debug)]
 pub struct JpegStreamExtractor {
+    /// Upper bound on one buffered frame.
     max_frame_bytes: usize,
+    /// Where the scanner is in the current frame.
     state: JpegScanState,
+    /// Bytes of the frame being assembled, starting at its SOI.
     buffer: Vec<u8>,
 }
 
@@ -766,6 +848,10 @@ impl JpegStreamExtractor {
     }
 
     /// Feeds raw bytes from an MJPEG pipe and returns all completed JPEG frames.
+    ///
+    /// Bytes before an SOI are discarded, and a partial frame carries over to the next call.
+    /// Fails with `ProtocolError` and resets on a segment length below 2 or a frame over
+    /// `max_frame_bytes`; frames completed earlier in the same chunk are lost with the error.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>, PrintError> {
         let mut frames = Vec::new();
         for &byte in chunk {
@@ -776,6 +862,9 @@ impl JpegStreamExtractor {
         Ok(frames)
     }
 
+    /// Advances the scanner by one byte, returning the frame it completes, if any.
+    ///
+    /// Fails with `append_bounded_byte`'s error, or `ProtocolError` on a segment length below 2.
     fn push_byte(&mut self, byte: u8) -> Result<Option<Vec<u8>>, PrintError> {
         match self.state {
             JpegScanState::SeekingSoi { prev_ff } => {
@@ -900,6 +989,9 @@ impl JpegStreamExtractor {
         }
     }
 
+    /// Appends `byte` to the frame buffer.
+    ///
+    /// Fails with `ProtocolError` and resets when the buffer already holds `max_frame_bytes`.
     fn append_bounded_byte(&mut self, byte: u8) -> Result<(), PrintError> {
         if self.buffer.len() >= self.max_frame_bytes {
             self.reset();
@@ -912,18 +1004,23 @@ impl JpegStreamExtractor {
         Ok(())
     }
 
+    /// Drops the partial frame and goes back to seeking an SOI.
     fn reset(&mut self) {
         self.buffer.clear();
         self.state = JpegScanState::SeekingSoi { prev_ff: false };
     }
 }
 
+/// RTP depacketizer for whichever codec the SDP announced.
 enum VideoDepacketizer {
+    /// RFC 6184 H.264 depacketizer.
     H264(H264RtpDepacketizer),
+    /// RFC 7798 HEVC depacketizer.
     Hevc(HevcRtpDepacketizer),
 }
 
 impl VideoDepacketizer {
+    /// Builds the depacketizer for `codec`, prepending `sprop_nalus` to its first access unit.
     fn new(codec: RtspsVideoCodec, max_frame_bytes: usize, sprop_nalus: Vec<Vec<u8>>) -> Self {
         match codec {
             RtspsVideoCodec::H264 => {
@@ -935,6 +1032,7 @@ impl VideoDepacketizer {
         }
     }
 
+    /// Forwards one RTP packet to the codec's depacketizer and returns its completed units.
     fn push_rtp_packet(&mut self, rtp_packet: &[u8]) -> Result<Vec<Vec<u8>>, PrintError> {
         match self {
             Self::H264(inner) => inner.push_rtp_packet(rtp_packet),
@@ -945,6 +1043,13 @@ impl VideoDepacketizer {
 
 /// Connects to `<lan_ip>:322` over pinned TLS, performs RFC 2326 RTSP negotiation with zeroized
 /// Basic auth headers, and streams decoded JPEG (VideoToolbox) or raw H.264 Annex-B `CameraFrame`s.
+///
+/// The Access Code and auth header are dropped once the handshake ends. Packets on channels other
+/// than the negotiated RTP channel are skipped. The task sends at most one error, then ends on EOF,
+/// that error, a dead decoder, or a dropped receiver, killing the decoder and closing TLS. Fails
+/// with `LanLiveviewDisabled` when the port refuses, `TlsPinMismatch` on a pin mismatch, and
+/// `ProtocolError` on any other connect, handshake or RTSP failure, a decoder spawn failure, or
+/// an HEVC stream with no decoder.
 pub(crate) async fn start_rtsps_stream(
     config: &BambuCameraConfig,
     access_code: AccessCode,
@@ -987,7 +1092,7 @@ pub(crate) async fn start_rtsps_stream(
 
     let mut reader = BufReader::new(tls);
 
-    // Credentials live strictly in the zeroized Basic Authorization header, NEVER in the URL.
+    // Credentials live only in the zeroized Basic Authorization header, never in the URL.
     let stream_url = format!(
         "rtsps://{}:{}{RTSPS_STREAM_PATH}",
         config.addr.ip(),
@@ -1074,7 +1179,7 @@ pub(crate) async fn start_rtsps_stream(
             }
         }
 
-        // Explicitly drop decoder first so `Child` is killed immediately on stream drop.
+        // Kill the decoder before waiting up to CAMERA_SHUTDOWN_TIMEOUT_SECS on TLS close_notify.
         drop(decoder);
         let _ = timeout(
             Duration::from_secs(CAMERA_SHUTDOWN_TIMEOUT_SECS),
@@ -1086,6 +1191,12 @@ pub(crate) async fn start_rtsps_stream(
     Ok(rx)
 }
 
+/// Runs `OPTIONS`, `DESCRIBE`, `SETUP` and `PLAY` (CSeq 1 to 4), all carrying `auth_header`.
+///
+/// `SETUP` asks for TCP interleaving on channels 0-1. Returns the parsed SDP track and the RTP
+/// channel the server granted, defaulting to 0. Fails with `ProtocolError` on any non-200 reply,
+/// a non-UTF-8 SDP, or a missing or malformed `Session` header, and with
+/// `parse_sdp_video_track`'s errors.
 async fn perform_rtsp_handshake(
     reader: &mut BufReader<tokio_rustls::client::TlsStream<TcpStream>>,
     stream_url: &str,
@@ -1169,14 +1280,20 @@ async fn perform_rtsp_handshake(
     Ok((sdp_info, rtp_channel))
 }
 
+/// One parsed RTSP response.
 struct RtspResponse {
+    /// Numeric status code from the status line.
     status_code: u16,
+    /// Reason phrase from the status line, possibly empty.
     reason: String,
+    /// Header name/value pairs in arrival order, both trimmed.
     headers: Vec<(String, String)>,
+    /// Body of exactly `Content-Length` bytes, empty when the header is absent.
     body: Vec<u8>,
 }
 
 impl RtspResponse {
+    /// Returns the first header whose name matches `name` case-insensitively.
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -1185,6 +1302,10 @@ impl RtspResponse {
     }
 }
 
+/// Writes one RTSP request with `auth_header` and `extra_headers`, then reads its response.
+///
+/// The request buffer is zeroized after the write. Fails with `ProtocolError` on a write timeout or
+/// failure, and with `read_rtsp_response`'s errors.
 async fn send_rtsp_request(
     reader: &mut BufReader<tokio_rustls::client::TlsStream<TcpStream>>,
     method: &str,
@@ -1199,7 +1320,7 @@ async fn send_rtsp_request(
         .iter()
         .map(|(k, v)| k.len() + 2 + v.len() + 2)
         .sum();
-    // Exact capacity prevents reallocation after copying the Authorization header bytes.
+    // Exact capacity: a reallocation would leave an unzeroized copy of the Authorization header.
     let exact_len = head.len() + b"Authorization: ".len() + auth_header.len() + 2 + extra_bytes + 2;
 
     let mut req = Zeroizing::new(Vec::with_capacity(exact_len));
@@ -1229,6 +1350,11 @@ async fn send_rtsp_request(
     read_rtsp_response(reader, io_timeout).await
 }
 
+/// Reads one RTSP status line, up to `RTSP_MAX_HEADER_LINES` headers, and a bounded body.
+///
+/// Header lines without a `:` are skipped. Fails with `ProtocolError` on a bad status line, an
+/// invalid, oversized or conflicting `Content-Length`, too many headers, or a read timeout,
+/// over-long line or early close.
 async fn read_rtsp_response<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     io_timeout: Duration,
@@ -1316,6 +1442,7 @@ async fn read_rtsp_response<R: AsyncRead + Unpin>(
     })
 }
 
+/// Fails with `ProtocolError` naming `method`, status and reason unless the status is `200`.
 fn expect_rtsp_ok(resp: &RtspResponse, method: &str) -> Result<(), PrintError> {
     if resp.status_code == RTSP_STATUS_OK {
         return Ok(());
@@ -1326,6 +1453,7 @@ fn expect_rtsp_ok(resp: &RtspResponse, method: &str) -> Result<(), PrintError> {
     )))
 }
 
+/// Returns the first channel of a `Transport` header's `interleaved=a-b` range, if it parses.
 fn parse_interleaved_rtp_channel(transport: &str) -> Option<u8> {
     for part in transport.split(';') {
         if let Some(range) = part.trim().strip_prefix("interleaved=") {
@@ -1336,6 +1464,11 @@ fn parse_interleaved_rtp_channel(transport: &str) -> Option<u8> {
     None
 }
 
+/// Reads the next `$`-framed interleaved packet as `(channel, payload)`.
+///
+/// Text lines between packets, such as stray RTSP replies, are skipped up to
+/// `RTSP_MAX_SKIPPED_TEXT_LINES`. Returns `Ok(None)` on EOF. Fails with `ProtocolError` on a read
+/// error, a truncated frame, or too many skipped lines.
 async fn read_interleaved_packet<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<Option<(u8, Vec<u8>)>, PrintError> {
@@ -1384,10 +1517,13 @@ async fn read_interleaved_packet<R: AsyncRead + Unpin>(
     }
 }
 
+/// Owns the decoder subprocess and kills and reaps it on drop.
 struct ChildKillGuard {
+    /// Decoder subprocess with its stdin and stdout already taken.
     child: Child,
 }
 
+/// Kills then reaps the child; both errors are ignored because the child may already be gone.
 impl Drop for ChildKillGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -1395,12 +1531,18 @@ impl Drop for ChildKillGuard {
     }
 }
 
+/// Running decoder subprocess fed through a bounded queue; dropping it kills the subprocess.
 struct PipedVideoToolboxDecoder {
+    /// Queue drained by the stdin writer thread into the decoder's stdin.
     stdin_tx: mpsc::Sender<Vec<u8>>,
+    /// Kills the decoder when this struct drops.
     _child_guard: ChildKillGuard,
 }
 
 impl PipedVideoToolboxDecoder {
+    /// Queues one Annex-B access unit for the decoder, waiting while the queue is full.
+    ///
+    /// Fails with `ProtocolError` once the stdin writer thread has exited.
     async fn feed(&self, annex_b_frame: Vec<u8>) -> Result<(), PrintError> {
         self.stdin_tx
             .send(annex_b_frame)
@@ -1409,6 +1551,12 @@ impl PipedVideoToolboxDecoder {
     }
 }
 
+/// Spawns the decoder for `mode` with two threads: one writes queued access units to its stdin,
+/// one splits its stdout into JPEG frames and sends them on `frame_tx`.
+///
+/// Returns `None` for `RawAnnexB`, or for `AutoVideoToolbox` when `ffmpeg` is not on `PATH`. The
+/// stdout thread sends at most one error, then exits. Fails with `ProtocolError` when the spawn
+/// fails for any other reason, a pipe is missing, or a thread cannot start.
 fn spawn_videotoolbox_decoder(
     mode: &RtspsDecoderMode,
     codec: RtspsVideoCodec,
@@ -1523,6 +1671,7 @@ fn spawn_videotoolbox_decoder(
     }))
 }
 
+/// Builds `Basic base64(username:access_code)` with every intermediate buffer zeroized.
 fn build_basic_auth_header(username: &str, access_code: &AccessCode) -> Zeroizing<String> {
     let mut raw = Zeroizing::new(Vec::with_capacity(
         username.len() + 1 + access_code.expose_secret().len(),
@@ -1538,7 +1687,9 @@ fn build_basic_auth_header(username: &str, access_code: &AccessCode) -> Zeroizin
     header
 }
 
+/// Encodes `input` as padded standard base64 into a zeroizing string, since it carries credentials.
 fn base64_encode(input: &[u8]) -> Zeroizing<String> {
+    /// Standard RFC 4648 base64 alphabet.
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let cap = input.len().div_ceil(3).saturating_mul(4);
     let mut out = Zeroizing::new(String::with_capacity(cap));
@@ -1564,6 +1715,10 @@ fn base64_encode(input: &[u8]) -> Zeroizing<String> {
     out
 }
 
+/// Decodes padded standard base64 from an SDP parameter.
+///
+/// Fails with `ProtocolError` on an empty input, a length not a multiple of 4, padding before the
+/// last group, or a character outside the alphabet.
 fn base64_decode(input: &str) -> Result<Vec<u8>, PrintError> {
     let bytes = input.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
@@ -1609,6 +1764,9 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, PrintError> {
     Ok(out)
 }
 
+/// Maps one base64 alphabet character to its 6-bit value.
+///
+/// Fails with `ProtocolError` on any other byte, including `=`.
 fn decode_b64_byte(byte: u8) -> Result<u8, PrintError> {
     match byte {
         b'A'..=b'Z' => Ok(byte - b'A'),
