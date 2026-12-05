@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use md5::{Digest, Md5};
 use owo_print_slicer::{
-    ArgvBuilder, BatchAction, BedType, CliSlicerBackend, PNG_SIGNATURE, SlicePlateTarget,
-    SliceRequest, SlicerBackend, SlicerBinary, SlicerError, SlicerKind, discover_slicer_with,
-    validate_slicer_executable,
+    ArgvBuilder, BatchAction, BedType, CliSlicerBackend, DEFAULT_SLICE_TIMEOUT_SECS, PNG_SIGNATURE,
+    SlicePlateTarget, SliceRequest, SlicerBackend, SlicerBinary, SlicerError, SlicerKind,
+    discover_slicer_with, validate_slicer_executable,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -319,6 +319,8 @@ exit 0
         kind: SlicerKind::OrcaSlicer,
         path: fs::canonicalize(&mock_bin)?,
     })
+    // macOS assesses a freshly written script at first exec; under load that alone outlasts 15 s.
+    .with_probe_timeout(Duration::from_secs(DEFAULT_SLICE_TIMEOUT_SECS))
     .with_staging_root(staging_root.clone());
 
     let probe = backend.probe()?;
