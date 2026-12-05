@@ -5,8 +5,11 @@
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_print_slicer::{Build123dRunner, MAX_STDIO_CAPTURE_BYTES, SlicerError};
@@ -223,5 +226,115 @@ fn a_grandchild_holding_the_pipes_cannot_outlast_the_timeout() -> TestResult {
         .ok_or("returned before its background process closed the pipes")?;
     assert!(matches!(err, SlicerError::Timeout { .. }), "{err}");
     assert!(started.elapsed() < Duration::from_secs(15));
+    Ok(())
+}
+
+/// Records its pgid (`$$`, the interpreter) and a background grandchild's pid, then hangs
+/// in a foreground grandchild.
+const SPAWNS_GRANDCHILDREN: &str = "echo $$ > \"$3/pgid\"
+/bin/sleep 30 &
+echo $! > \"$3/grandchild\"
+/bin/sleep 30
+";
+
+fn read_pid(path: &Path) -> Result<libc::pid_t, Box<dyn std::error::Error>> {
+    Ok(fs::read_to_string(path)?.trim().parse()?)
+}
+
+/// True once `kill(target, 0)` reports ESRCH, polled for a few seconds so killed orphans
+/// have time to be reaped.
+fn gone(target: libc::pid_t) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // SAFETY: signal 0 only checks that `target` exists; nothing is delivered.
+        if unsafe { libc::kill(target, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Asserts the grandchild and its whole group are gone, killing any survivor first so a
+/// failing run leaves no stray `sleep` behind.
+fn assert_group_reaped(out: &Path) -> TestResult {
+    let pgid = read_pid(&out.join("pgid"))?;
+    let grandchild = read_pid(&out.join("grandchild"))?;
+    let (grandchild_gone, group_gone) = (gone(grandchild), gone(-pgid));
+    if !(grandchild_gone && group_gone) {
+        // SAFETY: SIGKILL to processes this test's script started; ESRCH is fine.
+        unsafe {
+            libc::kill(grandchild, libc::SIGKILL);
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    assert!(
+        grandchild_gone,
+        "grandchild {grandchild} outlived the runner"
+    );
+    assert!(group_gone, "process group {pgid} outlived the runner");
+    Ok(())
+}
+
+#[test]
+fn a_timeout_kills_the_whole_process_group() -> TestResult {
+    let ws = Workspace::new("pgroup")?;
+    let script = ws.script("spawn.py", SPAWNS_GRANDCHILDREN)?;
+    let runner = Build123dRunner::new(&ws.python())?;
+    runner.run(&ws.script("warm.py", "exit 0\n")?, &ws.out())?;
+
+    let err = runner
+        .with_timeout(Duration::from_secs(2))
+        .run(&script, &ws.out())
+        .err()
+        .ok_or("hung script succeeded")?;
+    assert!(matches!(err, SlicerError::Timeout { .. }), "{err}");
+    assert_group_reaped(&ws.out())
+}
+
+/// Set only in the copy of this test binary that the SIGINT test re-executes and signals.
+const SIGINT_CHILD_VAR: &str = "OWO_BUILD_SCRIPT_SIGINT_OUT";
+
+#[test]
+fn sigint_reaches_the_script_group_and_then_ends_the_runner() -> TestResult {
+    if let Some(out) = std::env::var_os(SIGINT_CHILD_VAR) {
+        let out = PathBuf::from(out);
+        let result = Build123dRunner::new(&out.with_file_name("python3"))?
+            .with_timeout(Duration::from_secs(60))
+            .run(&out.with_file_name("spawn.py"), &out);
+        return Err(format!("runner outlived SIGINT: {result:?}").into());
+    }
+
+    let ws = Workspace::new("sigint")?;
+    ws.script("spawn.py", SPAWNS_GRANDCHILDREN)?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args([
+        "--exact",
+        "sigint_reaches_the_script_group_and_then_ends_the_runner",
+        "--nocapture",
+    ]);
+    cmd.env(SIGINT_CHILD_VAR, ws.out());
+    let mut child = cmd.spawn()?;
+    let child_pid = libc::pid_t::try_from(child.id())?;
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ws.out().join("grandchild").exists() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err("script never started its grandchild".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: SIGINT to the test-binary copy spawned above, which is not yet reaped.
+    assert_eq!(unsafe { libc::kill(child_pid, libc::SIGINT) }, 0);
+
+    let status = child.wait()?;
+    assert_group_reaped(&ws.out())?;
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status}");
     Ok(())
 }

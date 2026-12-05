@@ -9,7 +9,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::num::NonZeroU32;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::discovery::{SlicerBinary, SlicerKind, has_control_or_nul};
 use crate::error::SlicerError;
 use crate::inspect::{InspectOptions, SlicedArchiveManifest, inspect_3mf_with_options};
+use crate::pgroup::{GroupSlot, caught_signal, install_signal_forwarding, kill_group};
 
 /// Default wall-clock timeout for a headless slice invocation (300 seconds).
 pub const DEFAULT_SLICE_TIMEOUT_SECS: u64 = 300;
@@ -601,9 +602,10 @@ impl CliSlicerBackend {
 /// in `cwd` when given; keeps the last `MAX_STDIO_CAPTURE_BYTES` of each stream and kills
 /// and reaps the child at `timeout`.
 ///
-/// Fails with `Timeout` also when a grandchild still holds the output pipes at `timeout`.
-/// shortcut: such grandchildren are not killed (no process group, so Ctrl-C still reaches
-/// the child); add `process_group(0)` + `killpg` if a real build script ever needs it.
+/// The child leads its own process group: at `timeout` the whole group is `SIGKILL`ed,
+/// also when a grandchild still holds the output pipes after the child exits (`Timeout`).
+/// A SIGINT/SIGTERM to this process is forwarded to the group; once the group is killed
+/// and reaped, the signal is re-raised so this process still ends the way it would have.
 pub(crate) fn run_bounded(
     program: &Path,
     argv: &[OsString],
@@ -629,9 +631,16 @@ pub(crate) fn run_bounded(
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
 
+    install_signal_forwarding()?;
+    // Declared before the guard so the group is killed and reaped before the slot frees.
+    let slot = GroupSlot::reserve()?;
     let mut child_guard = ChildGuard::new(cmd.spawn()?);
+    let pgid = libc::pid_t::try_from(child_guard.child_mut().id())
+        .map_err(|_| io::Error::other("child pid out of range"))?;
+    slot.set(pgid);
     let stdout_pipe = child_guard
         .child_mut()
         .stdout
@@ -665,6 +674,9 @@ pub(crate) fn run_bounded(
         match child_guard.child_mut().try_wait()? {
             Some(exit_status) => {
                 child_guard.disarm();
+                if caught_signal() {
+                    kill_group(pgid);
+                }
                 break exit_status;
             }
             None => {
@@ -680,6 +692,7 @@ pub(crate) fn run_bounded(
 
     while !(stdout_handle.is_finished() && stderr_handle.is_finished()) {
         if Instant::now() >= deadline {
+            kill_group(pgid);
             return Err(timed_out());
         }
         thread::sleep(poll_sleep);
@@ -867,10 +880,16 @@ impl ChildGuard {
         self.reaped = true;
     }
 
-    /// Sends `SIGKILL` and reaps the child if it has not already exited.
+    /// `SIGKILL`s the child's whole process group and reaps the child if it has not already
+    /// exited; the unreaped child keeps its pid, so the pgid cannot be recycled meanwhile.
     fn kill_and_reap(&mut self) {
         if !self.reaped {
-            let _ = self.child.kill();
+            match libc::pid_t::try_from(self.child.id()) {
+                Ok(pgid) => kill_group(pgid),
+                Err(_) => {
+                    let _ = self.child.kill();
+                }
+            }
             let _ = self.child.wait();
             self.reaped = true;
         }

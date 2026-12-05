@@ -4,7 +4,7 @@
 //! inspector, and `build123d` CAD-to-plate workflow with the H2C Vortek / AMS slot planner
 //! for OwO Print (`aarch64-apple-darwin`).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod backend;
@@ -13,6 +13,8 @@ pub mod discovery;
 pub mod error;
 pub mod inspect;
 pub mod model_settings;
+#[allow(unsafe_code)]
+mod pgroup;
 pub mod profiles;
 pub mod vortek;
 pub mod workflow;
