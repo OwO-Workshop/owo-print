@@ -31,7 +31,8 @@ usage: owo-print cad-to-plate --printer <id> --output <name.gcode.3mf> [<model.s
   --build-script first runs `<interpreter> -B <script.py> <out_dir>` (cwd out_dir, scrubbed
   env, 300 s cap) in a fresh private dir; models and --manifest are then relative paths
   inside that dir. <interpreter> must be a real file, not a symlink: a default venv's
-  bin/python3 is one, so make the venv with `python3 -m venv --copies`.
+  bin/python3 is one, so make the venv with `python3 -m venv --copies`. The dir lives under
+  this shell's OWO_PRINT_HOME (else HOME), which must be owo-printd's too.
 ";
 
 /// Maps `args` (after `cad-to-plate`) to the plan call, plus the start call with `--dispatch`;

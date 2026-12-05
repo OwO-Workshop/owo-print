@@ -625,12 +625,12 @@ pub(crate) fn run_bounded(
         .child_mut()
         .stdout
         .take()
-        .ok_or_else(|| io::Error::other("failed to capture slicer stdout pipe"))?;
+        .ok_or_else(|| io::Error::other("failed to capture child stdout pipe"))?;
     let stderr_pipe = child_guard
         .child_mut()
         .stderr
         .take()
-        .ok_or_else(|| io::Error::other("failed to capture slicer stderr pipe"))?;
+        .ok_or_else(|| io::Error::other("failed to capture child stderr pipe"))?;
 
     let stdout_buf = Arc::new(Mutex::new(VecDeque::new()));
     let stderr_buf = Arc::new(Mutex::new(VecDeque::new()));

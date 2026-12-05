@@ -14,8 +14,7 @@ use owo_print_core::PrinterModel;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
-    DEFAULT_SLICE_TIMEOUT_SECS, run_bounded, validate_existing_non_symlink_dir,
-    validate_existing_regular_file,
+    run_bounded, validate_existing_non_symlink_dir, validate_existing_regular_file,
 };
 use crate::discovery::{has_control_or_nul, validate_slicer_executable};
 use crate::error::{PlateError, SlicerError};
@@ -347,6 +346,9 @@ pub fn check_build_volume(
     Ok(())
 }
 
+/// Default wall-clock bound for one `build123d` script run (300 seconds).
+pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 300;
+
 /// Runs a `build123d` script on a local Python interpreter to regenerate STEP/STL exports.
 ///
 /// The interpreter must be the real executable: a symlink (a default virtualenv's
@@ -362,11 +364,11 @@ pub struct Build123dRunner {
 
 impl Build123dRunner {
     /// Validates `python` like a slicer binary (no symlink, executable, not world-writable,
-    /// parent not world-writable); the timeout starts at `DEFAULT_SLICE_TIMEOUT_SECS`.
+    /// parent not world-writable); the timeout starts at `DEFAULT_BUILD_TIMEOUT_SECS`.
     pub fn new(python: &Path) -> Result<Self, SlicerError> {
         Ok(Self {
             python: validate_slicer_executable(python)?,
-            timeout: Duration::from_secs(DEFAULT_SLICE_TIMEOUT_SECS),
+            timeout: Duration::from_secs(DEFAULT_BUILD_TIMEOUT_SECS),
         })
     }
 
