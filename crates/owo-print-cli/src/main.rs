@@ -8,8 +8,10 @@ use owo_print_cli::mcp::McpBridge;
 use owo_print_cli::paths::Paths;
 use owo_print_core::{LanIpValidator, PrinterId};
 
+/// Crate version, printed by `--version`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Usage text for `--help` and a bare `owo-print`.
 const HELP_TEXT: &str = "\
 owo-print — 100% local, LAN-only 3D printer CLI for Apple Silicon Macs (The OwO Line)
 
@@ -26,12 +28,18 @@ COMMANDS:
   mcp                        Serve owo_print_* MCP over stdio (bridges to owo-printd)
 ";
 
+/// Result of a one-shot subcommand, kept as text so tests can assert on it without a process.
 #[derive(Debug, PartialEq, Eq)]
 enum CommandOutput {
+    /// Text for stdout; exit 0.
     Ok(String),
+    /// Text for stderr; exit 1.
     Err(String),
 }
 
+/// Parses argv (program name first) and runs a one-shot subcommand.
+///
+/// `mcp` is not handled here: `main` routes it to `run_mcp` before this runs.
 fn run_args<I, S>(args: I) -> CommandOutput
 where
     I: IntoIterator<Item = S>,
@@ -60,6 +68,9 @@ where
     }
 }
 
+/// Serves the `owo_print_*` MCP stdio bridge until stdin closes.
+///
+/// Prints the error and exits non-zero if paths cannot resolve or the bridge fails.
 fn run_mcp() -> ExitCode {
     let served = Paths::from_env()
         .map_err(|err| err.to_string())

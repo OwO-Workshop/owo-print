@@ -19,7 +19,9 @@ pub const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(360);
 /// Counts live connections against a fixed cap.
 #[derive(Debug, Clone)]
 pub struct ConnectionGate {
+    /// Live connection count, shared with every outstanding `ConnectionPermit`.
     active: Arc<AtomicUsize>,
+    /// Cap on `active`; `try_enter` refuses at this count.
     max: usize,
 }
 
@@ -34,6 +36,7 @@ impl Drop for ConnectionPermit {
 }
 
 impl ConnectionGate {
+    /// Gate with no live connections that admits at most `max` at once.
     #[must_use]
     pub fn new(max: usize) -> Self {
         Self {

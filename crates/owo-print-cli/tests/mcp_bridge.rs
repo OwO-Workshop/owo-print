@@ -24,8 +24,10 @@ use owo_print_cli::paths::{DEFAULT_SOCKET_DISPLAY, Paths};
 use owo_print_cli::service::PrintService;
 use serde_json::{Value, json};
 
+/// Distinctive token planted in arguments; finding it in the audit log means a leak.
 const SENTINEL: &str = "Zq9Sentl";
 
+/// Writes `body` as the MCP policy file with permission bits `mode`.
 fn write_policy(paths: &Paths, body: &str, mode: u32) -> TestResult {
     let path = paths.mcp_policy();
     fs::create_dir_all(path.parent().ok_or("no parent")?)?;
@@ -34,12 +36,14 @@ fn write_policy(paths: &Paths, body: &str, mode: u32) -> TestResult {
     Ok(())
 }
 
+/// Minimal valid policy: `default_action = "off"` and `[services.print] mode = print_mode`.
 fn policy(print_mode: &str) -> String {
     format!(
         "schema_version = 1\ndefault_action = \"off\"\n\n[services.print]\nmode = \"{print_mode}\"\n"
     )
 }
 
+/// Bridge on `paths` with a 5 s daemon call timeout.
 fn bridge(paths: &Paths) -> McpBridge {
     let mut bridge = McpBridge::new(paths);
     bridge.call_timeout = Duration::from_secs(5);
@@ -57,6 +61,7 @@ fn run(bridge: &McpBridge, requests: &[Value]) -> Result<Vec<Value>, Box<dyn std
         .collect()
 }
 
+/// Number of tools `tools/list` advertises under the current policy.
 fn tool_count(bridge: &McpBridge) -> Result<usize, Box<dyn std::error::Error>> {
     let replies = run(
         bridge,
@@ -69,6 +74,7 @@ fn tool_count(bridge: &McpBridge) -> Result<usize, Box<dyn std::error::Error>> {
         .len())
 }
 
+/// Effective print tier `parse_policy` resolves from `raw`.
 fn parse_print_tier(raw: &str) -> Result<PolicyTier, String> {
     parse_policy(raw).map(|p| p.tier)
 }
@@ -337,6 +343,7 @@ fn descriptor_is_0600_in_0700_dir_and_matches_service_descriptor_shape() -> Test
     Ok(())
 }
 
+/// One `ping` JSON-RPC request with `id`, without the trailing newline.
 fn ping_request(id: u64) -> String {
     format!(
         "{}",
@@ -367,6 +374,7 @@ fn oversized_stdin_line_is_discarded_whole_before_resuming() -> TestResult {
     Ok(())
 }
 
+/// Reader whose every read fails, standing in for a closed stdin.
 struct FailingReader;
 
 impl std::io::Read for FailingReader {
@@ -389,6 +397,7 @@ fn stdin_io_error_ends_the_loop_instead_of_spinning() -> TestResult {
     Ok(())
 }
 
+/// `tools/call` for `owo_print_pause_print`, a physical tool a read-only policy denies.
 fn denied_call() -> Value {
     json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "owo_print_pause_print", "arguments": {} } })

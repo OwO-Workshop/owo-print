@@ -38,6 +38,9 @@ pub fn read_frame_bytes<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, I
 }
 
 /// Reads and deserializes one bounded NDJSON frame.
+///
+/// Returns `Ok(None)` on clean EOF. Fails with `Protocol` on an empty line and `Json` on
+/// malformed JSON.
 pub fn read_frame<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> Result<Option<T>, IpcError> {
     let Some(bytes) = read_frame_bytes(reader)? else {
         return Ok(None);
@@ -49,7 +52,10 @@ pub fn read_frame<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> Result<Opt
     Ok(Some(val))
 }
 
-/// Serializes `value` as a single bounded NDJSON frame (`<= MAX_FRAME_BYTES` including `\n`) and flushes.
+/// Serializes `value` as one NDJSON frame and flushes.
+///
+/// Fails with `FrameTooLarge` before writing anything if the frame plus `\n` exceeds
+/// `MAX_FRAME_BYTES`.
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), IpcError> {
     let mut encoded = serde_json::to_vec(value)?;
     if encoded.len() + 1 > MAX_FRAME_BYTES {

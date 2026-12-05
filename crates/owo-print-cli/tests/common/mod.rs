@@ -19,14 +19,17 @@ use owo_print_core::{
 };
 use tokio::sync::{mpsc, watch};
 
+/// Test return type, so failures propagate with `?` instead of panicking.
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Per-process counter that keeps parallel tests' dirs distinct.
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
 /// `0700` scratch dir kept short so socket paths fit macOS's 103-byte `sun_path`.
 pub struct TestDir(PathBuf);
 
 impl TestDir {
+    /// Creates a fresh `0700` dir, wiping any leftover from a reused pid.
     pub fn new() -> io::Result<Self> {
         let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
         let path =
@@ -53,6 +56,7 @@ impl Drop for TestDir {
     }
 }
 
+/// Two-printer fleet: H2C `h2c-desk` (default) and P1S `p1s-shelf`, for per-model caps.
 pub const FLEET_TOML: &str = r#"
 default_printer = "h2c-desk"
 
@@ -71,19 +75,25 @@ model = "p1s"
 lan_ip = "10.0.0.20"
 "#;
 
+/// Parses [`FLEET_TOML`].
 pub fn fleet() -> Result<FleetConfig, PrintError> {
     FleetConfig::from_toml(FLEET_TOML)
 }
 
 /// Sim backend that records every mutating call so tests can prove none happened.
 pub struct SimBackend {
+    /// Telemetry the service reads; tests can push updates through it.
     pub telemetry: watch::Sender<Option<PrinterTelemetry>>,
+    /// Every command sent, in order.
     pub commands: Mutex<Vec<PrinterCommand>>,
+    /// Count of upload attempts; each one fails.
     pub uploads: AtomicUsize,
+    /// JPEG bytes served as the single camera frame.
     pub frame: Vec<u8>,
 }
 
 impl SimBackend {
+    /// Backend seeded with `telemetry` that serves `frame` as its camera still.
     pub fn new(telemetry: Option<PrinterTelemetry>, frame: Vec<u8>) -> Self {
         let (tx, _rx) = watch::channel(telemetry);
         Self {
@@ -94,6 +104,8 @@ impl SimBackend {
         }
     }
 
+    /// Commands plus uploads seen so far; `usize::MAX` if the command lock is poisoned, so a
+    /// "no mutation" assert fails loudly.
     pub fn mutations(&self) -> usize {
         self.commands.lock().map_or(usize::MAX, |c| c.len()) + self.uploads.load(Ordering::SeqCst)
     }

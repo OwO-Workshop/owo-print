@@ -33,8 +33,10 @@ use sha2::{Digest, Sha256};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
+/// Fallible helper return type, so failures propagate with `?`.
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// Tools that run directly without staging an approval.
 const READ_TOOLS: [&str; 8] = [
     "owo_print_list_printers",
     "owo_print_get_status",
@@ -46,6 +48,7 @@ const READ_TOOLS: [&str; 8] = [
     "owo_print_get_approval",
 ];
 
+/// Tools that must only ever stage an approval card, never touch the printer.
 const PHYSICAL_TOOLS: [&str; 8] = [
     "owo_print_upload_and_start_print",
     "owo_print_pause_print",
@@ -57,8 +60,10 @@ const PHYSICAL_TOOLS: [&str; 8] = [
     "owo_print_send_gcode",
 ];
 
+/// Fake access code; finding it in any error text means a secret leaked.
 const ACCESS_CODE_SENTINEL: &str = "Zq9Sentl";
 
+/// Parses the first content block as JSON; fails if the result is a tool error.
 fn ok_json(result: &ToolCallResult) -> BoxResult<Value> {
     let text = &result.content.first().ok_or("empty content")?.text;
     if result.is_error {
@@ -67,6 +72,7 @@ fn ok_json(result: &ToolCallResult) -> BoxResult<Value> {
     Ok(serde_json::from_str(text)?)
 }
 
+/// Joins all content text of a result that must be a tool error; asserts `is_error`.
 fn err_text(result: &ToolCallResult) -> String {
     assert!(result.is_error, "expected isError result");
     result
@@ -77,6 +83,7 @@ fn err_text(result: &ToolCallResult) -> String {
         .join("\n")
 }
 
+/// Lowercase hex SHA-256 of `bytes`.
 fn sha_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -84,6 +91,7 @@ fn sha_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Running print on one hardened-steel nozzle at 215/220 C, bed at 55 C.
 fn h2c_telemetry() -> PrinterTelemetry {
     PrinterTelemetry {
         gcode_state: GcodeState::Running,
@@ -100,6 +108,9 @@ fn h2c_telemetry() -> PrinterTelemetry {
     }
 }
 
+/// Service over [`fleet`] with a [`SimBackend`] on `h2c-desk` serving a minimal JPEG.
+///
+/// `p1s-shelf` gets no backend.
 fn service_with_sim(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
     let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
     let sim = Arc::new(SimBackend::new(
@@ -112,6 +123,7 @@ fn service_with_sim(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)>
     Ok((service, sim))
 }
 
+/// Writes `bytes` to `path`, creating parent dirs, and returns the path.
 fn write_file(path: &Path, bytes: &[u8]) -> BoxResult<PathBuf> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -474,20 +486,25 @@ fn file_arguments_are_confined_to_home_and_refuse_symlinks() -> TestResult {
     Ok(())
 }
 
+/// `(entered, release)` channel pair that lets a test hold a slice mid-flight.
 type SliceGate = (Mutex<mpsc::Sender<()>>, Mutex<mpsc::Receiver<()>>);
 
+/// Slicer double that records each request and echoes its output path.
 struct RecordingSlicer {
+    /// Every `slice` request, in call order.
     requests: Mutex<Vec<SliceRequest>>,
     /// When set, `slice` reports entry and then blocks until released.
     gate: Option<SliceGate>,
 }
 
 impl RecordingSlicer {
+    /// Snapshot of the recorded requests.
     fn recorded(&self) -> BoxResult<Vec<SliceRequest>> {
         Ok(self.requests.lock().map_err(|_| "poisoned")?.clone())
     }
 }
 
+/// Placeholder error for paths a test never takes, tagged with `field`.
 fn unused(field: &'static str) -> SlicerError {
     SlicerError::InvalidArgument {
         field,

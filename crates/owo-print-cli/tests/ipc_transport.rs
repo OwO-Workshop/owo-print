@@ -22,6 +22,7 @@ use owo_print_cli::paths::Paths;
 use owo_print_cli::service::PrintService;
 use serde_json::{Value, json};
 
+/// Client read/write timeout: long enough for slow CI, short enough that a hang fails fast.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Serves exactly `connections` verified connections on a background thread.
@@ -41,6 +42,7 @@ fn spawn_server(
     }))
 }
 
+/// Joins the server thread, turning a panic or its `IpcError` into a test failure.
 fn join(handle: thread::JoinHandle<Result<(), IpcError>>) -> TestResult {
     handle
         .join()
