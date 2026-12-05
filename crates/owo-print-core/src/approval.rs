@@ -134,7 +134,7 @@ pub struct CameraSnapshotRef {
 pub struct StagedUpload {
     /// Private copy to upload; never the agent-supplied path.
     pub local_path: PathBuf,
-    /// Remote name and plate to start on the printer.
+    /// Remote name on the printer; the plate comes from the card's `StartProjectFile`.
     pub target: UploadTarget,
     /// Lowercase hex SHA-256 of `local_path` at staging time.
     pub sha256_hex: String,
