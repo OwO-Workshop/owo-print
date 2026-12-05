@@ -157,6 +157,12 @@ impl Paths {
         self.support_dir().join("print").join("approvals")
     }
 
+    /// Private dir of per-run `--build-script` output dirs (removed after each run).
+    #[must_use]
+    pub fn builds_dir(&self) -> PathBuf {
+        self.support_dir().join("print").join("builds")
+    }
+
     /// Private dir holding immutable copies of staged uploads.
     #[must_use]
     pub fn upload_dir(&self) -> PathBuf {

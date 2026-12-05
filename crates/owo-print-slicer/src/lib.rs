@@ -23,8 +23,8 @@ pub use backend::{
     SliceRequest, SlicerBackend, SlicerProbe,
 };
 pub use cad::{
-    CadInput, MAX_MANIFEST_BYTES, McadManifest, McadPart, ResolvedPart, build_volume_mm,
-    check_build_volume, resolve_confined,
+    Build123dRunner, CadInput, MAX_MANIFEST_BYTES, McadManifest, McadPart, ResolvedPart,
+    build_volume_mm, check_build_volume, resolve_confined,
 };
 pub use discovery::{
     ENV_SLICER_BIN, SlicerBinary, SlicerKind, discover_slicer, discover_slicer_with,

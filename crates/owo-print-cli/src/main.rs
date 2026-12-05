@@ -109,8 +109,7 @@ fn run_mcp() -> ExitCode {
 
 /// Runs a socket subcommand (`queue`, `cad-to-plate`) against `owo-printd`.
 fn run_socket_cmd(
-    args: &[String],
-    run: fn(&[String], &mut CallFn<'_>) -> Result<String, String>,
+    run: impl FnOnce(&Paths, &mut CallFn<'_>) -> Result<String, String>,
     timeout: Duration,
 ) -> ExitCode {
     let out = Paths::from_env()
@@ -118,7 +117,7 @@ fn run_socket_cmd(
         .map_err(|err| err.to_string())
         .and_then(|paths| {
             let socket = paths.socket();
-            run(args, &mut |tool, tool_args| {
+            run(&paths, &mut |tool, tool_args| {
                 let mut client = RpcClient::connect(&socket, timeout)
                     .map_err(|err| format!("owo-printd unreachable ({err}); is it running?"))?;
                 let result = client
@@ -170,10 +169,13 @@ fn main() -> ExitCode {
     match args.get(1..).unwrap_or(&[]) {
         [cmd] if cmd == "mcp" => return run_mcp(),
         [cmd, rest @ ..] if cmd == "queue" => {
-            return run_socket_cmd(rest, queue_cmd::run, STAGE_TIMEOUT);
+            return run_socket_cmd(|_, call| queue_cmd::run(rest, call), STAGE_TIMEOUT);
         }
         [cmd, rest @ ..] if cmd == "cad-to-plate" => {
-            return run_socket_cmd(rest, cad_cmd::run, CAD_TIMEOUT);
+            return run_socket_cmd(
+                |paths, call| cad_cmd::run(rest, &paths.builds_dir(), call),
+                CAD_TIMEOUT,
+            );
         }
         [cmd, rest @ ..] if cmd == "fleet" => return run_fleet(rest),
         _ => {}

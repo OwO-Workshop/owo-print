@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `Build123dRunner` against a fake `/bin/sh` interpreter that sources the "script", so the
+//! argv, cwd, env, timeout and output bounds are checked without Python or build123d.
+
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use owo_print_slicer::{Build123dRunner, MAX_STDIO_CAPTURE_BYTES, SlicerError};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Fake interpreter: records argv, cwd and env into the out dir (`$3`), then runs the
+/// script (`$2`) as shell. Absolute tool paths, since the runner passes no `PATH`.
+const FAKE_PYTHON: &str = "#!/bin/sh
+printf '%s\\n' \"$@\" > \"$3/argv.txt\"
+pwd -P > \"$3/cwd.txt\"
+/usr/bin/env > \"$3/env.txt\"
+. \"$2\"
+";
+
+/// `0700` temp workspace with a fake interpreter and an out dir, removed on drop.
+struct Workspace {
+    root: PathBuf,
+}
+
+impl Workspace {
+    fn new(label: &str) -> Result<Self, std::io::Error> {
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "owo-build-script-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let root = fs::canonicalize(&dir)?;
+        let ws = Self { root };
+        DirBuilder::new().mode(0o700).create(ws.out())?;
+        fs::write(ws.python(), FAKE_PYTHON)?;
+        fs::set_permissions(ws.python(), Permissions::from_mode(0o700))?;
+        Ok(ws)
+    }
+
+    fn python(&self) -> PathBuf {
+        self.root.join("python3")
+    }
+
+    fn out(&self) -> PathBuf {
+        self.root.join("out")
+    }
+
+    fn script(&self, name: &str, body: &str) -> Result<PathBuf, std::io::Error> {
+        let path = self.root.join(name);
+        fs::write(&path, body)?;
+        Ok(path)
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn read(path: &Path) -> Result<String, std::io::Error> {
+    fs::read_to_string(path)
+}
+
+#[test]
+fn runs_the_script_argv_only_in_the_out_dir_with_a_scrubbed_env() -> TestResult {
+    let ws = Workspace::new("ok")?;
+    let script = ws.script("pad.py", "echo 'ISO-10303-21;' > \"$3/pad.step\"\n")?;
+
+    Build123dRunner::new(&ws.python())?.run(&script, &ws.out())?;
+
+    let out = ws.out();
+    assert_eq!(read(&out.join("pad.step"))?, "ISO-10303-21;\n");
+    assert_eq!(
+        read(&out.join("argv.txt"))?,
+        format!("-B\n{}\n{}\n", script.display(), out.display())
+    );
+    assert_eq!(
+        read(&out.join("cwd.txt"))?.trim_end(),
+        out.display().to_string()
+    );
+    let env = read(&out.join("env.txt"))?;
+    assert!(
+        env.lines()
+            .any(|l| l == format!("TMPDIR={}", out.display())),
+        "{env}"
+    );
+    // /bin/sh itself adds PWD, SHLVL and _; anything else must come from the allowlist.
+    let allowed = ["HOME", "LANG", "LC_ALL", "TMPDIR", "PWD", "SHLVL", "_"];
+    for line in env.lines() {
+        let key = line.split('=').next().unwrap_or_default();
+        assert!(allowed.contains(&key), "leaked env var {key}: {env}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_symlinked_interpreter_is_refused() -> TestResult {
+    let ws = Workspace::new("link")?;
+    let link = ws.root.join("venv-python3");
+    symlink(ws.python(), &link)?;
+
+    let err = Build123dRunner::new(&link)
+        .err()
+        .ok_or("symlinked interpreter accepted")?;
+    assert!(matches!(err, SlicerError::InvalidPath { .. }), "{err}");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn unsafe_scripts_and_out_dirs_are_refused_before_running() -> TestResult {
+    let ws = Workspace::new("unsafe")?;
+    let runner = Build123dRunner::new(&ws.python())?;
+    let good = ws.script("good.py", "echo ran > \"$3/ran\"\n")?;
+    let link = ws.root.join("link.py");
+    symlink(&good, &link)?;
+    let not_py = ws.script("build.sh", "echo ran > \"$3/ran\"\n")?;
+    let dotdot = ws.out().join("..").join("good.py");
+    let missing = ws.root.join("missing.py");
+    let out_link = ws.root.join("out-link");
+    symlink(ws.out(), &out_link)?;
+
+    for script in [&link, &not_py, &dotdot, &missing] {
+        let err = runner
+            .run(script, &ws.out())
+            .err()
+            .ok_or(format!("{} accepted", script.display()))?;
+        assert!(
+            matches!(
+                err,
+                SlicerError::InvalidPath { .. } | SlicerError::InvalidArgument { .. }
+            ),
+            "{err}"
+        );
+    }
+    let err = runner
+        .run(&good, &out_link)
+        .err()
+        .ok_or("symlinked out dir accepted")?;
+    assert!(matches!(err, SlicerError::InvalidPath { .. }), "{err}");
+    fs::set_permissions(ws.out(), Permissions::from_mode(0o777))?;
+    let err = runner
+        .run(&good, &ws.out())
+        .err()
+        .ok_or("world-writable out dir accepted")?;
+    assert!(matches!(err, SlicerError::InvalidPath { .. }), "{err}");
+    assert!(!ws.out().join("ran").exists(), "a refused script ran");
+    Ok(())
+}
+
+#[test]
+fn a_failing_script_reports_a_bounded_stderr_tail() -> TestResult {
+    let ws = Workspace::new("fail")?;
+    let script = ws.script(
+        "fail.py",
+        "i=0\nwhile [ $i -lt 3000 ]; do echo 'Traceback noise noise noise noise noise noise' >&2; i=$((i+1)); done\necho FINAL_MARKER >&2\nexit 3\n",
+    )?;
+
+    let err = Build123dRunner::new(&ws.python())?
+        .run(&script, &ws.out())
+        .err()
+        .ok_or("failing script succeeded")?;
+    match err {
+        SlicerError::ProcessFailed {
+            exit_code,
+            stderr_tail,
+            ..
+        } => {
+            assert_eq!(exit_code, Some(3));
+            assert_eq!(stderr_tail.len(), MAX_STDIO_CAPTURE_BYTES);
+            assert!(stderr_tail.ends_with("FINAL_MARKER\n"));
+        }
+        other => return Err(format!("expected ProcessFailed, got {other}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hung_script_is_killed_at_the_timeout() -> TestResult {
+    let ws = Workspace::new("hang")?;
+    let script = ws.script("hang.py", "exec /bin/sleep 30\n")?;
+
+    let started = Instant::now();
+    let err = Build123dRunner::new(&ws.python())?
+        .with_timeout(Duration::from_secs(1))
+        .run(&script, &ws.out())
+        .err()
+        .ok_or("hung script succeeded")?;
+    assert!(matches!(err, SlicerError::Timeout { .. }), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    Ok(())
+}

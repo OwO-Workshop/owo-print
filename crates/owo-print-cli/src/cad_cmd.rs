@@ -3,12 +3,20 @@
 //! `owo-print cad-to-plate …`: a thin CLI over `owo_print_cad_to_plate` on `owo-printd`'s
 //! control socket. `--dispatch` passes the plan's `start_print_args` to
 //! `owo_print_upload_and_start_print`, which only stages a human Micro-Approval Card.
+//!
+//! `--build-script` runs here, in the CLI, never in `owo-printd`: the MCP tool has no field
+//! for it, so only the human at the terminal can pick the script and the interpreter.
 
-use std::path;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{self, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use owo_print_slicer::{Build123dRunner, resolve_confined};
 use serde_json::{Map, Value, json};
 
 use crate::queue_cmd::CallFn;
+use crate::secure_fs::ensure_private_dir;
 
 /// Usage text for a bad `owo-print cad-to-plate` invocation.
 const CAD_HELP: &str = "\
@@ -17,17 +25,25 @@ usage: owo-print cad-to-plate --printer <id> --output <name.gcode.3mf> [<model.s
          [--slot <n>=ams<unit>:<tray>|<n>=ext|<n>=nozzle:<index>...]
          [--settings <preset.json>...] [--filament <preset.json>...]
          [--auto-orient] [--allow-stl-fallback] [--dispatch]
+         [--build-script <script.py> --python <interpreter>]
   Slices one fit-checked plate (CAD Z-up kept unless --auto-orient) and plans its Vortek/AMS
   slots from live telemetry. --dispatch then stages the start-print Micro-Approval Card.
+  --build-script first runs `<interpreter> -B <script.py> <out_dir>` (cwd out_dir, scrubbed
+  env, 300 s cap) in a fresh private dir; models and --manifest are then relative paths
+  inside that dir. <interpreter> must be a real file, not a symlink: a default venv's
+  bin/python3 is one, so make the venv with `python3 -m venv --copies`.
 ";
 
 /// Maps `args` (after `cad-to-plate`) to the plan call, plus the start call with `--dispatch`;
 /// returns the payloads as pretty JSON.
 ///
-/// Local paths are made absolute against the current dir; `--output` stays as given. Fails
-/// with the usage text on an unknown flag, a flag without a value, or a missing `--printer` /
-/// `--output`, or with the tool's own error text. `help` returns the usage.
-pub fn run(args: &[String], call: &mut CallFn<'_>) -> Result<String, String> {
+/// Local paths are made absolute against the current dir; `--output` stays as given. With
+/// `--build-script`, the script first runs in a fresh `0700` dir under `builds_dir`, which is
+/// removed on return, and models / `--manifest` resolve confined inside it. Fails with the
+/// usage text on an unknown flag, a flag without a value, or a missing `--printer` /
+/// `--output`, with the build or path error, or with the tool's own error text. `help`
+/// returns the usage.
+pub fn run(args: &[String], builds_dir: &Path, call: &mut CallFn<'_>) -> Result<String, String> {
     if matches!(args, [one] if ["help", "--help", "-h"].contains(&one.as_str())) {
         return Ok(CAD_HELP.to_owned());
     }
@@ -49,6 +65,7 @@ pub fn run(args: &[String], call: &mut CallFn<'_>) -> Result<String, String> {
         None => Err(CAD_HELP.to_owned()),
     };
     let (mut printer, mut output, mut manifest) = (None, None, None);
+    let (mut build_script, mut python, mut models) = (None, None, Vec::new());
     let (mut auto_orient, mut stl_fallback, mut dispatch) = (false, false, false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -56,7 +73,9 @@ pub fn run(args: &[String], call: &mut CallFn<'_>) -> Result<String, String> {
         match arg.as_str() {
             "--printer" => printer = Some(value()?.clone()),
             "--output" => output = Some(value()?.clone()),
-            "--manifest" => manifest = Some(absolute(value()?)?),
+            "--manifest" => manifest = Some(value()?.clone()),
+            "--build-script" => build_script = Some(value()?.clone()),
+            "--python" => python = Some(value()?.clone()),
             "--part" => push("parts", json!(value()?))?,
             "--slot" => push("slots", json!(value()?))?,
             "--settings" => push("settings_files", absolute(value()?)?)?,
@@ -65,12 +84,29 @@ pub fn run(args: &[String], call: &mut CallFn<'_>) -> Result<String, String> {
             "--allow-stl-fallback" => stl_fallback = true,
             "--dispatch" => dispatch = true,
             other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
-            model => push("models", absolute(model)?)?,
+            model => models.push(model),
         }
     }
     let (Some(printer), Some(output)) = (printer, output) else {
         return Err(CAD_HELP.to_owned());
     };
+    // Held until the calls return: owo-printd slices straight out of this dir.
+    let build = match (build_script, python) {
+        (Some(script), Some(python)) => Some(regenerate(&script, &python, builds_dir)?),
+        (None, None) => None,
+        (Some(_), None) => return Err("--build-script needs --python <interpreter>".to_owned()),
+        (None, Some(_)) => return Err("--python is only used with --build-script".to_owned()),
+    };
+    let locate = |raw: &str| match &build {
+        Some(scratch) => resolve_confined(&scratch.0, raw)
+            .map(|p| json!(p))
+            .map_err(|err| format!("{raw}: {err}")),
+        None => absolute(raw),
+    };
+    for model in &models {
+        push("models", locate(model)?)?;
+    }
+    let manifest = manifest.as_deref().map(locate).transpose()?;
     fields.insert("printer_id".to_owned(), json!(printer));
     fields.insert("output_path".to_owned(), json!(output));
     if let Some(manifest) = manifest {
@@ -97,4 +133,35 @@ pub fn run(args: &[String], call: &mut CallFn<'_>) -> Result<String, String> {
     serde_json::to_string_pretty(&out)
         .map(|s| s + "\n")
         .map_err(|err| err.to_string())
+}
+
+/// A per-run build output dir, removed with everything in it on drop.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Best effort: Drop cannot report, and a leftover only holds this run's own exports.
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs `script` on `python` into a fresh `0700` dir under the private `builds_dir`.
+fn regenerate(script: &str, python: &str, builds_dir: &Path) -> Result<Scratch, String> {
+    let runner =
+        Build123dRunner::new(Path::new(python)).map_err(|err| format!("--python: {err}"))?;
+    ensure_private_dir(builds_dir).map_err(|err| format!("build dir: {err}"))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = builds_dir.join(format!("build-{}-{nanos}", std::process::id()));
+    // Non-recursive and fails if it exists, so nothing planted there is reused.
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|err| format!("build dir {}: {err}", dir.display()))?;
+    let scratch = Scratch(dir);
+    runner
+        .run(Path::new(script), &scratch.0)
+        .map_err(|err| format!("--build-script: {err}"))?;
+    Ok(scratch)
 }
