@@ -519,8 +519,8 @@ pub struct PrinterTelemetry {
     pub received_at_unix_ms: Option<u64>,
 }
 
-/// Oldest telemetry an approval may act on. Bambu printers report about every second while
-/// connected, so 30 s of silence means a dead or reconnecting session.
+/// Oldest telemetry an approval may act on. An idle printer can stay quiet longer, so approve
+/// first asks it for a full report (`pushall`) and denies only if none arrives.
 pub const MAX_TELEMETRY_AGE: Duration = Duration::from_secs(30);
 
 impl PrinterTelemetry {
