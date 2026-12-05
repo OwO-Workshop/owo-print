@@ -36,7 +36,8 @@ pub const MAX_APPROVAL_TTL_SECS: u64 = 600;
 /// Maximum records held in memory before staging fails closed.
 pub const MAX_APPROVAL_RECORDS: usize = 256;
 
-/// Maximum unexpired pending cards before staging fails closed (anti-DoS).
+/// Maximum unexpired pending cards before staging fails closed (anti-DoS); matches
+/// `owo-control`'s `MAX_PENDING_APPROVALS`, so both stores share one bound.
 pub const MAX_PENDING_APPROVALS: usize = 64;
 
 /// Banner the card shows when a required bed frame could not be captured.
@@ -339,7 +340,8 @@ impl ApprovalQueue for InMemoryApprovalQueue {
             )));
         }
         if records.len() >= MAX_APPROVAL_RECORDS {
-            // Keep live cards and approved cards still dispatching (no outcome yet).
+            // An approved card with no outcome is mid-dispatch; evicting it would lose the
+            // only record that the printer acted.
             records.retain(|_, r| {
                 (r.status == ApprovalStatus::Pending && now < r.expires_at_unix_ms)
                     || (r.status == ApprovalStatus::Approved && r.outcome.is_none())
