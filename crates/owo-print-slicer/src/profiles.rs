@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::backend::StagingDir;
 use crate::cad::read_capped_file;
+use crate::discovery::has_control_or_bidi;
 use crate::error::PlateError;
 
 /// Maximum accepted preset size; upstream machine presets with embedded G-code are under
@@ -134,10 +135,12 @@ fn parse_preset(path: &Path, bytes: &[u8]) -> Result<Preset, PlateError> {
 /// one machine, `filaments` filament presets.
 ///
 /// Each file is read once and its checked bytes copied (`0600`, `create_new`) into a private
-/// staging dir, so a file swapped after the check never reaches the slicer.
+/// staging dir under `staging_root` (the platform temp dir when `None`), so a file swapped
+/// after the check never reaches the slicer.
 pub fn check_presets(
     settings: &[PathBuf],
     filaments: &[PathBuf],
+    staging_root: Option<&Path>,
 ) -> Result<CheckedPresets, PlateError> {
     if settings.is_empty() && filaments.is_empty() {
         return Ok(CheckedPresets {
@@ -147,7 +150,7 @@ pub fn check_presets(
             _staging: None,
         });
     }
-    let staging = StagingDir::create(None)?;
+    let staging = StagingDir::create(staging_root)?;
     let stage = |path: &Path, dest: PathBuf| -> Result<(Preset, PathBuf), PlateError> {
         let bytes = read_capped_file(path, MAX_PRESET_BYTES)?;
         let preset = parse_preset(path, &bytes)?;
@@ -215,11 +218,6 @@ fn is_preset_value(value: &Value) -> bool {
     }
 }
 
-/// Bidi embeddings, overrides, isolates and marks, which can make a name display as another.
-fn is_bidi_format(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
 /// Reads an optional name-like string field, rejecting blank, oversize, control (C0, DEL, C1)
 /// or bidi formatting characters.
 fn preset_name(
@@ -235,7 +233,7 @@ fn preset_name(
         .filter(|s| {
             !s.trim().is_empty()
                 && s.len() <= MAX_PRESET_NAME_LEN
-                && !s.chars().any(|c| c.is_control() || is_bidi_format(c))
+                && !has_control_or_bidi(s)
         })
         .ok_or_else(|| {
             invalid(

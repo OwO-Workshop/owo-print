@@ -607,6 +607,7 @@ impl PrintService {
         let presets = check_presets(
             &all("settings_files", &args.settings_files)?,
             &all("filament_files", &args.filament_files)?,
+            slicer.staging_root(),
         )
         .map_err(|err| err.to_string())?;
         request.settings_files.clone_from(&presets.settings_files);

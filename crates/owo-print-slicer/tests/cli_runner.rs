@@ -337,6 +337,7 @@ exit 0
     // macOS assesses a freshly written script at first exec; under load that alone outlasts 15 s.
     .with_probe_timeout(Duration::from_secs(DEFAULT_SLICE_TIMEOUT_SECS))
     .with_staging_root(staging_root.clone());
+    assert_eq!(backend.staging_root(), Some(staging_root.as_path()));
 
     let probe = backend.probe()?;
     assert_eq!(probe.kind, SlicerKind::OrcaSlicer);

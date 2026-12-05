@@ -90,11 +90,11 @@ fn bundled_h2c_machine_volume_is_what_both_nozzles_reach() -> TestResult {
     let mut settings = machine.clone();
     settings.extend(bundled("process")?);
     assert_eq!(
-        check_presets(&settings, &bundled("filament")?)?.build_volume_mm,
+        check_presets(&settings, &bundled("filament")?, None)?.build_volume_mm,
         Some([300.0, 320.0, 320.0])
     );
     assert_eq!(
-        check_presets(&bundled("process")?, &[])?.build_volume_mm,
+        check_presets(&bundled("process")?, &[], None)?.build_volume_mm,
         None
     );
     Ok(())
@@ -222,6 +222,37 @@ fn symlinked_and_oversize_presets_are_refused() -> TestResult {
         load_preset(&big),
         Err(PlateError::FileTooLarge { .. })
     ));
+    assert!(matches!(
+        load_preset(&dir.path),
+        Err(PlateError::UnsafePath { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_fifo_preset_is_refused_without_blocking_on_open() -> TestResult {
+    let dir = TestTempDir::new("fifo")?;
+    let fifo = dir.path.join("fifo.json");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(made.success(), "mkfifo: {made}");
+    assert!(matches!(
+        load_preset(&fifo),
+        Err(PlateError::UnsafePath { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn checked_presets_stage_under_the_given_root() -> TestResult {
+    let dir = TestTempDir::new("root")?;
+    let root = dir.path.join("staging");
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let process = write(&dir, "process.json", r#"{"type":"process","name":"p"}"#)?;
+    let checked = check_presets(std::slice::from_ref(&process), &[], Some(&root))?;
+    let [copy] = checked.settings_files.as_slice() else {
+        return Err("one settings copy expected".into());
+    };
+    assert_eq!(copy.parent().and_then(Path::parent), Some(root.as_path()));
     Ok(())
 }
 
@@ -230,11 +261,11 @@ fn presets_in_the_wrong_slot_are_refused() -> TestResult {
     let machine = bundled("machine")?;
     let process = bundled("process")?;
     let filament = bundled("filament")?;
-    assert!(rejected(check_presets(&filament, &[])));
-    assert!(rejected(check_presets(&[], &process)));
-    assert!(rejected(check_presets(&[], &machine)));
+    assert!(rejected(check_presets(&filament, &[], None)));
+    assert!(rejected(check_presets(&[], &process, None)));
+    assert!(rejected(check_presets(&[], &machine, None)));
     let two_machines = [machine.clone(), machine].concat();
-    assert!(rejected(check_presets(&two_machines, &[])));
+    assert!(rejected(check_presets(&two_machines, &[], None)));
     Ok(())
 }
 
@@ -246,6 +277,7 @@ fn checked_presets_are_private_copies_a_later_swap_cannot_reach() -> TestResult 
     let checked = check_presets(
         std::slice::from_ref(&process),
         std::slice::from_ref(&filament),
+        None,
     )?;
     let [staged_process] = checked.settings_files.as_slice() else {
         return Err("one settings copy expected".into());

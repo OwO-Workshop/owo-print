@@ -58,6 +58,16 @@ pub(crate) fn has_control_or_nul(raw: &OsStr) -> bool {
         .any(|&b| b <= 0x1F || b == 0x7F)
 }
 
+/// Bidi embeddings, overrides, isolates and marks, which can make a name display as another.
+fn is_bidi_format(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether `s` holds a control (C0, DEL, C1) or bidi formatting character.
+pub(crate) fn has_control_or_bidi(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || is_bidi_format(c))
+}
+
 /// Infers slicer flavor from the binary filename when [`SlicerKind::Auto`] is requested.
 fn infer_kind_from_path(path: &Path) -> SlicerKind {
     let lower = path

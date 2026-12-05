@@ -100,7 +100,17 @@ fn part_filament_flags_parse_strictly() -> TestResult {
     );
     assert_eq!("a=b=3".parse::<PartFilament>()?.object, "a=b");
     for bad in [
-        "body", "=2", " =2", "body=0", "body=33", "body=-1", "body=x", "a\u{7}=1",
+        "body",
+        "=2",
+        " =2",
+        "body=0",
+        "body=33",
+        "body=-1",
+        "body=x",
+        "a\u{7}=1",
+        "a\u{85}=1",
+        "a\u{202E}b=1",
+        "a\u{2066}=1",
     ] {
         assert!(
             is_part_error(&bad.parse::<PartFilament>()),

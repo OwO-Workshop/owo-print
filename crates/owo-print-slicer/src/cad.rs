@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -201,16 +201,34 @@ fn require_regular_file(path: &Path) -> Result<(), PlateError> {
 }
 
 /// Reads a regular non-symlink file, rejecting anything larger than `max_bytes`.
+///
+/// The type and size checks run on the opened handle, so a leaf swapped after any earlier
+/// path check is still refused: `O_NOFOLLOW` fails a symlinked leaf (parent dirs are the
+/// caller's to confine) and `O_NONBLOCK` keeps a FIFO from blocking the open.
 pub(crate) fn read_capped_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PlateError> {
-    require_regular_file(path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP) => unsafe_path(path, "symlinks are not followed"),
+            _ => io_at(path)(err),
+        })?;
+    let meta = file.metadata().map_err(io_at(path))?;
+    if !meta.is_file() {
+        return Err(unsafe_path(path, "not a regular file"));
+    }
     let too_large = || PlateError::FileTooLarge {
         path: path.to_path_buf(),
         max_bytes,
     };
+    if meta.len() > max_bytes {
+        return Err(too_large());
+    }
     let mut bytes = Vec::new();
-    // One byte past the cap is read, so an oversized file is detected instead of truncated.
-    fs::File::open(path)
-        .and_then(|f| f.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes))
+    // One byte past the cap is read, so a file that grew since the fstat is still caught.
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(io_at(path))?;
     if !u64::try_from(bytes.len()).is_ok_and(|len| len <= max_bytes) {
         return Err(too_large());

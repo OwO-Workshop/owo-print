@@ -17,7 +17,7 @@ use quick_xml::events::{BytesStart, Event};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::discovery::has_control_or_nul;
+use crate::discovery::has_control_or_bidi;
 use crate::error::{PlateError, SlicerError};
 use crate::inspect::{
     InspectOptions, MAX_ARCHIVE_FILE_BYTES, collect_xml_attrs, inspect_3mf_with_options,
@@ -61,10 +61,10 @@ impl FromStr for PartFilament {
             .ok_or_else(|| bad("expected <object>=<filament>"))?;
         if object.trim().is_empty()
             || object.len() > MAX_OBJECT_NAME_LEN
-            || has_control_or_nul(std::ffi::OsStr::new(object))
+            || has_control_or_bidi(object)
         {
             return Err(bad(
-                "object name must be 1..=256 bytes without control characters",
+                "object name must be 1..=256 bytes without control or bidi characters",
             ));
         }
         let filament = filament
