@@ -97,7 +97,7 @@ impl FrameCache {
         *slot = None;
         let frame = fetch().map_err(|e| scrub_ipv4(&e))?;
         if frame.format != CameraFrameFormat::Jpeg {
-            return Err("camera frame is not JPEG".to_owned());
+            return Err("camera frame is not JPEG (H.264 needs ffmpeg on PATH for decode, #46)".to_owned());
         }
         validate_jpeg(&frame.bytes)?;
         let cached = CachedFrame {
