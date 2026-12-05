@@ -7,10 +7,7 @@
 //! Same layout and limits as `owo-control`'s `owo ui approve` store, in a separate dir: its
 //! cards use a closed action enum that print cards don't fit.
 
-use std::fs::{self, File, OpenOptions};
-use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,7 +17,7 @@ use owo_print_core::{
     Revalidate, StagedAction, UnixMsClock, ensure_pending_capacity, system_unix_ms,
 };
 
-use crate::secure_fs::{denied, ensure_private_dir, euid, read_private_file, write_atomic_private};
+use crate::secure_fs::{denied, lock_exclusive, read_private_file, write_atomic_private};
 
 /// Closed cards (denied, expired, approved) are deleted this long after they closed.
 pub const RESOLVED_RETENTION_SECS: u64 = 86_400;
@@ -83,31 +80,10 @@ impl FileApprovalQueue {
     /// Fails with [`PrintError::Io`] when the dir or lock file is refused, `flock` fails, or
     /// the dir can't be listed for pruning.
     fn lock(&self) -> Result<QueueLock, PrintError> {
-        ensure_private_dir(&self.dir)?;
-        let path = self.dir.join(LOCK_FILE);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != euid() || meta.mode() & 0o077 != 0 {
-            return Err(refused(&path, "must be a 0600 regular file owned by you"));
-        }
-        loop {
-            // SAFETY: `file` owns a valid open fd for the whole call; flock only reads it.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                let lock = QueueLock { _file: file };
-                self.prune_stale_temps()?;
-                return Ok(lock);
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err.into());
-            }
-        }
+        let file = lock_exclusive(&self.dir.join(LOCK_FILE))?;
+        let lock = QueueLock { _file: file };
+        self.prune_stale_temps()?;
+        Ok(lock)
     }
 
     /// Deletes `apr_<id>.json.<pid>.tmp` files a crashed write left behind. Call only under

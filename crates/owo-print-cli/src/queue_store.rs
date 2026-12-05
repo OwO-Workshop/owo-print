@@ -3,14 +3,14 @@
 //! `queue.json` persistence: `0700` dir, `0600` file, `O_NOFOLLOW`, an exclusive `flock` on a
 //! sidecar lock file, and atomic rename, so the CLI and `owo-printd` can share it.
 
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use owo_print_core::{PrintError, PrintQueue};
 
-use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
+use crate::secure_fs::{
+    lock_exclusive, read_private_file, try_lock_exclusive, write_atomic_private,
+};
 
 /// Largest `queue.json` accepted (256 jobs fit in well under this).
 const MAX_QUEUE_FILE_BYTES: u64 = 1024 * 1024;
@@ -40,8 +40,8 @@ impl QueueStore {
     /// Blocks until the exclusive lock is held, creating the `0700` dir and `0600` lock file
     /// if missing.
     ///
-    /// Fails when the dir is not private, the lock file cannot be opened (a symlink is
-    /// refused), or `flock` errors.
+    /// Fails when the dir is not private, the lock file is refused (a symlink, a foreign owner
+    /// or group/world bits), or `flock` errors.
     pub(crate) fn lock(&self) -> Result<QueueLock, String> {
         self.open_lock(false)?
             .ok_or_else(|| "queue lock unavailable".to_owned())
@@ -76,34 +76,18 @@ impl QueueStore {
         self.lock()?.update(f)
     }
 
-    /// Opens (creating `0600`, never following a symlink) the sidecar lock file and `flock`s it.
+    /// Takes the sidecar `<queue>.lock` through [`try_lock_exclusive`] / [`lock_exclusive`].
     fn open_lock(&self, nonblocking: bool) -> Result<Option<QueueLock>, String> {
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| "queue file has no parent directory".to_owned())?;
-        ensure_private_dir(dir).map_err(|err| format!("queue dir: {err}"))?;
         let mut lock_name = self.path.as_os_str().to_owned();
         lock_name.push(".lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(PathBuf::from(lock_name))
-            .map_err(|err| format!("queue lock: {err}"))?;
-        let op = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
-        // SAFETY: `file` owns a valid open fd for the whole call; `flock` reads no memory.
-        if unsafe { libc::flock(file.as_raw_fd(), op) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if nonblocking && err.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(None);
-            }
-            return Err(format!("queue lock: {err}"));
+        let lock_path = PathBuf::from(lock_name);
+        let file = if nonblocking {
+            try_lock_exclusive(&lock_path)
+        } else {
+            lock_exclusive(&lock_path).map(Some)
         }
-        Ok(Some(QueueLock {
+        .map_err(|err| format!("queue lock: {err}"))?;
+        Ok(file.map(|file| QueueLock {
             _file: file,
             path: self.path.clone(),
         }))
