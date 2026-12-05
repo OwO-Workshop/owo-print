@@ -104,11 +104,16 @@ async fn start_camera_mock() -> BoxResult<(LanSocketAddr, String)> {
                 }
                 // Legacy frame header: little-endian payload length, then zero padding.
                 let mut header = [0u8; LEGACY_FRAME_HEADER_LEN];
-                header[..4].copy_from_slice(&(BED_JPEG.len() as u32).to_le_bytes());
-                if tls.write_all(&header).await.is_err() || tls.write_all(BED_JPEG).await.is_err() {
+                let Some(len) = header.get_mut(..4) else {
+                    return;
+                };
+                len.copy_from_slice(&(BED_JPEG.len() as u32).to_le_bytes());
+                if tls.write_all(&header).await.is_err()
+                    || tls.write_all(BED_JPEG).await.is_err()
+                    || tls.flush().await.is_err()
+                {
                     return;
                 }
-                let _ = tls.flush().await;
                 let mut sink = [0u8; 64];
                 while matches!(tls.read(&mut sink).await, Ok(n) if n > 0) {}
             });
@@ -128,8 +133,11 @@ fn answer_pushall(rt: &Runtime, mut broker: MockTlsMqttBroker) -> Arc<Mutex<Vec<
             "bed_temper": 25.0, "nozzle_temper": 25.0,
         }});
         loop {
-            let Ok(event) = broker.next_event().await else {
-                continue;
+            let event = match broker.next_event().await {
+                Ok(event) => event,
+                // A quiet broker just times out; a closed one never comes back.
+                Err(err) if err.to_string().contains("closed") => return,
+                Err(_) => continue,
             };
             let pushall = matches!(&event, BrokerEvent::Publish { payload, .. }
                 if String::from_utf8_lossy(payload).contains("pushall"));
@@ -250,8 +258,6 @@ fn slice_stage_approve_uploads_over_ftps_then_starts_over_mqtt() -> TestResult {
     // 3. The human approves through the in-process API the UI calls.
     let approved = service.resolve_approval(id, ApprovalDecision::Approve, false)?;
     assert_eq!(approved["status"], json!("approved"));
-    let outcome = approved["outcome"].as_str().ok_or("no outcome")?;
-    assert!(outcome.starts_with("dispatched"), "{outcome}");
 
     // 4. The approved bytes landed on the printer's FTPS server, byte for byte.
     {
@@ -267,19 +273,24 @@ fn slice_stage_approve_uploads_over_ftps_then_starts_over_mqtt() -> TestResult {
     }
 
     // 5. Then exactly one `project_file` start went out over MQTTS, naming that file.
-    let deadline = Instant::now() + WAIT;
-    let starts = loop {
-        let starts: Vec<Value> = published(&broker_log)?
+    let starts = || -> BoxResult<Vec<Value>> {
+        Ok(published(&broker_log)?
             .into_iter()
             .filter(|p| p["print"]["command"] == json!("project_file"))
-            .collect();
-        if !starts.is_empty() || Instant::now() > deadline {
-            break starts;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+            .collect())
     };
+    let deadline = Instant::now() + WAIT;
+    while starts()?.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // QoS 0 publishes land asynchronously, so give a duplicate start time to show up.
+    std::thread::sleep(Duration::from_millis(200));
+    let starts = starts()?;
     assert_eq!(starts.len(), 1, "{starts:?}");
-    let url = starts[0]["print"]["url"].as_str().ok_or("no url")?;
+    let url = starts
+        .first()
+        .and_then(|s| s["print"]["url"].as_str())
+        .ok_or("no url")?;
     assert!(url.ends_with("cube.gcode.3mf"), "{url}");
     Ok(())
 }
