@@ -2,9 +2,9 @@
 
 //! Physical-action staging seam for 1-click human Micro-Approval Cards.
 //!
-//! `PRINT-06` agents can only *stage* a physical action here. `PRINT-07` (#3) extends
-//! [`ApprovalQueue`] with resolution (approve/deny), the `owo ui print` card, and dispatch to
-//! `PrinterBackend`; nothing in this module ever touches a printer.
+//! Agents can only *stage* a physical action and read its status. [`ApprovalQueue::resolve`]
+//! is for the human UI transport alone (`owo ui print`, PRINT-08 #1), never for MCP or
+//! Service RPC. Nothing in this module ever touches a printer.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::{PrinterCommand, PrinterTelemetry, UploadTarget};
 use crate::error::PrintError;
+use crate::lan_guard::LanIp;
 use crate::printer_id::PrinterId;
 
 /// Prefix of every [`ApprovalId`].
@@ -34,6 +35,13 @@ pub const MAX_APPROVAL_TTL_SECS: u64 = 600;
 
 /// Maximum records held in memory before staging fails closed.
 pub const MAX_APPROVAL_RECORDS: usize = 256;
+
+/// Maximum unexpired pending cards before staging fails closed (anti-DoS).
+pub const MAX_PENDING_APPROVALS: usize = 64;
+
+/// Banner the card shows when a required bed frame could not be captured.
+pub const CAMERA_UNAVAILABLE_BANNER: &str =
+    "CAMERA UNAVAILABLE — MANUAL BUILD PLATE CHECK REQUIRED BEFORE APPROVING!";
 
 /// Hex chars after the prefix: 32 chars = 128 bits, too many to guess an id.
 const APPROVAL_ID_HEX_LEN: usize = 32;
@@ -147,6 +155,42 @@ pub struct StagedAction {
     pub camera_snapshot: Option<CameraSnapshotRef>,
     /// Telemetry at staging time (current temps, Vortek/AMS state) for the diff view.
     pub current_telemetry: Option<PrinterTelemetry>,
+    /// Printer LAN IP pinned at staging; approval fails if the fleet entry changed since.
+    pub printer_lan_ip: LanIp,
+    /// A bed frame must be shown (start, resume); without one the human must tick the
+    /// manual plate check.
+    pub camera_required: bool,
+    /// Why a required frame could not be captured; never contains secrets.
+    pub camera_error: Option<String>,
+}
+
+impl StagedAction {
+    /// `fresh` with a frame, `unavailable` when one was required but missing, else
+    /// `not_required`.
+    #[must_use]
+    pub fn camera_status(&self) -> &'static str {
+        match (self.camera_snapshot.is_some(), self.camera_required) {
+            (true, _) => "fresh",
+            (false, true) => "unavailable",
+            (false, false) => "not_required",
+        }
+    }
+
+    /// Approval needs `manual_plate_checked: true` because no required frame exists.
+    #[must_use]
+    pub fn needs_manual_plate_check(&self) -> bool {
+        self.camera_required && self.camera_snapshot.is_none()
+    }
+}
+
+/// A human's answer to a card, submitted only through the UI transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    /// Re-validate and dispatch.
+    Approve,
+    /// Close the card; the printer gets nothing.
+    Deny,
 }
 
 /// Lifecycle of a staged card.
@@ -176,19 +220,52 @@ pub struct ApprovalRecord {
     pub staged_at_unix_ms: u64,
     /// `staged_at_unix_ms` plus the queue TTL; a pending card reads as expired from here on.
     pub expires_at_unix_ms: u64,
+    /// The human ticked "I physically inspected the build plate" when approving.
+    pub manual_plate_checked: bool,
+    /// When a human approved or denied it.
+    pub resolved_at_unix_ms: Option<u64>,
+    /// Rejection reason or dispatch result, for the card and the agent's poll.
+    pub outcome: Option<String>,
 }
 
-/// Staging seam between the MCP surface and the human approval flow.
+/// Re-validation run under the queue lock before a card turns [`ApprovalStatus::Approved`].
+pub type Revalidate<'a> = &'a dyn Fn(&ApprovalRecord) -> Result<(), PrintError>;
+
+/// Card store shared by the MCP surface (stage, get) and the human UI transport (resolve).
 ///
-/// Agents may only call [`ApprovalQueue::stage`] and [`ApprovalQueue::get`]; there is
-/// deliberately no agent-reachable way to approve. `PRINT-07` (#3) adds approve/deny,
-/// re-validation and dispatch on top of this trait for the human `owo ui print` card.
+/// Agents may only reach [`ApprovalQueue::stage`] and [`ApprovalQueue::get`].
+/// [`ApprovalQueue::resolve`] and [`ApprovalQueue::record_outcome`] must only be wired to the
+/// human `owo ui print` transport, never to an MCP tool or Service RPC method.
 pub trait ApprovalQueue: Send + Sync {
     /// Stores `action` as [`ApprovalStatus::Pending`] with a fresh id and TTL.
+    ///
+    /// Fails closed past [`MAX_PENDING_APPROVALS`] unexpired pending cards.
     fn stage(&self, action: StagedAction) -> Result<ApprovalRecord, PrintError>;
 
     /// Returns the record, reporting a lapsed pending card as [`ApprovalStatus::Expired`].
     fn get(&self, id: &ApprovalId) -> Result<Option<ApprovalRecord>, PrintError>;
+
+    /// Every record, newest first, with expiry applied.
+    fn list(&self) -> Result<Vec<ApprovalRecord>, PrintError>;
+
+    /// Applies a human decision exactly once, under the queue lock.
+    ///
+    /// Fails with [`PrintError::SafetyRejected`] when the card is unknown, not pending, or
+    /// expired (which marks it [`ApprovalStatus::Expired`]). Approving a card that
+    /// [`StagedAction::needs_manual_plate_check`] without `manual_plate_checked` fails and
+    /// leaves it pending. A `revalidate` failure marks it [`ApprovalStatus::Denied`] with the
+    /// reason. Otherwise the card turns `Approved` *before* the caller dispatches, so a retry
+    /// can never replay it.
+    fn resolve(
+        &self,
+        id: &ApprovalId,
+        decision: ApprovalDecision,
+        manual_plate_checked: bool,
+        revalidate: Revalidate<'_>,
+    ) -> Result<ApprovalRecord, PrintError>;
+
+    /// Stores the dispatch result on an [`ApprovalStatus::Approved`] card.
+    fn record_outcome(&self, id: &ApprovalId, outcome: String) -> Result<(), PrintError>;
 }
 
 /// Millisecond Unix clock, injectable for deterministic TTL tests.
@@ -249,6 +326,15 @@ impl ApprovalQueue for InMemoryApprovalQueue {
     fn stage(&self, action: StagedAction) -> Result<ApprovalRecord, PrintError> {
         let now = (self.clock)();
         let mut records = self.lock()?;
+        let pending = records
+            .values()
+            .filter(|r| r.status == ApprovalStatus::Pending && now < r.expires_at_unix_ms)
+            .count();
+        if pending >= MAX_PENDING_APPROVALS {
+            return Err(PrintError::SafetyRejected(format!(
+                "too many pending approvals (max {MAX_PENDING_APPROVALS}); resolve some in owo ui print"
+            )));
+        }
         if records.len() >= MAX_APPROVAL_RECORDS {
             records
                 .retain(|_, r| r.status == ApprovalStatus::Pending && now < r.expires_at_unix_ms);
@@ -264,6 +350,9 @@ impl ApprovalQueue for InMemoryApprovalQueue {
             status: ApprovalStatus::Pending,
             staged_at_unix_ms: now,
             expires_at_unix_ms: now.saturating_add(self.ttl_secs * 1000),
+            manual_plate_checked: false,
+            resolved_at_unix_ms: None,
+            outcome: None,
         };
         records.insert(record.id.clone(), record.clone());
         Ok(record)
@@ -273,11 +362,94 @@ impl ApprovalQueue for InMemoryApprovalQueue {
         let now = (self.clock)();
         let mut records = self.lock()?;
         Ok(records.get_mut(id).map(|record| {
-            if record.status == ApprovalStatus::Pending && now >= record.expires_at_unix_ms {
-                record.status = ApprovalStatus::Expired;
-            }
+            expire(record, now);
             record.clone()
         }))
+    }
+
+    fn list(&self) -> Result<Vec<ApprovalRecord>, PrintError> {
+        let now = (self.clock)();
+        let mut records = self.lock()?;
+        let mut all: Vec<ApprovalRecord> = records
+            .values_mut()
+            .map(|record| {
+                expire(record, now);
+                record.clone()
+            })
+            .collect();
+        all.sort_by_key(|r| std::cmp::Reverse(r.staged_at_unix_ms));
+        Ok(all)
+    }
+
+    fn resolve(
+        &self,
+        id: &ApprovalId,
+        decision: ApprovalDecision,
+        manual_plate_checked: bool,
+        revalidate: Revalidate<'_>,
+    ) -> Result<ApprovalRecord, PrintError> {
+        let now = (self.clock)();
+        let mut records = self.lock()?;
+        let record = records
+            .get_mut(id)
+            .ok_or_else(|| PrintError::SafetyRejected(format!("unknown approval_id '{id}'")))?;
+        expire(record, now);
+        match record.status {
+            ApprovalStatus::Pending => {}
+            ApprovalStatus::Expired => {
+                return Err(PrintError::SafetyRejected(format!(
+                    "approval '{id}' expired; nothing was sent to the printer"
+                )));
+            }
+            ApprovalStatus::Approved | ApprovalStatus::Denied => {
+                return Err(PrintError::SafetyRejected(format!(
+                    "approval '{id}' was already resolved; approvals are single-use"
+                )));
+            }
+        }
+        if decision == ApprovalDecision::Approve
+            && record.action.needs_manual_plate_check()
+            && !manual_plate_checked
+        {
+            return Err(PrintError::SafetyRejected(
+                "camera unavailable: confirm the manual build plate check before approving"
+                    .to_owned(),
+            ));
+        }
+        record.resolved_at_unix_ms = Some(now);
+        record.manual_plate_checked = manual_plate_checked;
+        if decision == ApprovalDecision::Deny {
+            record.status = ApprovalStatus::Denied;
+            record.outcome = Some("denied by user; nothing was sent to the printer".to_owned());
+            return Ok(record.clone());
+        }
+        if let Err(err) = revalidate(record) {
+            record.status = ApprovalStatus::Denied;
+            record.outcome = Some(format!("rejected at approval: {err}"));
+            return Err(err);
+        }
+        record.status = ApprovalStatus::Approved;
+        Ok(record.clone())
+    }
+
+    fn record_outcome(&self, id: &ApprovalId, outcome: String) -> Result<(), PrintError> {
+        let mut records = self.lock()?;
+        match records.get_mut(id) {
+            Some(record) if record.status == ApprovalStatus::Approved => {
+                record.outcome = Some(outcome);
+                Ok(())
+            }
+            _ => Err(PrintError::SafetyRejected(format!(
+                "approval '{id}' is not approved; no outcome recorded"
+            ))),
+        }
+    }
+}
+
+/// Marks a lapsed pending card [`ApprovalStatus::Expired`].
+fn expire(record: &mut ApprovalRecord, now: u64) {
+    if record.status == ApprovalStatus::Pending && now >= record.expires_at_unix_ms {
+        record.status = ApprovalStatus::Expired;
     }
 }
 

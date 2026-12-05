@@ -3,8 +3,9 @@
 //! `owo-printd` Service RPC v1 handler: dispatches the 16 `owo_print_*` tools.
 //!
 //! Read tools run directly. Physical tools validate their input and then only call
-//! [`ApprovalQueue::stage`]; nothing here ever calls `PrinterBackend::send_command` or
-//! `upload_3mf` (dispatch after human approval is `PRINT-07`, #3).
+//! [`ApprovalQueue::stage`]; nothing reachable from a tool call ever calls
+//! `PrinterBackend::send_command` or `upload_3mf`. Dispatch happens only after a human
+//! approves, in [`crate::approve`].
 //!
 //! File arguments are confined: inputs must be regular non-symlink files inside the home
 //! root, slice outputs land only in the private `slices/` dir and never overwrite.
@@ -250,7 +251,7 @@ impl PrintService {
     }
 
     /// Looks up a fleet profile; errors on an invalid or unknown printer id.
-    fn printer(&self, raw_id: &str) -> Result<&PrinterProfile, String> {
+    pub(crate) fn printer(&self, raw_id: &str) -> Result<&PrinterProfile, String> {
         let id = PrinterId::parse(raw_id).map_err(|err| err.to_string())?;
         self.fleet
             .printers
@@ -267,7 +268,7 @@ impl PrintService {
     }
 
     /// Last telemetry the backend has seen; `None` without a backend or before the first report.
-    fn latest_telemetry(&self, id: &PrinterId) -> Option<PrinterTelemetry> {
+    pub(crate) fn latest_telemetry(&self, id: &PrinterId) -> Option<PrinterTelemetry> {
         self.backends
             .get(id)
             .and_then(|b| b.telemetry_receiver().borrow().clone())
@@ -478,6 +479,9 @@ impl PrintService {
             "printer_id": record.action.printer_id,
             "summary": record.action.summary,
             "danger": record.action.danger,
+            "camera_status": record.action.camera_status(),
+            "requires_manual_plate_check": record.action.needs_manual_plate_check(),
+            "outcome": record.outcome,
             "staged_at": utc_rfc3339(record.staged_at_unix_ms),
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
             "can_agent_self_approve": false,
@@ -699,17 +703,24 @@ impl PrintService {
         self.stage(action(tool, profile, vec![cmd], summary, danger), snapshot)
     }
 
-    /// Adds the card context (optional bed snapshot, current telemetry) and stages `action`.
+    /// Adds the card context (bed snapshot when required, current telemetry) and stages
+    /// `action`.
+    ///
+    /// A required snapshot that fails still stages the card, marked camera-unavailable, so
+    /// the human must confirm a manual build plate check before approving.
     fn stage(&self, mut action: StagedAction, with_snapshot: bool) -> ToolResult {
-        if with_snapshot && self.backends.contains_key(&action.printer_id) {
+        if with_snapshot {
+            action.camera_required = true;
             let profile = self.printer(action.printer_id.as_str())?;
             match self.capture_snapshot(profile) {
                 Ok((snapshot, _)) => action.camera_snapshot = Some(snapshot),
-                // The card UI also shows the live feed, so a missing still must not block staging.
-                Err(err) => eprintln!(
-                    "owo-printd: card snapshot skipped for {}: {err}",
-                    action.printer_id
-                ),
+                Err(err) => {
+                    eprintln!(
+                        "owo-printd: camera unavailable for {}: {err}",
+                        action.printer_id
+                    );
+                    action.camera_error = Some(err);
+                }
             }
         }
         action.current_telemetry = self.latest_telemetry(&action.printer_id);
@@ -725,7 +736,9 @@ impl PrintService {
             "ui_command": "owo ui print",
             "summary": record.action.summary,
             "danger": record.action.danger,
+            "camera_status": record.action.camera_status(),
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
+            "expires_at_secs": record.expires_at_unix_ms / 1000,
         }))
     }
 }
@@ -747,6 +760,9 @@ fn action(
         danger,
         camera_snapshot: None,
         current_telemetry: None,
+        printer_lan_ip: profile.lan_ip,
+        camera_required: false,
+        camera_error: None,
     }
 }
 
@@ -779,7 +795,7 @@ fn unique_stem() -> String {
 }
 
 /// Lowercase hex encoding.
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1064,7 +1080,9 @@ fn local_path(field: &str, raw: &str) -> Result<PathBuf, String> {
 }
 
 /// Keeps thumbnail metadata but drops PNG bytes so responses stay under the 1 MiB frame cap.
-fn without_thumbnail_bytes(mut manifest: SlicedArchiveManifest) -> SlicedArchiveManifest {
+pub(crate) fn without_thumbnail_bytes(
+    mut manifest: SlicedArchiveManifest,
+) -> SlicedArchiveManifest {
     for thumb in manifest
         .plates
         .iter_mut()

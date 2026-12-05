@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Human side of the Physical Safety Gate: card views, approve/deny, re-validation, and
+//! dispatch to `PrinterBackend`.
+//!
+//! Only the human `owo ui print` transport (PRINT-08 #1) may call these methods. They are
+//! deliberately absent from `ServiceHandler` and the MCP catalog, so no agent can approve.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use owo_print_core::{
+    ApprovalDecision, ApprovalId, ApprovalRecord, ApprovalStatus, CAMERA_UNAVAILABLE_BANNER,
+    LanGuard, PrintError, PrinterCommand, PrinterModel, StagedUpload, TempCaps,
+};
+use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::service::{
+    BACKEND_NOT_CONNECTED, PrintService, hex, utc_rfc3339, without_thumbnail_bytes,
+};
+
+impl PrintService {
+    /// Every card, newest first, as `{ "approvals": [card, …] }` for the UI list.
+    pub fn approval_cards(&self) -> Result<Value, String> {
+        let records = self.approvals.list().map_err(|err| err.to_string())?;
+        let cards: Vec<Value> = records.iter().map(|r| self.card_view(r)).collect();
+        Ok(json!({ "approvals": cards }))
+    }
+
+    /// One card's full inspection payload; errors on a malformed or unknown id.
+    pub fn approval_card(&self, id: &str) -> Result<Value, String> {
+        let id = ApprovalId::parse(id).map_err(|err| err.to_string())?;
+        let record = self
+            .approvals
+            .get(&id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("unknown approval_id '{id}'"))?;
+        Ok(self.card_view(&record))
+    }
+
+    /// Applies a human decision, then dispatches an approved card to the printer.
+    ///
+    /// Human UI transport only. Every staging invariant is re-checked under the queue lock
+    /// before the card turns approved, and the card is single-use. Returns the updated card;
+    /// errors when the decision is refused or dispatch fails (the card's `outcome` says why).
+    pub fn resolve_approval(
+        &self,
+        id: &str,
+        decision: ApprovalDecision,
+        manual_plate_checked: bool,
+    ) -> Result<Value, String> {
+        let id = ApprovalId::parse(id).map_err(|err| err.to_string())?;
+        let revalidate =
+            |record: &ApprovalRecord| self.revalidate(record).map_err(PrintError::SafetyRejected);
+        let resolved = self
+            .approvals
+            .resolve(&id, decision, manual_plate_checked, &revalidate);
+        let record = match resolved {
+            Ok(record) => record,
+            Err(err) => {
+                self.discard_upload_if_closed(&id);
+                return Err(err.to_string());
+            }
+        };
+        let dispatched = if record.status == ApprovalStatus::Approved {
+            let result = self.dispatch_approved(&record);
+            let outcome = match &result {
+                Ok(done) => done.clone(),
+                Err(err) => format!("dispatch failed: {err}"),
+            };
+            self.approvals
+                .record_outcome(&id, outcome)
+                .map_err(|err| err.to_string())?;
+            result.map(|_| ())
+        } else {
+            Ok(())
+        };
+        self.discard_upload_if_closed(&id);
+        dispatched?;
+        self.approval_card(id.as_str())
+    }
+
+    /// Re-checks everything staging checked, against the current fleet and live telemetry.
+    fn revalidate(&self, record: &ApprovalRecord) -> Result<(), String> {
+        let action = &record.action;
+        let profile = self.printer(action.printer_id.as_str())?;
+        if profile.lan_ip != action.printer_lan_ip {
+            return Err(format!(
+                "printer '{}' LAN IP changed since staging",
+                profile.id
+            ));
+        }
+        LanGuard::strict()
+            .validate_ip(IpAddr::V4(profile.lan_ip.addr()))
+            .map_err(|err| err.to_string())?;
+
+        let caps = TempCaps::for_model(&profile.model);
+        let max_nozzle_index = u8::from(matches!(
+            profile.model,
+            PrinterModel::H2C | PrinterModel::H2D
+        ));
+        let mut starts = 0;
+        for cmd in &action.commands {
+            match cmd {
+                PrinterCommand::SetNozzleTemp {
+                    extruder_index,
+                    target_c,
+                } => {
+                    if *extruder_index > max_nozzle_index {
+                        return Err(format!("nozzle index {extruder_index} out of range"));
+                    }
+                    caps.validate_nozzle(f64::from(*target_c))
+                        .map_err(|err| err.to_string())?;
+                }
+                PrinterCommand::SetBedTemp { target_c } => {
+                    caps.validate_bed(f64::from(*target_c))
+                        .map_err(|err| err.to_string())?;
+                }
+                PrinterCommand::SetChamberTemp { target_c } => {
+                    caps.validate_chamber(f64::from(*target_c))
+                        .map_err(|err| err.to_string())?;
+                }
+                PrinterCommand::SendGcodeLine {
+                    gcode,
+                    allow_while_running,
+                } => {
+                    let normalized = self
+                        .gcode_filter
+                        .validate_lines(std::slice::from_ref(gcode), &caps)
+                        .map_err(|err| err.to_string())?;
+                    if *allow_while_running || normalized.first() != Some(gcode) {
+                        return Err("G-code line differs from what staging produced".to_owned());
+                    }
+                }
+                PrinterCommand::SetLight { node, .. } if node != "chamber_light" => {
+                    return Err(format!("light node '{node}' is not allowed"));
+                }
+                PrinterCommand::StartProjectFile(req) => {
+                    starts += 1;
+                    let upload = action
+                        .upload
+                        .as_ref()
+                        .ok_or("print start has no staged upload")?;
+                    if upload.target.remote_filename != req.file {
+                        return Err("print start names a different file than the upload".into());
+                    }
+                    if let (Some(mapping), Some(t)) =
+                        (&req.ams_mapping, self.latest_telemetry(&profile.id))
+                    {
+                        mapping
+                            .validate(&t.ams_units, t.vt_tray.is_some())
+                            .map_err(|err| err.to_string())?;
+                    }
+                }
+                PrinterCommand::PushAll => {
+                    return Err("push_all is never staged for approval".to_owned());
+                }
+                PrinterCommand::SetLight { .. }
+                | PrinterCommand::Pause
+                | PrinterCommand::Resume
+                | PrinterCommand::Stop
+                | PrinterCommand::SetSpeedProfile(_) => {}
+            }
+        }
+        match (&action.upload, starts) {
+            (None, 0) => Ok(()),
+            (Some(upload), 1) if action.commands.len() == 1 => self.verify_upload(upload),
+            _ => Err("an upload must pair with exactly one print start".to_owned()),
+        }
+    }
+
+    /// Re-hashes the frozen copy (no symlinks, inside `uploads/`) against the staged digest.
+    fn verify_upload(&self, upload: &StagedUpload) -> Result<(), String> {
+        let in_upload_dir = upload.local_path.parent() == Some(self.upload_dir.as_path());
+        if !in_upload_dir {
+            return Err("staged upload is outside the private uploads dir".to_owned());
+        }
+        let (sha256_hex, size_bytes) = hash_nofollow(&upload.local_path, MAX_ARCHIVE_FILE_BYTES)
+            .map_err(|err| format!("staged upload unreadable: {err}"))?;
+        if sha256_hex != upload.sha256_hex || size_bytes != upload.size_bytes {
+            return Err(
+                "staged .3mf changed since staging (sha256 mismatch); print refused".to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Uploads (if any), checks the uploaded digest, then sends the commands in order.
+    fn dispatch_approved(&self, record: &ApprovalRecord) -> Result<String, String> {
+        let backend = Arc::clone(
+            self.backends
+                .get(&record.action.printer_id)
+                .ok_or_else(|| BACKEND_NOT_CONNECTED.to_owned())?,
+        );
+        let action = record.action.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("dispatch runtime: {err}"))?;
+        runtime.block_on(async move {
+            if let Some(upload) = &action.upload {
+                let sent = backend
+                    .upload_3mf(
+                        &upload.local_path,
+                        upload.target.clone(),
+                        Box::new(|_, _| {}),
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if sent.sha256_hex != upload.sha256_hex {
+                    return Err(
+                        "uploaded bytes differ from the approved file; print not started"
+                            .to_owned(),
+                    );
+                }
+            }
+            for cmd in &action.commands {
+                backend
+                    .send_command(cmd.clone())
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(format!(
+                "dispatched {} command(s) to {}",
+                action.commands.len(),
+                action.printer_id
+            ))
+        })
+    }
+
+    /// Deletes a closed card's frozen upload copy; it can never be sent again.
+    fn discard_upload_if_closed(&self, id: &ApprovalId) {
+        let Ok(Some(record)) = self.approvals.get(id) else {
+            return;
+        };
+        if record.status == ApprovalStatus::Pending {
+            return;
+        }
+        if let Some(upload) = record.action.upload
+            && let Err(err) = fs::remove_file(&upload.local_path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("owo-printd: could not remove closed upload copy: {err}");
+        }
+    }
+
+    /// The card payload `owo ui print` renders. Printer identity is an explicit allowlist,
+    /// so no credential can ride along.
+    fn card_view(&self, record: &ApprovalRecord) -> Value {
+        let action = &record.action;
+        let profile = self.printer(action.printer_id.as_str()).ok();
+        let caps = profile.map(|p| TempCaps::for_model(&p.model));
+        let plate_index = action.commands.iter().find_map(|cmd| match cmd {
+            PrinterCommand::StartProjectFile(req) => Some(req.plate_index),
+            _ => None,
+        });
+        let upload = action.upload.as_ref().map(|u| {
+            let plate = inspect_3mf(&u.local_path)
+                .ok()
+                .map(without_thumbnail_bytes)
+                .and_then(|m| m.plates.into_iter().find(|p| Some(p.index) == plate_index));
+            json!({
+                "file": u.target.remote_filename,
+                "sha256": u.sha256_hex,
+                "size_bytes": u.size_bytes,
+                "plate": plate,
+            })
+        });
+        let needs_check = action.needs_manual_plate_check();
+        json!({
+            "approval_id": record.id,
+            "status": record.status,
+            "tool": action.tool,
+            "summary": action.summary,
+            "danger": action.danger,
+            "printer": profile.map(|p| json!({
+                "id": p.id,
+                "name": p.name,
+                "model": p.model,
+                "serial": p.serial,
+                "lan_ip": p.lan_ip,
+            })),
+            "commands": action.commands,
+            "temp_caps": caps.map(|c| json!({
+                "nozzle_c": c.nozzle_c,
+                "bed_c": c.bed_c,
+                "chamber_c": c.chamber_c,
+            })),
+            "current_telemetry": action.current_telemetry,
+            "camera": {
+                "status": action.camera_status(),
+                "banner": needs_check.then_some(CAMERA_UNAVAILABLE_BANNER),
+                "error": action.camera_error,
+                "snapshot": action.camera_snapshot.as_ref().map(|s| json!({
+                    "path": s.path,
+                    "sha256": s.sha256_hex,
+                    "captured_at": utc_rfc3339(s.captured_at_unix_ms),
+                    "captured_at_secs": s.captured_at_unix_ms / 1000,
+                })),
+            },
+            "upload": upload,
+            "requires_manual_plate_check": needs_check,
+            "manual_plate_checked": record.manual_plate_checked,
+            "staged_at_secs": record.staged_at_unix_ms / 1000,
+            "expires_at_secs": record.expires_at_unix_ms / 1000,
+            "expires_at": utc_rfc3339(record.expires_at_unix_ms),
+            "resolved_at_secs": record.resolved_at_unix_ms.map(|ms| ms / 1000),
+            "outcome": record.outcome,
+            "can_agent_self_approve": false,
+        })
+    }
+}
+
+/// SHA-256 and size of at most `max_bytes` of `path`, opened `O_NOFOLLOW`.
+///
+/// Fails if `path` is a symlink, not a regular file, or larger than `max_bytes`.
+fn hash_nofollow(path: &Path, max_bytes: u64) -> io::Result<(String, u64)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut reader = file.take(max_bytes + 1);
+    let mut hasher = Sha256::new();
+    let size = io::copy(&mut reader, &mut hasher)?;
+    if size > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file too large",
+        ));
+    }
+    Ok((hex(&hasher.finalize()), size))
+}

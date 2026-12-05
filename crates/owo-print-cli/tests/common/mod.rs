@@ -1,23 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Shared fixtures: short private temp dirs under Cargo's target tmp, a recording sim
-//! printer backend, and a fleet with one H2C.
+//! printer backend, a two-printer fleet, and a minimal sliced archive.
 
 #![allow(dead_code)]
 
 use std::fs::{self, DirBuilder};
-use std::io;
+use std::io::{self, Cursor, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use owo_print_cli::paths::Paths;
+use owo_print_cli::service::PrintService;
 use owo_print_core::{
-    CameraFrame, CameraFrameFormat, CameraFrameStream, FleetConfig, PrintError, PrinterBackend,
-    PrinterCommand, PrinterTelemetry, ProgressCallback, UploadTarget, UploadedProjectFile,
+    CameraFrame, CameraFrameFormat, CameraFrameStream, FleetConfig, GcodeState, NozzleState,
+    PrintError, PrinterBackend, PrinterCommand, PrinterId, PrinterTelemetry, ProgressCallback,
+    UploadTarget, UploadedProjectFile,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+/// Fallible helper return type, so failures propagate with `?`.
+pub type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Test return type, so failures propagate with `?` instead of panicking.
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -86,10 +95,12 @@ pub struct SimBackend {
     pub telemetry: watch::Sender<Option<PrinterTelemetry>>,
     /// Every command sent, in order.
     pub commands: Mutex<Vec<PrinterCommand>>,
-    /// Count of upload attempts; each one fails.
+    /// Count of upload attempts.
     pub uploads: AtomicUsize,
-    /// JPEG bytes served as the single camera frame.
+    /// JPEG bytes served as the single camera frame; empty means the camera is offline.
     pub frame: Vec<u8>,
+    /// Report a wrong digest for the uploaded bytes, as if the file changed mid-transfer.
+    pub corrupt_upload: AtomicBool,
 }
 
 impl SimBackend {
@@ -101,6 +112,7 @@ impl SimBackend {
             commands: Mutex::new(Vec::new()),
             uploads: AtomicUsize::new(0),
             frame,
+            corrupt_upload: AtomicBool::new(false),
         }
     }
 
@@ -135,15 +147,32 @@ impl PrinterBackend for SimBackend {
 
     async fn upload_3mf(
         &self,
-        _local_path: &Path,
-        _target: UploadTarget,
+        local_path: &Path,
+        target: UploadTarget,
         _on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         self.uploads.fetch_add(1, Ordering::SeqCst);
-        Err(PrintError::ProtocolError("sim upload".to_owned()))
+        let bytes = fs::read(local_path)?;
+        let sha256_hex = if self.corrupt_upload.load(Ordering::SeqCst) {
+            "f".repeat(64)
+        } else {
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        Ok(UploadedProjectFile {
+            remote_path: target.remote_filename.clone(),
+            project_url: format!("ftp://{}", target.remote_filename),
+            bytes_written: bytes.len() as u64,
+            sha256_hex,
+        })
     }
 
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
+        if self.frame.is_empty() {
+            return Err(PrintError::ProtocolError("camera offline".to_owned()));
+        }
         let (tx, rx) = mpsc::channel(1);
         tx.send(Ok(CameraFrame {
             format: CameraFrameFormat::Jpeg,
@@ -156,4 +185,64 @@ impl PrinterBackend for SimBackend {
         .map_err(|_| PrintError::ProtocolError("camera channel closed".to_owned()))?;
         Ok(rx)
     }
+}
+
+/// Running print on one hardened-steel nozzle at 215/220 C, bed at 55 C.
+pub fn h2c_telemetry() -> PrinterTelemetry {
+    PrinterTelemetry {
+        gcode_state: GcodeState::Running,
+        bed_temp_c: Some(55.0),
+        nozzles: vec![NozzleState {
+            index: 0,
+            temp_c: 215.0,
+            target_temp_c: 220.0,
+            nozzle_type: "hardened_steel".to_owned(),
+            nozzle_diameter_mm: 0.4,
+            is_active: true,
+        }],
+        ..PrinterTelemetry::default()
+    }
+}
+
+/// Service over [`fleet`] with a [`SimBackend`] on `h2c-desk` serving a minimal JPEG.
+///
+/// `p1s-shelf` gets no backend.
+pub fn service_with_sim(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
+    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    let sim = Arc::new(SimBackend::new(
+        Some(h2c_telemetry()),
+        vec![0xFF, 0xD8, 0xFF, 0xD9],
+    ));
+    service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, sim.clone());
+    Ok((service, sim))
+}
+
+/// Writes `bytes` to `path`, creating parent dirs, and returns the path.
+pub fn write_file(path: &Path, bytes: &[u8]) -> BoxResult<PathBuf> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)?;
+    Ok(path.to_path_buf())
+}
+
+/// Smallest archive `inspect_3mf` accepts: one plate with heater targets in its header.
+pub fn sliced_archive(nozzle_c: u32) -> BoxResult<Vec<u8>> {
+    let slice_info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<config><plate><metadata key="index" value="1"/></plate></config>"#;
+    let gcode = format!(
+        "; HEADER_BLOCK_START\n; nozzle_temperature = {nozzle_c}\n; bed_temperature = 60\nG28\n"
+    );
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        zip.start_file("Metadata/slice_info.config", SimpleFileOptions::default())?;
+        zip.write_all(slice_info.as_bytes())?;
+        zip.start_file("Metadata/plate_1.gcode", SimpleFileOptions::default())?;
+        zip.write_all(gcode.as_bytes())?;
+        zip.finish()?;
+    }
+    Ok(cursor.into_inner())
 }

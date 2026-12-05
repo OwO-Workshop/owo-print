@@ -7,34 +7,25 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Cursor, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use common::{SimBackend, TestDir, TestResult, fleet};
+use common::{BoxResult, TestDir, TestResult, service_with_sim, sliced_archive, write_file};
 use owo_print_cli::catalog;
 use owo_print_cli::ipc::{PeerCredentials, ServiceHandler, ToolCallResult};
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{BACKEND_NOT_CONNECTED, PrintService, load_fleet};
-use owo_print_core::{
-    ApprovalId, FleetConfig, GcodeState, LightMode, NozzleState, PrinterCommand, PrinterId,
-    PrinterTelemetry, SpeedProfile,
-};
+use owo_print_core::{ApprovalId, FleetConfig, LightMode, PrinterCommand, SpeedProfile};
 use owo_print_slicer::{
     ModelInfo, SliceOutput, SliceRequest, SlicedArchiveManifest, SlicerBackend, SlicerError,
     SlicerKind, SlicerProbe,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use zip::ZipWriter;
-use zip::write::SimpleFileOptions;
-
-/// Fallible helper return type, so failures propagate with `?`.
-type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Tools that run directly without staging an approval.
 const READ_TOOLS: [&str; 8] = [
@@ -89,66 +80,6 @@ fn sha_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-/// Running print on one hardened-steel nozzle at 215/220 C, bed at 55 C.
-fn h2c_telemetry() -> PrinterTelemetry {
-    PrinterTelemetry {
-        gcode_state: GcodeState::Running,
-        bed_temp_c: Some(55.0),
-        nozzles: vec![NozzleState {
-            index: 0,
-            temp_c: 215.0,
-            target_temp_c: 220.0,
-            nozzle_type: "hardened_steel".to_owned(),
-            nozzle_diameter_mm: 0.4,
-            is_active: true,
-        }],
-        ..PrinterTelemetry::default()
-    }
-}
-
-/// Service over [`fleet`] with a [`SimBackend`] on `h2c-desk` serving a minimal JPEG.
-///
-/// `p1s-shelf` gets no backend.
-fn service_with_sim(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
-    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
-    let sim = Arc::new(SimBackend::new(
-        Some(h2c_telemetry()),
-        vec![0xFF, 0xD8, 0xFF, 0xD9],
-    ));
-    service
-        .backends
-        .insert(PrinterId::parse("h2c-desk")?, sim.clone());
-    Ok((service, sim))
-}
-
-/// Writes `bytes` to `path`, creating parent dirs, and returns the path.
-fn write_file(path: &Path, bytes: &[u8]) -> BoxResult<PathBuf> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, bytes)?;
-    Ok(path.to_path_buf())
-}
-
-/// Smallest archive `inspect_3mf` accepts: one plate with heater targets in its header.
-fn sliced_archive(nozzle_c: u32) -> BoxResult<Vec<u8>> {
-    let slice_info = r#"<?xml version="1.0" encoding="UTF-8"?>
-<config><plate><metadata key="index" value="1"/></plate></config>"#;
-    let gcode = format!(
-        "; HEADER_BLOCK_START\n; nozzle_temperature = {nozzle_c}\n; bed_temperature = 60\nG28\n"
-    );
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut zip = ZipWriter::new(&mut cursor);
-        zip.start_file("Metadata/slice_info.config", SimpleFileOptions::default())?;
-        zip.write_all(slice_info.as_bytes())?;
-        zip.start_file("Metadata/plate_1.gcode", SimpleFileOptions::default())?;
-        zip.write_all(gcode.as_bytes())?;
-        zip.finish()?;
-    }
-    Ok(cursor.into_inner())
 }
 
 /// `owo-control` `normalize_wire_tool_name("print", name)` acceptance rules.
