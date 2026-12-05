@@ -33,7 +33,7 @@ pub use ftps::{
     validate_3mf_file,
 };
 
-pub use moonraker::{MOONRAKER_TLS_PORT, MoonrakerBackend};
+pub use moonraker::{MOONRAKER_TLS_PORT, MoonrakerBackend, WEBCAM_TLS_PORT};
 pub use mqtt::client::{BambuMqttClient, BambuMqttConfig, MqttSessionError};
 pub use mqtt::commands::{build_command_bytes, build_command_json, validate_ams_mapping_preflight};
 pub use mqtt::schema::{
