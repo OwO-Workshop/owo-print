@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `owo-printd` Service RPC v1 handler: dispatches the 22 `owo_print_*` tools.
+//! `owo-printd` Service RPC v1 handler: dispatches the 23 `owo_print_*` tools.
 //!
 //! Read tools run directly. Physical tools validate their input and then only call
 //! [`ApprovalQueue::stage`]; nothing reachable from a tool call ever calls
@@ -189,12 +189,12 @@ impl PrintService {
     /// Disconnects every printer whose last live call is at least `idle` old, except those
     /// with a `Printing` plate, and returns how many it disconnected. A failed disconnect is
     /// logged and the printer still counts as idle.
+    ///
+    /// Fails, disconnecting nothing, when `queue.json` is unreadable: a printing printer
+    /// can't be told apart then.
     pub fn disconnect_idle(&self, idle: Duration) -> Result<usize, String> {
         // Explicit rather than relying on the watch's stamps, which a 1-4 s idle timeout outruns.
-        let printing = self.printing_plates().unwrap_or_else(|err| {
-            eprintln!("owo-printd: idle reaper ignores the plate gate: {err}");
-            Vec::new()
-        });
+        let printing = self.printing_plates()?;
         let stale: Vec<PrinterId> = {
             let mut used = self
                 .last_used
@@ -249,7 +249,7 @@ impl PrintService {
             "owo_print_get_status" => {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
                 let telemetry = self.telemetry(profile)?;
-                self.observe_plate(&profile.id, &telemetry.gcode_state);
+                self.observe_plate(&profile.id, &telemetry);
                 let mut status = to_json(&telemetry)?;
                 status["telemetry_age_ms"] = json!(telemetry_age_ms(Some(&telemetry)));
                 Ok(status)
@@ -372,16 +372,23 @@ impl PrintService {
             .and_then(|b| b.telemetry_receiver().borrow().clone())
     }
 
+    /// Stamps `id` as used now, so the idle reaper disconnects it only after it goes quiet.
+    /// Call on every path that may (re)connect a printer.
+    pub(crate) fn mark_used(&self, id: &PrinterId) -> Result<(), String> {
+        self.last_used
+            .lock()
+            .map_err(|_| "last-use lock poisoned".to_owned())?
+            .insert(id.clone(), Instant::now());
+        Ok(())
+    }
+
     /// Connects the printer if needed and returns its telemetry, waiting for the first report.
     ///
     /// Connect plus wait are bounded by `[daemon].connect_timeout_ms`; the call stamps the
     /// printer as used so the idle reaper can later disconnect it.
     pub(crate) fn telemetry(&self, profile: &PrinterProfile) -> Result<PrinterTelemetry, String> {
         let backend = Arc::clone(self.backend(profile)?);
-        self.last_used
-            .lock()
-            .map_err(|_| "last-use lock poisoned".to_owned())?
-            .insert(profile.id.clone(), Instant::now());
+        self.mark_used(&profile.id)?;
         let limit = Duration::from_millis(self.fleet.daemon.connect_timeout_ms);
         first_report(backend.as_ref(), &profile.id, limit)
     }
@@ -394,10 +401,7 @@ impl PrintService {
     /// closes, or no fresh report arrives in time.
     pub(crate) fn refresh_telemetry(&self, profile: &PrinterProfile) -> Result<(), String> {
         let backend = Arc::clone(self.backend(profile)?);
-        self.last_used
-            .lock()
-            .map_err(|_| "last-use lock poisoned".to_owned())?
-            .insert(profile.id.clone(), Instant::now());
+        self.mark_used(&profile.id)?;
         let limit = Duration::from_millis(self.fleet.daemon.connect_timeout_ms);
         runtime()?.block_on(async move {
             let refresh = async {

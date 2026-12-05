@@ -62,7 +62,8 @@ impl PrintService {
     /// `spawn_blocking`; called inside a runtime it errors instead of panicking. Hashing the
     /// staged `.3mf` holds the card store's lock, so other card calls wait for it. A start or
     /// resume card also holds the `queue.json` lock until it is resolved, and is refused (left
-    /// pending) while the plate gate forbids it.
+    /// pending) while the plate gate forbids it; an approved start takes the plate under that
+    /// lock before dispatch (`PrintQueue::take_for_start`).
     pub fn resolve_approval(
         &self,
         id: &str,
@@ -116,7 +117,6 @@ impl PrintService {
         let resolved = self
             .approvals
             .resolve(&id, decision, manual_plate_checked, &revalidate);
-        drop(plate_lock);
         let record = match resolved {
             Ok(record) => record,
             Err(err) => {
@@ -124,13 +124,31 @@ impl PrintService {
                 return Err(err.to_string());
             }
         };
-        let dispatched = if record.status == ApprovalStatus::Approved {
+        let approved = record.status == ApprovalStatus::Approved;
+        let starts = record
+            .action
+            .commands
+            .iter()
+            .any(|c| matches!(c, PrinterCommand::StartProjectFile(_)));
+        // An approved start takes the plate under check_plate's queue lock before anything is
+        // sent, so the queue can't offer its next job onto it; a failed dispatch leaves the
+        // plate locked, as a queue start does.
+        let took = match &plate_lock {
+            Some(lock) if approved && starts => lock
+                .update(|q| q.take_for_start(&record.action.printer_id, id.as_str()))
+                .map_err(|err| format!("plate not taken, nothing sent: {err}")),
+            _ => Ok(()),
+        };
+        drop(plate_lock);
+        let dispatched = if approved {
             // A plate-clear card unlocks the queue's plate gate and sends nothing to the printer.
-            let result = if record.action.tool == PLATE_CLEAR_TOOL {
-                self.clear_plate(&record)
-            } else {
-                self.dispatch_approved(&record)
-            };
+            let result = took.and_then(|()| {
+                if record.action.tool == PLATE_CLEAR_TOOL {
+                    self.clear_plate(&record)
+                } else {
+                    self.dispatch_approved(&record)
+                }
+            });
             let outcome = match &result {
                 Ok(done) => done.clone(),
                 Err(err) => format!("dispatch failed: {err}"),
@@ -348,14 +366,18 @@ impl PrintService {
                 .ok_or_else(|| BACKEND_NOT_CONNECTED.to_owned())?,
         );
         let action = record.action.clone();
+        let printer = action.printer_id.clone();
         // One dispatch at a time, so two approved uploads of the same file name can't
         // interleave between one card's upload and its start.
         let _one_dispatch = self
             .dispatch_lock
             .lock()
             .map_err(|_| "dispatch lock poisoned".to_owned())?;
+        // The connect below may revive an idle-disconnected printer; unstamped, it would never
+        // be reaped again. Stamped again after, since a long upload can outlast the idle timeout.
+        self.mark_used(&printer)?;
         // The shared runtime keeps the MQTT event loop alive past this call.
-        crate::service::runtime()?.block_on(async move {
+        let dispatched = crate::service::runtime()?.block_on(async move {
             backend.connect().await.map_err(|err| err.to_string())?;
             if let Some(upload) = &action.upload {
                 let sent = backend
@@ -385,7 +407,9 @@ impl PrintService {
                 action.commands.len(),
                 action.printer_id
             ))
-        })
+        });
+        self.mark_used(&printer)?;
+        dispatched
     }
 
     /// The card's copy sits directly in `uploads/`; card files on disk can be tampered with,

@@ -12,19 +12,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{
     BoxResult, SimBackend, TestDir, TestResult, h2c_telemetry, service_with_sim, sliced_archive,
     write_file,
 };
+use owo_print_cli::daemon::new_error;
 use owo_print_cli::queue_cmd;
 use owo_print_cli::queue_store::QueueStore;
 use owo_print_cli::queue_tools::tool_result;
 use owo_print_cli::service::PrintService;
 use owo_print_core::{
-    ApprovalDecision, GcodeState, JobEnd, MAX_PENDING_APPROVALS, PlateReadiness, PrinterId,
-    PrinterTelemetry,
+    ApprovalDecision, GcodeState, JobEnd, MAX_PENDING_APPROVALS, MAX_TELEMETRY_AGE, PlateReadiness,
+    PrinterId, PrinterTelemetry,
 };
 use serde_json::{Value, json};
 
@@ -552,4 +553,137 @@ fn a_queue_start_card_from_an_older_plate_state_cannot_start() -> TestResult {
     service.resolve_approval(&approval_id(&second)?, ApprovalDecision::Approve, false)?;
     assert_eq!(sim.uploads.load(Ordering::SeqCst), 1);
     Ok(())
+}
+
+#[test]
+fn an_approved_adhoc_start_locks_the_plate_so_the_queue_cannot_offer_onto_it() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    let denied = adhoc_start(&service, &dir, "two.gcode.3mf")?;
+    service.resolve_approval(&approval_id(&denied)?, ApprovalDecision::Deny, false)?;
+    assert_eq!(
+        plate(&service)?,
+        PlateReadiness::Ready,
+        "a denial takes nothing"
+    );
+
+    let adhoc = adhoc_start(&service, &dir, "two.gcode.3mf")?;
+    service.resolve_approval(&approval_id(&adhoc)?, ApprovalDecision::Approve, false)?;
+    assert_eq!(sim.uploads.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::Printing { started: false, .. }
+    ));
+    add(&service, &dir, "one.gcode.3mf")?;
+    let next = queue(&service, &["start", "--printer", "h2c-desk"]);
+    assert!(next.is_err_and(|e| e.contains("printing")));
+
+    set_state(&sim, GcodeState::Running);
+    assert_eq!(service.watch_plates()?, 1, "the ad-hoc print is watched");
+    set_state(&sim, GcodeState::Finish);
+    service.watch_plates()?;
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::AwaitingPlateClear {
+            reason: JobEnd::Finished,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+/// Puts `state` on the sim printer, stamped older than `MAX_TELEMETRY_AGE` (as during an MQTT
+/// reconnect).
+fn set_stale_state(sim: &SimBackend, state: GcodeState) -> BoxResult<()> {
+    let mut telemetry = PrinterTelemetry {
+        gcode_state: state,
+        ..h2c_telemetry()
+    };
+    telemetry.received_at = Some(
+        Instant::now()
+            .checked_sub(MAX_TELEMETRY_AGE + Duration::from_secs(1))
+            .ok_or("clock too young")?,
+    );
+    sim.telemetry.send_replace(Some(telemetry));
+    Ok(())
+}
+
+#[test]
+fn stale_telemetry_never_moves_the_plate() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    add(&service, &dir, "one.gcode.3mf")?;
+    queue(&service, &["start", "--printer", "h2c-desk"])?;
+    set_stale_state(&sim, GcodeState::Running)?;
+    assert_eq!(service.watch_plates()?, 0, "stale telemetry is skipped");
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::Printing { started: false, .. }
+    ));
+    set_state(&sim, GcodeState::Running);
+    assert_eq!(service.watch_plates()?, 1);
+
+    set_stale_state(&sim, GcodeState::Finish)?;
+    service.watch_plates()?;
+    let status = service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" }));
+    assert!(!status.is_error);
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::Printing { started: true, .. }
+    ));
+    set_state(&sim, GcodeState::Finish);
+    service.watch_plates()?;
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::AwaitingPlateClear { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_corrupt_queue_file_blocks_adhoc_starts_and_names_the_file_and_the_fix() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    add(&service, &dir, "one.gcode.3mf")?;
+    fs::write(&service.queue_file, b"{not json")?;
+    let path = service.queue_file.display().to_string();
+    let named = |e: &String| e.contains(&path) && e.contains("move it aside");
+    let start = adhoc_start(&service, &dir, "two.gcode.3mf");
+    assert!(start.is_err_and(|e| named(&e)), "fail closed");
+    assert!(service.watch_plates().is_err_and(|e| named(&e)));
+    // Without the plate states, the reaper can't tell a printing printer: it drops nobody.
+    let status = service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" }));
+    assert!(!status.is_error, "connects and stamps the printer");
+    assert!(
+        service
+            .disconnect_idle(Duration::ZERO)
+            .is_err_and(|e| named(&e))
+    );
+    assert_eq!(sim.disconnects.load(Ordering::SeqCst), 0);
+    assert_eq!(sim.mutations(), 0);
+    Ok(())
+}
+
+#[test]
+fn the_plate_watch_logs_each_distinct_error_once() {
+    let mut last = None;
+    let corrupt = || Some("queue file is corrupt".to_owned());
+    assert_eq!(new_error(&mut last, corrupt()), corrupt());
+    assert_eq!(
+        new_error(&mut last, corrupt()),
+        None,
+        "same error, no new line"
+    );
+    let other = Some("queue file: permission denied".to_owned());
+    assert_eq!(new_error(&mut last, other.clone()), other);
+    assert_eq!(
+        new_error(&mut last, None),
+        None,
+        "a clean sweep logs nothing"
+    );
+    assert_eq!(
+        new_error(&mut last, corrupt()),
+        corrupt(),
+        "an error after a recovery logs again"
+    );
 }

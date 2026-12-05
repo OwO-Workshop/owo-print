@@ -326,6 +326,31 @@ impl PrintQueue {
         Err(locked(printer, &plate))
     }
 
+    /// Takes the plate for human-approved start card `card`, before anything is sent: a
+    /// `Ready` plate (an ad-hoc start) goes `Printing`, not yet started, under a fresh job id
+    /// that names no queued job, so the queue can't offer its next job onto it. A plate a
+    /// queue start already locked for `card` is left as it is. Fails as [`Self::may_start`].
+    pub fn take_for_start(&mut self, printer: &PrinterId, card: &str) -> Result<(), PrintError> {
+        self.may_start(printer, Some(card))?;
+        if self.plate(printer) != PlateReadiness::Ready {
+            return Ok(());
+        }
+        let job_id = JobId(self.next_job_id);
+        self.next_job_id = self
+            .next_job_id
+            .checked_add(1)
+            .ok_or_else(|| err("job ids exhausted"))?;
+        self.disarm(printer);
+        self.plates.insert(
+            printer.clone(),
+            PlateReadiness::Printing {
+                job_id,
+                started: false,
+            },
+        );
+        Ok(())
+    }
+
     /// Whether a paused print on `printer` may resume: refused once the job has ended
     /// (`AwaitingPlateClear`), since the plate may no longer hold it.
     pub fn may_resume(&self, printer: &PrinterId) -> Result<(), PrintError> {

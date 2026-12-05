@@ -785,3 +785,25 @@ fn card_view_carries_the_inspection_payload_without_secrets() -> TestResult {
     assert!(service.approval_card("apr_x").is_err());
     Ok(())
 }
+
+#[test]
+fn a_dispatch_reconnect_is_stamped_so_the_idle_reaper_can_drop_it() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    let id = stage(
+        &service,
+        "owo_print_stop_print",
+        json!({ "printer_id": "h2c-desk" }),
+    )?;
+    // Reaps staging's own use, so only the dispatch's reconnect is left to stamp.
+    service.disconnect_idle(Duration::ZERO)?;
+    service.resolve_approval(id.as_str(), ApprovalDecision::Approve, false)?;
+    let before = sim.disconnects.load(Ordering::SeqCst);
+    assert_eq!(
+        service.disconnect_idle(Duration::ZERO)?,
+        1,
+        "the reconnected printer is idle-reapable"
+    );
+    assert_eq!(sim.disconnects.load(Ordering::SeqCst), before + 1);
+    Ok(())
+}

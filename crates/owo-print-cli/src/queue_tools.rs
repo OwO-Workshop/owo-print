@@ -10,8 +10,9 @@
 use std::io;
 
 use owo_print_core::{
-    ApprovalDecision, ApprovalId, ApprovalRecord, GcodeState, JobId, PlateReadiness, PrintError,
-    PrintQueue, PrinterId, PrinterProfile, system_unix_ms,
+    ApprovalDecision, ApprovalId, ApprovalRecord, GcodeState, JobId, MAX_TELEMETRY_AGE,
+    PlateReadiness, PrintError, PrintQueue, PrinterId, PrinterProfile, PrinterTelemetry,
+    system_unix_ms,
 };
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde::Deserialize;
@@ -146,20 +147,17 @@ impl PrintService {
 
     /// Daemon-side plate watch: reads live telemetry (connecting if needed) for every printer
     /// whose plate is `Printing` and feeds it to the gate, so a finish is recorded even when
-    /// nobody polls. Returns how many printers it read.
+    /// nobody polls. Returns how many printers had fresh telemetry to feed.
     ///
     /// Fails only when `queue.json` is unreadable; a printer that is offline, has no backend
-    /// or left the fleet is logged and skipped.
+    /// or left the fleet is logged and skipped, and one with stale telemetry is skipped.
     pub fn watch_plates(&self) -> Result<usize, String> {
         let mut read = 0;
         // shortcut: printers are read one after another and each failure logs every sweep; add
         // per-printer backoff (as the camera worker has) if offline printing printers get common.
         for id in self.printing_plates()? {
             match self.printer(id.as_str()).and_then(|p| self.telemetry(p)) {
-                Ok(t) => {
-                    self.observe_plate(&id, &t.gcode_state);
-                    read += 1;
-                }
+                Ok(t) => read += usize::from(self.observe_plate(&id, &t)),
                 Err(err) => eprintln!("owo-printd: plate watch for '{id}': {err}"),
             }
         }
@@ -188,14 +186,24 @@ impl PrintService {
         check(&queue, printer).map_err(|err| err.to_string())
     }
 
-    /// Feeds one telemetry `gcode_state` to the plate gate in `queue.json`.
+    /// Feeds one telemetry `gcode_state` to the plate gate in `queue.json`; returns whether
+    /// the telemetry was fresh enough to feed.
     ///
-    /// Never fails or blocks the telemetry read: errors are logged, a busy lock skips this
-    /// sample (the watch takes the next one), and without a queue file nothing is created.
-    pub(crate) fn observe_plate(&self, id: &PrinterId, state: &GcodeState) {
-        if !self.queue_file.exists() {
-            return;
+    /// Telemetry without a monotonic stamp or older than [`MAX_TELEMETRY_AGE`] (e.g. cached
+    /// while MQTT reconnects) is skipped, so the plate keeps its state. Never fails or blocks
+    /// the telemetry read: errors are logged, a busy lock skips this sample (the watch takes
+    /// the next one), and without a queue file nothing is created.
+    pub(crate) fn observe_plate(&self, id: &PrinterId, telemetry: &PrinterTelemetry) -> bool {
+        if telemetry
+            .received_at
+            .is_none_or(|at| at.elapsed() > MAX_TELEMETRY_AGE)
+        {
+            return false;
         }
+        if !self.queue_file.exists() {
+            return true;
+        }
+        let state = &telemetry.gcode_state;
         let store = QueueStore::new(self.queue_file.clone());
         let observed = store.try_lock().and_then(|lock| match lock {
             Some(lock) => lock
@@ -206,6 +214,7 @@ impl PrintService {
         if let Err(err) = observed {
             eprintln!("owo-printd: plate gate for '{id}': {err}");
         }
+        true
     }
 
     /// Every fleet printer's plate (plus any only in the queue file) and the jobs, each with
