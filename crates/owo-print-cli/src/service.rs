@@ -900,7 +900,11 @@ pub fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         .map_err(Clone::clone)
 }
 
-/// Connects `backend` and waits for its first telemetry report, all within `limit`.
+/// Connects `backend` and waits for its first telemetry report, all within `limit`, on the shared
+/// printer runtime.
+///
+/// Fails with the backend's connect error, a closed telemetry channel, or a timeout message
+/// naming `id`. Leaves the connection open; callers disconnect when they are done.
 pub fn first_report(
     backend: &dyn PrinterBackend,
     id: &PrinterId,

@@ -65,7 +65,7 @@ pub struct KlipperMoonrakerStub {
 }
 
 impl KlipperMoonrakerStub {
-    /// The stub; opens nothing.
+    /// The stub; opens nothing and holds no credentials.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -90,6 +90,7 @@ fn klipper_not_implemented() -> PrintError {
 
 #[async_trait]
 impl PrinterBackend for KlipperMoonrakerStub {
+    /// Always fails with `NotImplemented`; no socket is opened.
     async fn connect(&self) -> Result<(), PrintError> {
         Err(klipper_not_implemented())
     }
@@ -99,6 +100,7 @@ impl PrinterBackend for KlipperMoonrakerStub {
         Ok(())
     }
 
+    /// An open channel that never yields a snapshot, so the printer never looks connected.
     fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
         self.telemetry.subscribe()
     }
