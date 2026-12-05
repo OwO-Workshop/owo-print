@@ -58,6 +58,16 @@ const PHYSICAL_TOOLS: [&str; 8] = [
     "owo_print_send_gcode",
 ];
 
+/// Local queue tools; only `owo_print_queue_list` is read-only.
+const QUEUE_TOOLS: [&str; 6] = [
+    "owo_print_queue_list",
+    "owo_print_queue_add",
+    "owo_print_queue_remove",
+    "owo_print_queue_reorder",
+    "owo_print_queue_start_next",
+    "owo_print_queue_confirm_plate_cleared",
+];
+
 /// Fake access code; finding it in any error text means a secret leaked.
 const ACCESS_CODE_SENTINEL: &str = "Zq9Sentl";
 
@@ -100,11 +110,16 @@ fn passes_owo_control_normalization(name: &str) -> bool {
 }
 
 #[test]
-fn catalog_has_exactly_the_16_wire_names_with_strict_schemas_and_classification() {
+fn catalog_has_exactly_the_22_wire_names_with_strict_schemas_and_classification() {
     let tools = catalog::tools();
     let names: BTreeSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-    let expected: BTreeSet<&str> = READ_TOOLS.iter().chain(&PHYSICAL_TOOLS).copied().collect();
-    assert_eq!(tools.len(), 16);
+    let expected: BTreeSet<&str> = READ_TOOLS
+        .iter()
+        .chain(&PHYSICAL_TOOLS)
+        .chain(&QUEUE_TOOLS)
+        .copied()
+        .collect();
+    assert_eq!(tools.len(), 22);
     assert_eq!(names, expected);
     for tool in &tools {
         assert!(
@@ -122,7 +137,7 @@ fn catalog_has_exactly_the_16_wire_names_with_strict_schemas_and_classification(
         assert!(!tool.destructive, "{} must not be destructive", tool.name);
         assert_eq!(
             tool.read_only,
-            READ_TOOLS.contains(&tool.name.as_str()),
+            READ_TOOLS.contains(&tool.name.as_str()) || tool.name == "owo_print_queue_list",
             "{}",
             tool.name
         );

@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The local print queue: `queue.json` persistence (`0600`, `flock`, restart-safe plate gate),
+//! the `owo_print_queue_*` tools, the human-only plate-clear card, the `owo-print queue` CLI
+//! mapping, and plate observation on `owo_print_get_status`.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::sync::Arc;
+use std::thread;
+
+use common::{
+    BoxResult, SimBackend, TestDir, TestResult, h2c_telemetry, service_with_sim, sliced_archive,
+    write_file,
+};
+use owo_print_cli::queue_cmd;
+use owo_print_cli::queue_store::QueueStore;
+use owo_print_cli::queue_tools::tool_result;
+use owo_print_cli::service::PrintService;
+use owo_print_core::{
+    ApprovalDecision, GcodeState, JobEnd, MAX_PENDING_APPROVALS, PlateReadiness, PrinterId,
+    PrinterTelemetry,
+};
+use serde_json::{Value, json};
+
+const SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn h2c() -> BoxResult<PrinterId> {
+    Ok(PrinterId::parse("h2c-desk")?)
+}
+
+/// Sim-backed service plus two sliced archives under the home root.
+fn setup(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
+    write_file(
+        &dir.path().join("prints/one.gcode.3mf"),
+        &sliced_archive(220)?,
+    )?;
+    write_file(
+        &dir.path().join("prints/two.gcode.3mf"),
+        &sliced_archive(220)?,
+    )?;
+    service_with_sim(dir)
+}
+
+/// Runs `owo-print queue <args>` with `service` standing in for the daemon socket.
+fn queue(service: &PrintService, args: &[&str]) -> Result<Value, String> {
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let out = queue_cmd::run(&args, &mut |tool, tool_args| {
+        tool_result(service.call(tool, tool_args))
+    })?;
+    serde_json::from_str(&out).map_err(|err| err.to_string())
+}
+
+fn add(service: &PrintService, dir: &TestDir, name: &str) -> Result<Value, String> {
+    let file = dir.path().join("prints").join(name);
+    queue(service, &["add", &file.display().to_string()])
+}
+
+fn plate(service: &PrintService) -> BoxResult<PlateReadiness> {
+    Ok(QueueStore::new(service.queue_file.clone())
+        .load()?
+        .plate(&h2c()?))
+}
+
+fn approval_id(card: &Value) -> BoxResult<String> {
+    Ok(card["approval_id"]
+        .as_str()
+        .ok_or("no approval_id")?
+        .to_owned())
+}
+
+fn mode(path: &Path) -> std::io::Result<u32> {
+    Ok(fs::metadata(path)?.mode() & 0o777)
+}
+
+#[test]
+fn store_is_private_and_keeps_awaiting_plate_clear_across_restarts() -> TestResult {
+    let dir = TestDir::new()?;
+    let path = dir.path().join("print/queue.json");
+    let p = h2c()?;
+    QueueStore::new(path.clone()).update(|q| {
+        let a = q.enqueue(p.clone(), "a", "/x/a.gcode.3mf".into(), SHA, 1, 0)?;
+        q.enqueue(p.clone(), "b", "/x/b.gcode.3mf".into(), SHA, 1, 0)?;
+        q.begin(&p, a)?;
+        q.observe(&p, &GcodeState::Running, 10);
+        q.observe(&p, &GcodeState::Finish, 20);
+        Ok(())
+    })?;
+    assert_eq!(mode(&path)?, 0o600);
+    assert_eq!(mode(path.parent().ok_or("no parent")?)?, 0o700);
+
+    // A fresh store is a restarted daemon.
+    let reloaded = QueueStore::new(path).load()?;
+    assert!(matches!(
+        reloaded.plate(&p),
+        PlateReadiness::AwaitingPlateClear {
+            reason: JobEnd::Finished,
+            finished_at_secs: 20,
+            ..
+        }
+    ));
+    assert!(reloaded.next_runnable(&p).is_none());
+    Ok(())
+}
+
+#[test]
+fn store_refuses_a_world_readable_or_corrupt_queue_file() -> TestResult {
+    let dir = TestDir::new()?;
+    let path = dir.path().join("print/queue.json");
+    let store = QueueStore::new(path.clone());
+    let p = h2c()?;
+    store.update(|q| q.enqueue(p, "a", "/x/a.gcode.3mf".into(), SHA, 1, 0))?;
+    fs::write(&path, b"{not json")?;
+    assert!(store.load().is_err());
+    fs::write(&path, b"{}")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    assert!(store.load().is_err());
+    Ok(())
+}
+
+#[test]
+fn concurrent_writers_serialize_under_flock() -> TestResult {
+    let dir = TestDir::new()?;
+    let path = Arc::new(dir.path().join("print/queue.json"));
+    let workers: Vec<_> = (0..8)
+        .map(|w| {
+            let path = Arc::clone(&path);
+            thread::spawn(move || -> Result<(), String> {
+                let p = PrinterId::parse("h2c-desk").map_err(|e| e.to_string())?;
+                for i in 0..8 {
+                    QueueStore::new(path.to_path_buf()).update(|q| {
+                        q.enqueue(
+                            p.clone(),
+                            &format!("w{w}-{i}"),
+                            "/x/a.gcode.3mf".into(),
+                            SHA,
+                            1,
+                            0,
+                        )
+                    })?;
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().map_err(|_| "worker panicked")??;
+    }
+    let q = QueueStore::new(path.to_path_buf()).load()?;
+    assert_eq!(q.jobs().len(), 64, "every enqueue landed exactly once");
+    q.validate()?;
+    Ok(())
+}
+
+#[test]
+fn only_a_human_approved_plate_clear_card_unlocks_the_next_job() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    assert_eq!(add(&service, &dir, "one.gcode.3mf")?["job_id"], "job-1");
+    add(&service, &dir, "two.gcode.3mf")?;
+    let listed = queue(&service, &["list"])?;
+    assert_eq!(listed["jobs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(listed["plates"]["h2c-desk"]["state"], "ready");
+
+    let started = queue(&service, &["start", "--printer", "h2c-desk"])?;
+    assert_eq!(started["status"], "prompt_user_required");
+    assert_eq!(started["job_id"], "job-1");
+    assert_eq!(
+        sim.mutations(),
+        0,
+        "the queue only stages; a human must approve"
+    );
+
+    let again = queue(&service, &["start", "--printer", "h2c-desk"]);
+    assert!(again.is_err_and(|e| e.contains("printing")));
+
+    // Asking to clear only stages a card; the plate stays locked until a human approves it.
+    let clear = queue(&service, &["confirm-clear", "--printer", "h2c-desk"])?;
+    assert_eq!(clear["status"], "prompt_user_required");
+    assert_eq!(clear["camera_status"], "fresh");
+    assert!(matches!(plate(&service)?, PlateReadiness::Printing { .. }));
+    assert!(queue(&service, &["start", "--printer", "h2c-desk"]).is_err());
+
+    service.resolve_approval(&approval_id(&clear)?, ApprovalDecision::Approve, false)?;
+    assert_eq!(plate(&service)?, PlateReadiness::Ready);
+    assert_eq!(
+        sim.mutations(),
+        0,
+        "a plate-clear card sends nothing to the printer"
+    );
+
+    let next = queue(&service, &["start", "--printer", "h2c-desk"])?;
+    assert_eq!(next["job_id"], "job-2");
+    assert_eq!(service.approvals.list()?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_denied_plate_clear_card_keeps_the_plate_locked() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = setup(&dir)?;
+    let refused = queue(&service, &["confirm-clear", "--printer", "h2c-desk"]);
+    assert!(refused.is_err_and(|e| e.contains("already ready")));
+    add(&service, &dir, "one.gcode.3mf")?;
+    queue(&service, &["start", "--printer", "h2c-desk"])?;
+    let clear = queue(&service, &["confirm-clear", "--printer", "h2c-desk"])?;
+    service.resolve_approval(&approval_id(&clear)?, ApprovalDecision::Deny, false)?;
+    assert!(matches!(plate(&service)?, PlateReadiness::Printing { .. }));
+    Ok(())
+}
+
+#[test]
+fn start_refuses_a_changed_file_and_a_failed_stage_leaves_the_queue_as_it_was() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = setup(&dir)?;
+    add(&service, &dir, "one.gcode.3mf")?;
+
+    let file = dir.path().join("prints/one.gcode.3mf");
+    write_file(&file, &sliced_archive(230)?)?;
+    let changed = queue(&service, &["start", "--printer", "h2c-desk"]);
+    assert!(changed.is_err_and(|e| e.contains("changed")));
+    write_file(&file, &sliced_archive(220)?)?;
+
+    // Fill every pending slot so staging the start card fails.
+    for _ in 0..MAX_PENDING_APPROVALS {
+        let r = service.call(
+            "owo_print_set_temps",
+            json!({ "printer_id": "h2c-desk", "bed_c": 50 }),
+        );
+        assert!(!r.is_error);
+    }
+    let failed = queue(&service, &["start", "--printer", "h2c-desk"]);
+    assert!(failed.is_err_and(|e| e.contains("staging job-1 failed")));
+    let q = QueueStore::new(service.queue_file.clone()).load()?;
+    assert_eq!(q.plate(&h2c()?), PlateReadiness::Ready);
+    assert_eq!(q.jobs().len(), 1, "the job stays queued when staging fails");
+    Ok(())
+}
+
+#[test]
+fn add_validates_the_archive_printer_and_location() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = setup(&dir)?;
+    write_file(&dir.path().join("prints/junk.gcode.3mf"), b"not a zip")?;
+    assert!(add(&service, &dir, "junk.gcode.3mf").is_err());
+    write_file(&dir.path().join("prints/raw.3mf"), &sliced_archive(220)?)?;
+    assert!(add(&service, &dir, "raw.3mf").is_err());
+    let file = dir
+        .path()
+        .join("prints/one.gcode.3mf")
+        .display()
+        .to_string();
+    assert!(queue(&service, &["add", &file, "--printer", "nope"]).is_err());
+    assert!(queue(&service, &["add", "/etc/hosts"]).is_err());
+    // `auto` and an omitted printer both mean `default_printer`.
+    let out = queue(
+        &service,
+        &["add", &file, "--printer", "auto", "--title", "Benchy"],
+    )?;
+    assert_eq!(out["printer_id"], "h2c-desk");
+    let p1s = queue(&service, &["add", &file, "--printer", "p1s-shelf"])?;
+    assert_eq!(p1s["printer_id"], "p1s-shelf");
+    let listed = queue(&service, &["list", "--printer", "h2c-desk"])?;
+    assert_eq!(listed["jobs"][0]["title"], "Benchy");
+    assert_eq!(listed["jobs"].as_array().map(Vec::len), Some(1));
+    assert!(listed["plates"].get("p1s-shelf").is_none());
+    Ok(())
+}
+
+#[test]
+fn reorder_remove_and_bad_cli_input() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = setup(&dir)?;
+    add(&service, &dir, "one.gcode.3mf")?;
+    add(&service, &dir, "two.gcode.3mf")?;
+    queue(&service, &["reorder", "job-2", "--position", "1"])?;
+    let listed = queue(&service, &["list"])?;
+    assert_eq!(listed["jobs"][0]["id"], "job-2");
+    assert_eq!(listed["jobs"][0]["position"], 1);
+    queue(&service, &["remove", "job-2"])?;
+    assert!(queue(&service, &["remove", "job-2"]).is_err());
+    assert!(queue(&service, &["reorder", "job-1", "--position", "x"]).is_err());
+    assert!(queue(&service, &["list", "--bogus"]).is_err());
+    assert!(queue(&service, &["bogus"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn get_status_moves_a_finished_queued_job_to_awaiting_plate_clear() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = setup(&dir)?;
+    add(&service, &dir, "one.gcode.3mf")?;
+    queue(&service, &["start", "--printer", "h2c-desk"])?;
+
+    let status = |state: GcodeState| {
+        sim.telemetry.send_replace(Some(PrinterTelemetry {
+            gcode_state: state,
+            ..h2c_telemetry()
+        }));
+        service
+            .call("owo_print_get_status", json!({ "printer_id": "h2c-desk" }))
+            .is_error
+    };
+    assert!(!status(GcodeState::Running));
+    assert!(!status(GcodeState::Finish));
+    assert!(matches!(
+        plate(&service)?,
+        PlateReadiness::AwaitingPlateClear {
+            reason: JobEnd::Finished,
+            ..
+        }
+    ));
+    Ok(())
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The 16 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
+//! The 22 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
 //!
 //! Read tools are `read_only: true, destructive: false`. Physical tools are
 //! `read_only: false, destructive: false`: calling one only stages a Micro-Approval Card, and
@@ -42,6 +42,11 @@ fn schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
+/// JSON Schema for a queue `job_id` (`job-<n>`).
+fn job_id() -> Value {
+    json!({ "type": "string", "pattern": "^job-[0-9]{1,19}$" })
+}
+
 /// Input schema for tools that take only a `printer_id`.
 fn printer_only() -> Value {
     schema(json!({ "printer_id": printer_id() }), &["printer_id"])
@@ -58,7 +63,8 @@ fn tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> 
     }
 }
 
-/// Every tool in wire order: 8 read tools, then 8 physical (approval-staging) tools.
+/// Every tool in wire order: 8 read tools, 8 physical (approval-staging) tools, then the 6
+/// local queue tools (`owo_print_queue_list` is the only read-only one).
 #[must_use]
 pub fn tools() -> Vec<ServiceToolDef> {
     let temp = json!({ "type": "number", "minimum": 0, "maximum": 350 });
@@ -223,6 +229,52 @@ pub fn tools() -> Vec<ServiceToolDef> {
                 }),
                 &["printer_id", "lines"],
             ),
+            false,
+        ),
+        tool(
+            "owo_print_queue_list",
+            "List the local print queue and each printer's build-plate state (ready, printing, awaiting_plate_clear).",
+            schema(json!({ "printer_id": printer_id() }), &[]),
+            true,
+        ),
+        tool(
+            "owo_print_queue_add",
+            "Queue a local sliced .gcode.3mf (checked and SHA-256 pinned) for a printer; printer_id defaults to default_printer. Never starts it.",
+            schema(
+                json!({
+                    "file_path": path(),
+                    "printer_id": { "type": "string", "pattern": "^(auto|[a-z0-9][a-z0-9_-]{0,31})$" },
+                    "title": { "type": "string", "minLength": 1, "maxLength": 64 },
+                }),
+                &["file_path"],
+            ),
+            false,
+        ),
+        tool(
+            "owo_print_queue_remove",
+            "Remove a job from the local print queue.",
+            schema(json!({ "job_id": job_id() }), &["job_id"]),
+            false,
+        ),
+        tool(
+            "owo_print_queue_reorder",
+            "Move a queued job to a 1-based position in the local print queue.",
+            schema(
+                json!({ "job_id": job_id(), "position": { "type": "integer", "minimum": 1 } }),
+                &["job_id", "position"],
+            ),
+            false,
+        ),
+        tool(
+            "owo_print_queue_start_next",
+            "Stage the pre-print Micro-Approval Card for a printer's next queued job; refused until a human has confirmed the build plate clear. Uploads and starts only after a human approves.",
+            printer_only(),
+            false,
+        ),
+        tool(
+            "owo_print_queue_confirm_plate_cleared",
+            "Stage a Micro-Approval Card with a live bed frame asking a human to confirm the build plate is clear; only the human's approval unlocks the next queued job.",
+            printer_only(),
             false,
         ),
     ]

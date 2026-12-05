@@ -120,6 +120,12 @@ impl Paths {
         self.support_dir().join("print").join("uploads")
     }
 
+    /// `~/Library/Application Support/owo/print/queue.json` (local print queue and plate gate).
+    #[must_use]
+    pub fn queue_file(&self) -> PathBuf {
+        self.support_dir().join("print").join("queue.json")
+    }
+
     /// `~/Library/Application Support/owo/mcp/audit.jsonl`, the shared OwO MCP audit log.
     #[must_use]
     pub fn audit_log(&self) -> PathBuf {
