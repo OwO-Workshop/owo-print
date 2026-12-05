@@ -311,6 +311,7 @@ fn sample_action() -> Result<StagedAction, PrintError> {
         camera_snapshot: None,
         current_telemetry: None,
         printer_lan_ip: "192.168.1.50".parse()?,
+        printer_backend: Some(owo_print_core::PrinterBackendKind::BambuLan),
         camera_required: false,
         camera_error: None,
     })

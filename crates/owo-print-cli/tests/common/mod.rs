@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use std::fs::{self, DirBuilder};
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -193,7 +193,7 @@ impl PrinterBackend for SimBackend {
 
     async fn upload_3mf(
         &self,
-        local_path: &Path,
+        mut file: fs::File,
         target: UploadTarget,
         _on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
@@ -201,7 +201,8 @@ impl PrinterBackend for SimBackend {
         while self.hold_upload.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        let bytes = fs::read(local_path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
         let read: String = Sha256::digest(&bytes)
             .iter()
             .map(|b| format!("{b:02x}"))

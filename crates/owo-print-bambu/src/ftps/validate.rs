@@ -240,22 +240,30 @@ pub(crate) fn open_and_validate_3mf_file(
         ));
     }
 
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let opened_meta = file.metadata()?;
-    if !opened_meta.is_file() {
-        return Err(PrintError::ProtocolError(
-            "local 3MF path must be a regular non-symlink file".to_owned(),
-        ));
-    }
     #[cfg(unix)]
     if symlink_meta.dev() != opened_meta.dev() || symlink_meta.ino() != opened_meta.ino() {
         return Err(PrintError::ProtocolError(
             "local 3MF file changed while opening (TOCTOU symlink guard)".to_owned(),
         ));
     }
+    validate_open_3mf_file(file, plate_index)
+}
 
-    let file_size = opened_meta.len();
-    let meta = validate_3mf_reader(&mut file, file_size, plate_index)?;
+/// Validates an already-open regular `.gcode.3mf` file's ZIP structure and plate entry, then
+/// rewinds it to byte 0 so the caller streams exactly the checked handle.
+pub(crate) fn validate_open_3mf_file(
+    mut file: File,
+    plate_index: u32,
+) -> Result<(File, Validated3mfMeta), PrintError> {
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(PrintError::ProtocolError(
+            "local 3MF path must be a regular non-symlink file".to_owned(),
+        ));
+    }
+    let meta = validate_3mf_reader(&mut file, opened_meta.len(), plate_index)?;
     file.seek(SeekFrom::Start(0))?;
     Ok((file, meta))
 }

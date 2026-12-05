@@ -1061,6 +1061,7 @@ pub(crate) fn action(
         camera_snapshot: None,
         current_telemetry: None,
         printer_lan_ip: profile.lan_ip,
+        printer_backend: Some(profile.backend),
         camera_required: false,
         camera_error: None,
     }
@@ -1213,7 +1214,7 @@ fn named_file(field: &str, name: &str, extension: &str) -> Result<(), String> {
 }
 
 /// Collision-free file stem within this process: `<unix ms>-<pid>-<counter>`.
-fn unique_stem() -> String {
+pub(crate) fn unique_stem() -> String {
     format!(
         "{}-{}-{}",
         system_unix_ms(),
