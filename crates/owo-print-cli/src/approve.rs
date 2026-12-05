@@ -450,7 +450,6 @@ impl PrintService {
             if let Some(upload) = &action.upload {
                 let snapshot = snapshot
                     .ok_or("no verified snapshot of the staged file; nothing was uploaded")?;
-                // Validate the plate this card starts, not plate 1.
                 let plate_index = action
                     .commands
                     .iter()
