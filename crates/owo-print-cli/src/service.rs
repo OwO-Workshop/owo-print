@@ -28,7 +28,8 @@ use owo_print_core::{
     SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget, system_unix_ms,
 };
 use owo_print_slicer::{
-    MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, inspect_3mf,
+    MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, check_presets,
+    inspect_3mf,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -585,7 +586,8 @@ impl PrintService {
     /// Slices confined inputs into a new file in `slices/` with the local slicer CLI.
     ///
     /// Errors when no slicer is configured, a list exceeds [`MAX_SLICE_FILES`], any path fails
-    /// confinement, the output exists, or another slice holds the lock (no queueing).
+    /// confinement, a preset fails the strict preset check, the output exists, or another slice
+    /// holds the lock (no queueing).
     fn slice_model(&self, args: SliceArgs) -> ToolResult {
         let slicer = self.slicer()?;
         if args.input_models.len() > MAX_SLICE_FILES
@@ -603,6 +605,8 @@ impl PrintService {
         );
         request.settings_files = all("settings_files", &args.settings_files)?;
         request.filament_files = all("filament_files", &args.filament_files)?;
+        check_presets(&request.settings_files, &request.filament_files)
+            .map_err(|err| err.to_string())?;
         let _one_slice = self.slice_guard()?;
         let output = slicer.slice(&request).map_err(|err| err.to_string())?;
         Ok(json!({

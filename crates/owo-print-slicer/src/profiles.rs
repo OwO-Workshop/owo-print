@@ -38,7 +38,7 @@ pub struct Preset {
     pub name: String,
     /// System preset it builds on (`inherits`), resolved by the slicer.
     pub inherits: Option<String>,
-    /// Printable `[x, y, z]` in millimeters every nozzle reaches; machine presets only.
+    /// Printable `[x, y, z]` in millimeters every nozzle reaches; machine presets that set it.
     pub build_volume_mm: Option<[f64; 3]>,
 }
 
@@ -53,10 +53,11 @@ fn invalid(path: &Path, detail: impl Into<String>) -> PlateError {
 /// Reads and validates one preset file.
 ///
 /// The file must be a regular non-symlink file of at most [`MAX_PRESET_BYTES`] holding a JSON
-/// object whose values are all strings or arrays of strings (the slicers' preset shape), with
+/// object whose values are all strings or arrays of strings (the slicers' preset shape) and
+/// no `post_process` or `*_gcode` key, with
 /// `type` of `machine` / `process` / `filament`, a `name`, and an optional `inherits`, each
-/// 1..=256 bytes without control characters. A machine preset must also give `printable_area`
-/// and `printable_height`. Fails with `InvalidPreset`, `UnsafePath`, `FileTooLarge` or `Io`.
+/// 1..=256 bytes without control characters. A machine preset that gives `printable_area` /
+/// `printable_height` must give both, well formed. Fails with `InvalidPreset`, `UnsafePath`, `FileTooLarge` or `Io`.
 pub fn load_preset(path: &Path) -> Result<Preset, PlateError> {
     let bytes = read_capped_file(path, MAX_PRESET_BYTES)?;
     let value: Value =
@@ -67,7 +68,13 @@ pub fn load_preset(path: &Path) -> Result<Preset, PlateError> {
     if let Some((key, _)) = fields.iter().find(|(_, v)| !is_preset_value(v)) {
         return Err(invalid(
             path,
-            format!("'{key}' must be a string or an array of strings"),
+            format!("{key:?} must be a string or an array of strings"),
+        ));
+    }
+    if let Some(key) = fields.keys().find(|k| is_forbidden_key(k)) {
+        return Err(invalid(
+            path,
+            format!("{key:?} is not allowed: presets may not run scripts or carry G-code"),
         ));
     }
     let kind = match fields.get("type").and_then(Value::as_str) {
@@ -80,7 +87,7 @@ pub fn load_preset(path: &Path) -> Result<Preset, PlateError> {
         preset_name(path, &fields, "name")?.ok_or_else(|| invalid(path, "missing 'name'"))?;
     let inherits = preset_name(path, &fields, "inherits")?;
     let build_volume_mm = match kind {
-        PresetKind::Machine => Some(machine_volume(&fields).map_err(|d| invalid(path, d))?),
+        PresetKind::Machine => machine_volume(&fields).map_err(|d| invalid(path, d))?,
         PresetKind::Process | PresetKind::Filament => None,
     };
     Ok(Preset {
@@ -99,25 +106,16 @@ pub fn check_presets(
 ) -> Result<Option<[f64; 3]>, PlateError> {
     let mut volume = None;
     for path in settings {
-        match load_preset(path)? {
-            Preset {
-                kind: PresetKind::Machine,
-                build_volume_mm,
-                ..
-            } => {
-                if volume.is_some() {
-                    return Err(invalid(path, "a second machine preset"));
-                }
-                volume = build_volume_mm;
+        let preset = load_preset(path)?;
+        match preset.kind {
+            PresetKind::Machine if volume.is_some() => {
+                return Err(invalid(path, "a second machine preset"));
             }
-            Preset {
-                kind: PresetKind::Process,
-                ..
-            } => {}
-            Preset {
-                kind: PresetKind::Filament,
-                ..
-            } => return Err(invalid(path, "a filament preset given as a settings file")),
+            PresetKind::Machine => volume = preset.build_volume_mm,
+            PresetKind::Process => {}
+            PresetKind::Filament => {
+                return Err(invalid(path, "a filament preset given as a settings file"));
+            }
         }
     }
     for path in filaments {
@@ -126,6 +124,12 @@ pub fn check_presets(
         }
     }
     Ok(volume)
+}
+
+/// Keys that make the slicer run a program (`post_process`) or emit raw G-code, which would
+/// bypass the physical-safety G-code filter.
+fn is_forbidden_key(key: &str) -> bool {
+    key == "post_process" || key.ends_with("_gcode")
 }
 
 /// Slicer presets only hold strings and arrays of strings.
@@ -164,8 +168,9 @@ fn preset_name(
 
 /// Volume every nozzle reaches: the `printable_area` bounding box intersected with each
 /// `extruder_printable_area`, up to the lowest of `printable_height` and
-/// `extruder_printable_height`.
-fn machine_volume(fields: &Map<String, Value>) -> Result<[f64; 3], String> {
+/// `extruder_printable_height`. `None` when the preset leaves the bed to its `inherits` parent.
+fn machine_volume(fields: &Map<String, Value>) -> Result<Option<[f64; 3]>, String> {
+    // Points come as one "XxY" per string or comma-joined in one string; take both shapes.
     let strings = |key: &str| -> Vec<&str> {
         match fields.get(key) {
             Some(Value::String(s)) => vec![s.as_str()],
@@ -174,10 +179,14 @@ fn machine_volume(fields: &Map<String, Value>) -> Result<[f64; 3], String> {
         }
     };
     let area = strings("printable_area");
-    if area.is_empty() {
-        return Err("machine preset lacks 'printable_area'".to_owned());
+    let heights = strings("printable_height");
+    if area.is_empty() && heights.is_empty() {
+        return Ok(None);
     }
-    let mut bbox = bounding_box(area.iter().copied())?;
+    if area.is_empty() || heights.is_empty() {
+        return Err("machine preset needs both 'printable_area' and 'printable_height'".to_owned());
+    }
+    let mut bbox = bounding_box(area.iter().flat_map(|s| s.split(',')))?;
     for polygon in strings("extruder_printable_area") {
         let other = bounding_box(polygon.split(','))?;
         bbox = [
@@ -187,18 +196,14 @@ fn machine_volume(fields: &Map<String, Value>) -> Result<[f64; 3], String> {
             bbox[3].min(other[3]),
         ];
     }
-    let heights = strings("printable_height");
-    if heights.is_empty() {
-        return Err("machine preset lacks 'printable_height'".to_owned());
-    }
     let height = heights
         .into_iter()
         .chain(strings("extruder_printable_height"))
-        .map(parse_mm)
+        .map(parse_height)
         .try_fold(f64::INFINITY, |low, h| h.map(|h| low.min(h)))?;
     let volume = [bbox[2] - bbox[0], bbox[3] - bbox[1], height];
     if volume.iter().all(|d| *d > 0.0) {
-        Ok(volume)
+        Ok(Some(volume))
     } else {
         Err(format!("printable volume {volume:?} mm is empty"))
     }
@@ -211,8 +216,8 @@ fn bounding_box<'a>(points: impl Iterator<Item = &'a str>) -> Result<[f64; 4], S
             let (x, y) = p
                 .trim()
                 .split_once('x')
-                .ok_or_else(|| format!("bad printable point '{p}'"))?;
-            Ok((parse_mm(x)?, parse_mm(y)?))
+                .ok_or_else(|| format!("bad printable point {p:?}"))?;
+            Ok((parse_coord(x)?, parse_coord(y)?))
         })
         .collect::<Result<Vec<_>, String>>()?;
     if parsed.len() < 3 {
@@ -229,11 +234,22 @@ fn bounding_box<'a>(points: impl Iterator<Item = &'a str>) -> Result<[f64; 4], S
     ))
 }
 
-/// Parses a finite, non-negative millimeter value.
-fn parse_mm(raw: &str) -> Result<f64, String> {
+/// Parses a finite bed coordinate in millimeters; some beds start below zero.
+fn parse_coord(raw: &str) -> Result<f64, String> {
     raw.trim()
         .parse::<f64>()
         .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .ok_or_else(|| format!("bad millimeter value '{raw}'"))
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("bad millimeter value {raw:?}"))
+}
+
+/// Parses a finite, non-negative height in millimeters.
+fn parse_height(raw: &str) -> Result<f64, String> {
+    parse_coord(raw).and_then(|v| {
+        if v >= 0.0 {
+            Ok(v)
+        } else {
+            Err(format!("negative height {raw:?}"))
+        }
+    })
 }

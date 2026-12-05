@@ -20,7 +20,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const H2C_VOLUME_MM: [f64; 3] = [300.0, 320.0, 325.0];
+const H2C_VOLUME_MM: [f64; 3] = [300.0, 320.0, 320.0];
 
 /// Owned `0700` test workspace under `CARGO_TARGET_TMPDIR`, removed on drop.
 struct TestTempDir {
@@ -394,7 +394,7 @@ fn oversize_part_fails_before_any_slice() -> TestResult {
     let root = TestTempDir::new("oversize")?;
     let (pad, terminal) = hardware_fixture(root.path())?;
     let mut request = two_coupon_request(&pad, &terminal, root.path().join("plate.gcode.3mf"))?;
-    request.build_volume_mm = [53.0, 320.0, 325.0];
+    request.build_volume_mm = [53.0, 320.0, 320.0];
     let backend = mock_backend(None);
     let workflow = PlateWorkflow { backend: &backend };
 
@@ -423,6 +423,19 @@ fn machine_preset_volume_replaces_the_table_and_bad_presets_stop_the_slice() -> 
     assert!(matches!(
         workflow.run(&request),
         Err(PlateError::ExceedsBuildVolume { volume_mm, .. }) if volume_mm == [40.0, 40.0, 100.0]
+    ));
+
+    let huge = root.path().join("huge.json");
+    write_file(
+        &huge,
+        r#"{"type":"machine","name":"Huge","printable_area":["0x0","9000x0","9000x9000","0x9000"],"printable_height":"9000"}"#,
+    )?;
+    let mut tall = two_coupon_request(&pad, &terminal, root.path().join("tall.gcode.3mf"))?;
+    tall.build_volume_mm = [53.0, 320.0, 320.0];
+    tall.settings_files = vec![huge];
+    assert!(matches!(
+        workflow.run(&tall),
+        Err(PlateError::ExceedsBuildVolume { volume_mm, .. }) if volume_mm == [53.0, 320.0, 320.0]
     ));
 
     let junk = root.path().join("junk.json");

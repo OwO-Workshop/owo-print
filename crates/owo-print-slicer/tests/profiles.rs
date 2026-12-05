@@ -123,6 +123,14 @@ fn malformed_presets_fail_closed() -> TestResult {
         ),
         ("mixed.json", r#"{"type":"process","name":"x","a":["1",2]}"#),
         (
+            "post-process.json",
+            r#"{"type":"process","name":"x","post_process":["/bin/sh"]}"#,
+        ),
+        (
+            "gcode.json",
+            r#"{"type":"machine","name":"m","machine_start_gcode":"M104 S500"}"#,
+        ),
+        (
             "machine-no-area.json",
             r#"{"type":"machine","name":"m","printable_height":"250"}"#,
         ),
@@ -136,7 +144,7 @@ fn malformed_presets_fail_closed() -> TestResult {
         ),
         (
             "machine-negative.json",
-            r#"{"type":"machine","name":"m","printable_area":["0x0","-5x0","0x-5"],"printable_height":"250"}"#,
+            r#"{"type":"machine","name":"m","printable_area":["0x0","5x0","0x5"],"printable_height":"-1"}"#,
         ),
         (
             "machine-disjoint.json",
@@ -146,6 +154,36 @@ fn malformed_presets_fail_closed() -> TestResult {
         let path = write(&dir, name, body)?;
         assert!(rejected(load_preset(&path)), "{name} was accepted");
     }
+    Ok(())
+}
+
+#[test]
+fn machine_bed_shapes_upstream_uses_are_read() -> TestResult {
+    let dir = TestTempDir::new("shapes")?;
+    let inherited = write(
+        &dir,
+        "inherited.json",
+        r#"{"type":"machine","name":"m","inherits":"Bambu Lab H2C 0.4 nozzle"}"#,
+    )?;
+    assert_eq!(load_preset(&inherited)?.build_volume_mm, None);
+    let below_zero = write(
+        &dir,
+        "below-zero.json",
+        r#"{"type":"machine","name":"m","printable_area":["0x-4","256x-4","256x256","0x256"],"printable_height":"250"}"#,
+    )?;
+    assert_eq!(
+        load_preset(&below_zero)?.build_volume_mm,
+        Some([256.0, 260.0, 250.0])
+    );
+    let joined = write(
+        &dir,
+        "joined.json",
+        r#"{"type":"machine","name":"m","printable_area":"0x0,180x0,180x180,0x180","printable_height":"180"}"#,
+    )?;
+    assert_eq!(
+        load_preset(&joined)?.build_volume_mm,
+        Some([180.0, 180.0, 180.0])
+    );
     Ok(())
 }
 

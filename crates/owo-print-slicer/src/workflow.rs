@@ -26,7 +26,7 @@ pub struct CadToPlateRequest {
     pub inputs: Vec<CadInput>,
     /// Where the slicer places the `.gcode.3mf`; must not exist yet.
     pub output_path: PathBuf,
-    /// Printable volume `[x, y, z]` in millimeters, used when no machine preset is given.
+    /// Printable volume `[x, y, z]` in millimeters; a machine preset can only shrink it.
     pub build_volume_mm: [f64; 3],
     /// Printer toolhead the slots are planned for.
     pub topology: PrinterToolheadTopology,
@@ -34,7 +34,7 @@ pub struct CadToPlateRequest {
     pub loaded_trays: Vec<LoadedTray>,
     /// User slot overrides.
     pub overrides: Vec<SlotOverride>,
-    /// Machine and process preset files; a machine preset's printable volume wins.
+    /// Machine and process preset files.
     pub settings_files: Vec<PathBuf>,
     /// Filament preset files.
     pub filament_files: Vec<PathBuf>,
@@ -95,10 +95,12 @@ pub struct PlateWorkflow<'a, B: SlicerBackend + ?Sized> {
 }
 
 impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
-    /// Checks every preset file, resolves every input, fit-checks every part, slices once (`--orient 0` unless
-    /// `auto_orient`, `--arrange 1`, `--ensure-on-bed`), and plans the plate's filaments.
+    /// Checks every preset file, resolves every input, fit-checks every part, slices once
+    /// (`--orient 0` unless `auto_orient`, `--arrange 1`, `--ensure-on-bed`), and plans the
+    /// plate's filaments.
     ///
-    /// Every check runs before the slicer does. A part with no manifest envelope uses the
+    /// Every check runs before the slicer does. Parts are fit against `build_volume_mm`, cut
+    /// down per axis to the machine preset's printable volume when one is given. A part with no manifest envelope uses the
     /// slicer's `--info` bounding box; with neither it fails. The slice must yield exactly
     /// one plate the slicer reports nothing outside of; a rejected plate's file is removed.
     /// With `allow_stl_fallback`, a failed slice is retried once with each part's STL where
@@ -107,8 +109,11 @@ impl<B: SlicerBackend + ?Sized> PlateWorkflow<'_, B> {
         if request.inputs.is_empty() {
             return Err(PlateError::NoInputs);
         }
+        // The smaller of preset and table per axis, so a preset can't widen the real bed.
         let volume = check_presets(&request.settings_files, &request.filament_files)?
-            .unwrap_or(request.build_volume_mm);
+            .map_or(request.build_volume_mm, |preset| {
+                [0, 1, 2].map(|i| preset[i].min(request.build_volume_mm[i]))
+            });
         let parts = request
             .inputs
             .iter()
