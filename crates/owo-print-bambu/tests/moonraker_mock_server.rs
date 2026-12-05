@@ -833,7 +833,15 @@ async fn plaintext_foreign_or_missing_webcams_fail_closed_before_any_camera_requ
             "https://printer.local/webcam/?action=snapshot",
             "printer's own",
         ),
-        ("webcam/?action=snapshot", "TLS"),
+        ("webcam/?action=snapshot", "neither an absolute path"),
+        (
+            "//127.0.0.1/webcam/?action=snapshot",
+            "neither an absolute path",
+        ),
+        ("HTTP://127.0.0.1/webcam/?action=snapshot", "not TLS"),
+        ("https://user:pw@127.0.0.1/webcam/", "credentials"),
+        ("https://127.0.0.1:+443/webcam/", "bad webcam port"),
+        ("https://127.0.0.1/\u{202e}gpj", "bad webcam path"),
         ("", "no enabled webcam"),
     ] {
         set_webcam(&mock, url);
@@ -915,6 +923,75 @@ async fn a_webcam_without_a_tls_listener_fails_closed_with_the_fronting_hint()
     assert!(
         text.contains("no TLS listener") && text.contains("README"),
         "{err:?}"
+    );
+    assert!(
+        served.load(Ordering::SeqCst) >= 1,
+        "the plain listener was reached and refused"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tofu_camera_stream_ends_after_a_bad_snapshot_and_oversize_is_refused()
+-> Result<(), PrintError> {
+    let mock = MockMoonraker::start(printing_status()).await?;
+    let client = backend(&mock, None, Arc::new(InMemoryCredentialStore::new()))?;
+    let mut frames = client.start_camera_stream().await?;
+    let first = timeout(TEST_TIMEOUT, frames.recv())
+        .await
+        .map_err(|_| PrintError::ProtocolError("no frame in time".to_owned()))?;
+    assert!(
+        matches!(first, Some(Ok(_))),
+        "TOFU pin reused by the webcam"
+    );
+    if let Ok(mut camera) = mock.camera.lock() {
+        camera.1 = b"not a jpeg".to_vec();
+    }
+    // A good frame already in flight may arrive first; then the error, then the end.
+    let mut ended_with_error = false;
+    while let Some(frame) = timeout(TEST_TIMEOUT, frames.recv())
+        .await
+        .map_err(|_| PrintError::ProtocolError("stream never ended".to_owned()))?
+    {
+        ended_with_error = frame.is_err();
+    }
+    assert!(
+        ended_with_error,
+        "a failed snapshot is reported, then the stream ends"
+    );
+
+    if let Ok(mut camera) = mock.camera.lock() {
+        camera.1 = JPEG.repeat(8 * 1024 * 1024 / JPEG.len() + 1);
+    }
+    let err = client.start_camera_stream().await.err();
+    assert!(
+        err.as_ref()
+            .is_some_and(|e| e.to_string().contains("exceeds")),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_webcam_front_with_another_certificate_is_refused() -> Result<(), PrintError> {
+    let moonraker = MockMoonraker::start(printing_status()).await?;
+    let other_cert = MockMoonraker::start(printing_status()).await?;
+    let client = MoonrakerBackend::new(
+        moonraker.addr,
+        other_cert.addr.port(),
+        ACCOUNT.to_owned(),
+        Some(&moonraker.cert_sha256_hex),
+        Arc::new(InMemoryCredentialStore::new()),
+    )?;
+    let err = client.start_camera_stream().await.err();
+    let text = err.as_ref().map(ToString::to_string).unwrap_or_default();
+    assert!(
+        text.contains("is not Moonraker's pinned") && text.contains("README"),
+        "{err:?}"
+    );
+    assert!(
+        camera_requests(&other_cert).is_empty(),
+        "nothing sent past a bad cert"
     );
     Ok(())
 }

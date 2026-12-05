@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `MoonrakerBackend`: LAN-only Klipper printer behind Moonraker's HTTPS API (`ssl_port`,
-//! default `:7130`): telemetry, commands, `.gcode` upload, print start and file listing. TLS
-//! only, pinned by `PinnedLanCertVerifier`; plain HTTP is never spoken, because the security
-//! policy requires TLS for every printer connection.
+//! default `:7130`): telemetry, commands, `.gcode` upload, print start, file listing and the
+//! webcam's JPEG snapshots (its TLS front on the printer, same pin). TLS only, pinned by
+//! `PinnedLanCertVerifier`; plain HTTP is never spoken, because the security policy requires
+//! TLS for every printer connection.
 
 use std::fmt;
 use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use owo_print_core::{
@@ -31,7 +32,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use crate::camera::validate_jpeg_frame;
+use crate::camera::{current_timestamp_ms, validate_jpeg_frame};
 use crate::tls::{PinnedLanCertVerifier, build_lan_tls_config, lan_crypto_provider};
 use crate::transport::{encode_hex_lower, map_tls_error};
 
@@ -55,11 +56,15 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The webcam's TLS front when the profile sets no `camera_port`: nginx's `listen 443 ssl`.
-pub const WEBCAM_TLS_PORT: u16 = 443;
+const WEBCAM_TLS_PORT: u16 = 443;
 
 /// Largest webcam snapshot accepted, headers included: the schema's `camera_frame_max_bytes`
 /// ceiling (8 MiB), so the daemon's own, smaller cap is what normally applies.
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bound on opening the camera (webcam lookup plus first snapshot): under the camera worker's
+/// 8 s open wait, so its caller sees this error and hint rather than a bare timeout.
+const CAMERA_OPEN_TIMEOUT: Duration = Duration::from_secs(7);
 
 /// Gap between webcam snapshots while the camera worker keeps the stream open.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
@@ -412,11 +417,12 @@ impl Inner {
 }
 
 impl Inner {
-    /// The first enabled webcam's snapshot address and path from `/server/webcams/list`.
+    /// The first enabled webcam's snapshot address and path from `/server/webcams/list` (a
+    /// webcam without an `enabled` field counts as enabled, as in Moonraker).
     ///
     /// A path (`/webcam/?action=snapshot`) is served on `camera_port`; an `https://` URL only
     /// on this printer's own IP. Fails closed on `http://` or any other scheme, a foreign or
-    /// DNS host, a bad port or path, or no enabled webcam.
+    /// DNS host, userinfo, a bad port or path, or no enabled webcam.
     async fn webcam(&self) -> Result<(LanSocketAddr, String), PrintError> {
         let key = self.key()?;
         let list = self
@@ -438,109 +444,137 @@ impl Inner {
             .ok_or_else(|| {
                 refuse("Moonraker lists no enabled webcam with a snapshot_url".into())
             })?;
-        let (port, path) = if url.starts_with('/') {
-            (self.camera_port, url.to_owned())
-        } else if let Some(rest) = url.strip_prefix("https://") {
-            let (authority, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
-            let (host, port) = match authority.rsplit_once(':') {
-                Some((host, port)) => (
-                    host,
-                    port.parse::<u16>()
-                        .map_err(|_| refuse(format!("bad webcam port in {url}")))?,
-                ),
-                None => (authority, WEBCAM_TLS_PORT),
-            };
-            if host.parse::<std::net::Ipv4Addr>().ok() != Some(self.addr.ip().addr()) {
+        // The URL comes from the printer: quoted and cut, so it can't smuggle control or bidi
+        // characters into errors, cards and logs.
+        let shown = format!("{:?}", url.chars().take(200).collect::<String>());
+        let url = url.split('#').next().unwrap_or_default();
+        let scheme_end = url.find("://").map(|at| at + 3);
+        let (port, path) = match scheme_end {
+            None if url.starts_with('/') && !url.starts_with("//") => {
+                (self.camera_port, url.to_owned())
+            }
+            Some(end) if url[..end].eq_ignore_ascii_case("https://") => {
+                let rest = &url[end..];
+                let (authority, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
+                if authority.contains('@') {
+                    return Err(refuse(format!("webcam URL {shown} carries credentials")));
+                }
+                let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+                let port =
+                    match port {
+                        "" => WEBCAM_TLS_PORT,
+                        digits if digits.bytes().all(|b| b.is_ascii_digit()) => digits
+                            .parse::<u16>()
+                            .map_err(|_| refuse(format!("bad webcam port in {shown}")))?,
+                        _ => return Err(refuse(format!("bad webcam port in {shown}"))),
+                    };
+                if host.parse::<std::net::Ipv4Addr>().ok() != Some(self.addr.ip().addr()) {
+                    return Err(refuse(format!(
+                        "webcam URL {shown} is not on the printer's own IP {}",
+                        self.addr.ip().addr()
+                    )));
+                }
+                (port, path.to_owned())
+            }
+            Some(_) => {
                 return Err(refuse(format!(
-                    "webcam URL {url} is not on the printer's own IP {}",
-                    self.addr.ip().addr()
+                    "webcam URL {shown} is not TLS (plain HTTP and other schemes are refused)"
                 )));
             }
-            (port, path.to_owned())
-        } else {
-            return Err(refuse(format!(
-                "webcam URL {url} is not TLS (plain HTTP and other schemes are refused)"
-            )));
+            None => {
+                return Err(refuse(format!(
+                    "webcam URL {shown} is neither an absolute path nor an https:// URL"
+                )));
+            }
         };
         if path.len() > 1024 || !path.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(refuse(format!("bad webcam path in {url}")));
+            return Err(refuse(format!("bad webcam path in {shown}")));
         }
         Ok((self.addr.with_port(port)?, path))
     }
 
-    /// One JPEG snapshot over pinned TLS: `GET path` as HTTP/1.0 (so never chunked), read to
-    /// close, at most [`MAX_SNAPSHOT_BYTES`]. Sends no API key: that is Moonraker's alone.
+    /// One JPEG snapshot over pinned TLS: `GET path` as HTTP/1.0 (so never chunked), read
+    /// until its `Content-Length` is in or the front closes, at most [`MAX_SNAPSHOT_BYTES`].
+    /// Sends no API key: that is Moonraker's alone.
     ///
-    /// Fails with `TlsPinMismatch` on a changed certificate; with `ProtocolError` when nothing
-    /// speaks TLS there, on a timeout, a non-200 answer, an oversize body, or a body that is
-    /// not one complete JPEG.
+    /// Fails with `ProtocolError` when nothing speaks TLS there, when its certificate differs
+    /// from Moonraker's pin, on a timeout, a non-200 answer, an oversize body, an unframed
+    /// body cut without TLS `close_notify`, or a body that is not one complete JPEG.
     async fn snapshot(&self, at: LanSocketAddr, path: &str) -> Result<CameraFrame, PrintError> {
-        let no_tls = |err: String| {
-            PrintError::ProtocolError(format!(
-                "no TLS listener for the Klipper webcam at {at} ({err}); {WEBCAM_TLS_HINT}"
-            ))
+        let fail = |what: String| {
+            PrintError::ProtocolError(format!("webcam at {at}: {what}; {WEBCAM_TLS_HINT}"))
         };
         let fetch = async {
             let tcp = TcpStream::connect(at.to_socket_addr())
                 .await
-                .map_err(|err| no_tls(err.to_string()))?;
+                .map_err(|err| fail(format!("no TLS listener ({err})")))?;
             let name = ServerName::IpAddress(IpAddr::V4(at.ip().addr()).into());
             let mut tls = TlsConnector::from(Arc::clone(&self.tls))
                 .connect(name, tcp)
                 .await
-                .map_err(|err| match map_tls_error(&self.verifier, "webcam", err) {
-                    PrintError::TlsPinMismatch { expected, actual } => {
-                        PrintError::TlsPinMismatch { expected, actual }
-                    }
-                    other => no_tls(other.to_string()),
-                })?;
+                .map_err(
+                    |err| match map_tls_error(&self.verifier, "handshake", err) {
+                        PrintError::TlsPinMismatch { expected, actual } => fail(format!(
+                            "its certificate {actual} is not Moonraker's pinned {expected}"
+                        )),
+                        other => fail(format!("no TLS listener ({other})")),
+                    },
+                )?;
             let head = format!(
                 "GET {path} HTTP/1.0\r\nHost: {at}\r\nAccept: image/jpeg\r\nConnection: close\r\n\r\n"
             );
             tls.write_all(head.as_bytes()).await?;
             tls.flush().await?;
             let mut buf = Vec::new();
-            let limit = u64::try_from(MAX_SNAPSHOT_BYTES).unwrap_or(u64::MAX);
-            // A front that closes without TLS close_notify still delivered its bytes; a cut
-            // body fails the JPEG EOI check below.
-            match (&mut tls).take(limit + 1).read_to_end(&mut buf).await {
-                Err(err) if err.kind() != std::io::ErrorKind::UnexpectedEof => {
-                    return Err(err.into());
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut clean_close = true;
+            loop {
+                if let Some((_, Some(len), start)) = parse_head(&buf, "webcam")?
+                    && buf.len() >= start.saturating_add(len)
+                {
+                    break;
                 }
-                _ => {}
+                let n = match tls.read(&mut chunk).await {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        clean_close = false;
+                        0
+                    }
+                    Err(err) => return Err(fail(format!("read failed ({err})"))),
+                };
+                if n == 0 {
+                    break;
+                }
+                if buf.len() + n > MAX_SNAPSHOT_BYTES {
+                    return Err(fail(format!("snapshot exceeds {MAX_SNAPSHOT_BYTES} bytes")));
+                }
+                buf.extend_from_slice(&chunk[..n]);
             }
-            if buf.len() > MAX_SNAPSHOT_BYTES {
-                return Err(PrintError::ProtocolError(format!(
-                    "webcam snapshot exceeds {MAX_SNAPSHOT_BYTES} bytes"
-                )));
-            }
-            Ok::<_, PrintError>(buf)
+            Ok::<_, PrintError>((buf, clean_close))
         };
-        let buf = timeout(IO_TIMEOUT, fetch)
+        let (buf, clean_close) = timeout(IO_TIMEOUT, fetch)
             .await
-            .map_err(|_| PrintError::ProtocolError(format!("webcam at {at} timed out")))??;
-        let (status, length, body_start) = parse_head(&buf)?.ok_or_else(|| {
-            PrintError::ProtocolError("webcam closed before a full response".to_owned())
-        })?;
+            .map_err(|_| fail("timed out".to_owned()))??;
+        let (status, length, body_start) = parse_head(&buf, "webcam")?
+            .ok_or_else(|| fail("closed before a full response".to_owned()))?;
         if status != 200 {
-            return Err(PrintError::ProtocolError(format!(
-                "webcam answered HTTP {status}"
-            )));
+            return Err(fail(format!("answered HTTP {status}")));
         }
         let body = &buf[body_start..];
         let body = match length {
-            Some(len) => body.get(..len).ok_or_else(|| {
-                PrintError::ProtocolError("webcam closed before its Content-Length".to_owned())
-            })?,
-            None => body,
+            Some(len) => body
+                .get(..len)
+                .ok_or_else(|| fail("closed before its Content-Length".to_owned()))?,
+            // Without a length only a TLS close_notify proves the body is whole: an injected
+            // FIN could cut it at an embedded thumbnail's EOI.
+            None if clean_close => body,
+            None => return Err(fail("closed without TLS close_notify".to_owned())),
         };
         validate_jpeg_frame(body)?;
         Ok(CameraFrame {
             format: CameraFrameFormat::Jpeg,
             bytes: body.to_vec(),
-            timestamp_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            timestamp_ms: current_timestamp_ms(),
             width: None,
             height: None,
         })
@@ -613,7 +647,7 @@ async fn read_response<S: tokio::io::AsyncRead + Unpin>(
 /// complete `200` or `201` (an upload), an error otherwise. Chunked or unframed bodies are
 /// refused.
 fn parse_response(buf: &[u8]) -> Result<Option<Value>, PrintError> {
-    let Some((status, length, body_start)) = parse_head(buf)? else {
+    let Some((status, length, body_start)) = parse_head(buf, "Moonraker response")? else {
         return Ok(None);
     };
     let bad = |what: &str| PrintError::ProtocolError(format!("Moonraker response: {what}"));
@@ -632,13 +666,14 @@ fn parse_response(buf: &[u8]) -> Result<Option<Value>, PrintError> {
 }
 
 /// Parses an HTTP/1.x response head: `Ok(None)` until the blank line, else the status, the
-/// `Content-Length` if any, and where the body starts. Fails on a malformed status line or
-/// header, a chunked body, or a bad or conflicting `Content-Length`.
-fn parse_head(buf: &[u8]) -> Result<Option<(u16, Option<usize>, usize)>, PrintError> {
+/// `Content-Length` if any, and where the body starts. Fails, its error prefixed with
+/// `label`, on a malformed status line or header, a chunked body, or a bad or conflicting
+/// `Content-Length`.
+fn parse_head(buf: &[u8], label: &str) -> Result<Option<(u16, Option<usize>, usize)>, PrintError> {
     let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Ok(None);
     };
-    let bad = |what: &str| PrintError::ProtocolError(format!("Moonraker response: {what}"));
+    let bad = |what: &str| PrintError::ProtocolError(format!("{label}: {what}"));
     let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| bad("non-UTF-8 headers"))?;
     let mut lines = head.split("\r\n");
     let status = lines
@@ -896,20 +931,31 @@ impl PrinterBackend for MoonrakerBackend {
     /// first snapshot fails (see [`Inner::snapshot`]). After that a failed snapshot is sent down
     /// the stream and ends it; dropping the receiver ends it too.
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
-        let (at, path) = self.inner.webcam().await?;
-        let first = self.inner.snapshot(at, &path).await?;
+        let open = async {
+            let (at, path) = self.inner.webcam().await?;
+            let first = self.inner.snapshot(at, &path).await?;
+            Ok::<_, PrintError>((at, path, first))
+        };
+        let (at, path, first) = timeout(CAMERA_OPEN_TIMEOUT, open).await.map_err(|_| {
+            PrintError::ProtocolError(format!(
+                "Klipper webcam did not open within {} s; {WEBCAM_TLS_HINT}",
+                CAMERA_OPEN_TIMEOUT.as_secs()
+            ))
+        })??;
         let (tx, rx) = mpsc::channel(1);
-        tx.try_send(Ok(first))
-            .map_err(|_| PrintError::ProtocolError("camera channel closed".to_owned()))?;
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
+            let mut frame = Ok(first);
             loop {
-                tokio::time::sleep(SNAPSHOT_INTERVAL).await;
-                let frame = inner.snapshot(at, &path).await;
                 let failed = frame.is_err();
                 if tx.send(frame).await.is_err() || failed {
                     break;
                 }
+                // Stop as soon as the camera worker drops the stream, not one snapshot later.
+                if timeout(SNAPSHOT_INTERVAL, tx.closed()).await.is_ok() {
+                    break;
+                }
+                frame = inner.snapshot(at, &path).await;
             }
         });
         Ok(rx)
