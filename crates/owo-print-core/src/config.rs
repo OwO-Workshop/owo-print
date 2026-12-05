@@ -44,9 +44,12 @@ const DEFAULT_FTPS_PORT: u16 = 990;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CameraProtocol {
+    /// Pick by model: RTSPS for H2C/H2D/X1, legacy JPEG for P1/A1.
     #[default]
     Auto,
+    /// RTSPS on `:322`.
     Rtsps322,
+    /// JPEG-over-TLS on `:6000`.
     LegacyJpeg6000,
 }
 
@@ -54,7 +57,9 @@ pub enum CameraProtocol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PrinterBackendKind {
+    /// Bambu LAN Only + Developer Mode: MQTT `:8883`, FTPS `:990`, local camera.
     BambuLan,
+    /// Accepted by the schema; `owo-printd` registers no backend for it yet.
     KlipperMoonraker,
 }
 
@@ -62,8 +67,10 @@ pub enum PrinterBackendKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SlicerBackendKind {
+    /// OrcaSlicer CLI (the schema default).
     #[default]
     OrcaSlicer,
+    /// BambuStudio CLI.
     BambuStudio,
 }
 
@@ -74,14 +81,21 @@ pub struct PrinterProfile {
     pub id: PrinterId,
     /// Display name: `label`, or the id when unset.
     pub name: String,
+    /// Device serial; scopes the MQTT topics and, by default, the Keychain lookup.
     pub serial: String,
+    /// Hardware model; picks temperature caps and the camera transport.
     pub model: PrinterModel,
+    /// Protocol adapter; only `BambuLan` gets a live backend.
     pub backend: PrinterBackendKind,
+    /// Pinned LAN IPv4 literal, already through the strict `LanGuard`.
     pub lan_ip: LanIp,
+    /// MQTT-over-TLS port; `8883` unless the profile overrides it.
     pub mqtt_port: u16,
+    /// Implicit FTPS port; `990` unless the profile overrides it.
     pub ftps_port: u16,
     /// Explicit camera port; `None` uses the model's transport default (`:322` or `:6000`).
     pub camera_port: Option<u16>,
+    /// Pinned 64-hex SHA-256 of the printer's TLS leaf cert; `None` means trust on first use.
     pub tls_cert_sha256: Option<String>,
     /// Keychain lookup key for the Access Code; `None` looks it up by `serial`.
     pub keychain_account: Option<String>,
@@ -91,10 +105,15 @@ pub struct PrinterProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SafetyConfig {
+    /// Must be `true`; present only so a file stating it parses.
     pub lan_only: bool,
+    /// Must be `false`; present only so a file stating it parses.
     pub allow_public_ips: bool,
+    /// Must be `true`; present only so a file stating it parses.
     pub require_approval_for_physical_actions: bool,
+    /// Lifetime of a staged Micro-Approval Card, `30..=600` s.
     pub approval_ttl_secs: u64,
+    /// Parsed and validated but not enforced yet; PRINT-07 owns the camera gate.
     pub require_live_bed_frame: bool,
 }
 
@@ -119,7 +138,9 @@ pub struct DaemonConfig {
     /// Idle seconds before a printer's MQTT connection is dropped; `0` keeps it open.
     /// (The schema describes daemon auto-exit; owo-printd never auto-exits.)
     pub idle_timeout_secs: u64,
+    /// Largest camera frame a snapshot writes, `65_536..=8_388_608` bytes.
     pub camera_frame_max_bytes: u64,
+    /// Bound on a lazy MQTT connect plus the wait for the first report, `250..=15_000` ms.
     pub connect_timeout_ms: u64,
 }
 
@@ -138,13 +159,21 @@ impl Default for DaemonConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SlicerConfig {
+    /// Slicer kind; used only together with `binary_path`, otherwise discovery is automatic.
     pub backend: SlicerBackendKind,
+    /// Explicit slicer CLI path, validated by slicer discovery.
     pub binary_path: Option<String>,
+    /// Parsed and length-checked; not used yet.
     pub profiles_dir: Option<String>,
+    /// Parsed and length-checked; not used yet.
     pub default_machine_profile: Option<String>,
+    /// Parsed and length-checked; not used yet.
     pub default_process_profile: Option<String>,
+    /// Parsed and length-checked; not used yet.
     pub default_filament_profile: Option<String>,
+    /// Parsed and length-checked; slices always land in the private `slices/` dir.
     pub output_dir: Option<String>,
+    /// Parsed and range-checked (`10..=1800`); the slicer keeps its own timeout.
     pub timeout_secs: u64,
 }
 
@@ -167,13 +196,18 @@ impl Default for SlicerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetConfig {
+    /// Required; only [`PRINT_SCHEMA_VERSION`] is accepted.
     pub schema_version: u32,
+    /// Printer marked default in `list_printers`; must name a configured printer.
     #[serde(default)]
     pub default_printer: Option<PrinterId>,
+    /// `[safety]`, defaulted when absent.
     #[serde(default)]
     pub safety: SafetyConfig,
+    /// `[daemon]`, defaulted when absent.
     #[serde(default)]
     pub daemon: DaemonConfig,
+    /// `[slicer]`, defaulted when absent.
     #[serde(default)]
     pub slicer: SlicerConfig,
     /// Profiles from the `[printers.<id>]` map, ordered by id.
@@ -197,21 +231,38 @@ impl Default for FleetConfig {
 /// Wire shape of one `[printers.<id>]` table (`$defs.printerProfile`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+///
+/// Fields mirror the schema one to one; `deny_unknown_fields` is what rejects an
+/// `access_code` or any other secret pasted into the file.
 struct PrinterProfileToml {
+    /// Display name, `1..=64` characters.
     label: Option<String>,
+    /// Pinned LAN IPv4; deserializing runs the strict `LanGuard`.
     lan_ip: LanIp,
+    /// Device serial, checked by `validate_printer_serial` in `FleetConfig::validate`.
     serial: String,
+    /// One of `SCHEMA_MODELS`.
     model: String,
+    /// Protocol adapter enum.
     backend: PrinterBackendKind,
+    /// Accepted for schema conformance; not used.
     #[serde(rename = "developer_mode")]
     _developer_mode: Option<bool>,
+    /// MQTT port override, `1..=65535`.
     mqtt_port: Option<u16>,
+    /// FTPS port override, `1..=65535`.
     ftps_port: Option<u16>,
+    /// Camera port override, `1..=65535`.
     camera_port: Option<u16>,
+    /// Optional 64-hex TLS pin, checked in `FleetConfig::validate`.
     tls_cert_sha256: Option<String>,
+    /// Keychain lookup key; must meet both the schema and the Keychain item-key rule.
     keychain_account: Option<String>,
+    /// Range-checked (`1..=12`), then dropped.
     vortek_hotends: Option<u8>,
+    /// Range-checked (`0..=4`), then dropped.
     ams_units: Option<u8>,
+    /// Length-checked (`1..=256`), then dropped.
     machine_profile: Option<String>,
 }
 
@@ -226,6 +277,9 @@ fn printers_from_map<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PrinterProfi
 
 /// Converts one wire profile, enforcing schema bounds for model, ports, label, keychain
 /// account, Vortek, AMS and machine profile.
+///
+/// `name` falls back to the id and unset ports to `8883` / `990`. Fails with a message naming
+/// the printer and the first rule broken; serial, pin and LAN checks run later in `validate`.
 fn to_profile(id: PrinterId, p: PrinterProfileToml) -> Result<PrinterProfile, String> {
     let err = |msg: &str| format!("printer '{id}': {msg}");
     if !SCHEMA_MODELS.contains(&p.model.as_str()) {

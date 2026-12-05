@@ -27,13 +27,18 @@ use crate::mqtt::client::{BambuMqttClient, BambuMqttConfig};
 /// `Debug` shows the composed clients, which redact their own credentials.
 #[derive(Debug)]
 pub struct BambuLanBackend {
+    /// Telemetry, commands and the connect/disconnect lifecycle.
     mqtt: BambuMqttClient,
+    /// Uploads and `list_files`; opens its own session per call.
     ftps: BambuFtpsUploader,
+    /// Camera frames; opens its own stream per call.
     camera: BambuCameraStreamer,
 }
 
 impl BambuLanBackend {
-    /// Composes a backend from already validated client configs sharing one credential store.
+    /// Composes a backend from client configs sharing one credential store.
+    ///
+    /// Opens no connection. Fails with the first client constructor's validation error.
     pub fn new(
         mqtt: BambuMqttConfig,
         ftps: BambuFtpsConfig,
@@ -106,10 +111,12 @@ impl BambuLanBackend {
 
 #[async_trait]
 impl PrinterBackend for BambuLanBackend {
+    /// Connects MQTT only (a no-op on a live session); FTPS and the camera open per call.
     async fn connect(&self) -> Result<(), PrintError> {
         self.mqtt.connect().await
     }
 
+    /// Drops the MQTT session and clears cached telemetry.
     async fn disconnect(&self) -> Result<(), PrintError> {
         self.mqtt.disconnect().await
     }
@@ -143,7 +150,9 @@ impl PrinterBackend for BambuLanBackend {
 /// Redirects every lookup to the profile's `keychain_account`, so the clients (which key by
 /// serial) read the right Keychain item.
 struct AccountAlias {
+    /// The real store (Keychain in production).
     inner: Arc<dyn CredentialStore>,
+    /// Profile's `keychain_account`, used in place of every serial the clients pass.
     account: String,
 }
 
