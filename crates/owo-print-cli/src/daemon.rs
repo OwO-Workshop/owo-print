@@ -2,13 +2,19 @@
 
 //! `owo-printd` accept loop pieces: a concurrent-connection cap and per-stream I/O timeouts.
 
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use owo_print_core::{SlicerBackendKind, SlicerConfig};
+use owo_print_slicer::{CliSlicerBackend, SlicerError, SlicerKind};
+
 use crate::ipc::{IpcError, UnixIpcListener, serve_rpc_connection};
-use crate::service::PrintService;
+use crate::paths::Paths;
+use crate::service::{PrintService, load_fleet};
 
 /// Concurrent connections served before new ones are refused.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -93,4 +99,29 @@ pub fn serve_next(
             eprintln!("owo-printd: connection closed: {err}");
         }
     })))
+}
+
+/// The headless slicer `[slicer]` names: an explicit `binary_path` with its `backend` kind,
+/// else auto-discovery, with `timeout_secs` as the slice timeout.
+///
+/// Fails with the [`SlicerError`] from discovery (missing, symlinked or unsafe binary).
+pub fn slicer_from_config(cfg: &SlicerConfig) -> Result<CliSlicerBackend, SlicerError> {
+    let explicit = cfg.binary_path.as_deref().map(Path::new);
+    let kind = match (explicit, cfg.backend) {
+        (None, _) => SlicerKind::Auto,
+        (Some(_), SlicerBackendKind::OrcaSlicer) => SlicerKind::OrcaSlicer,
+        (Some(_), SlicerBackendKind::BambuStudio) => SlicerKind::BambuStudio,
+    };
+    Ok(CliSlicerBackend::discover(kind, explicit)?
+        .with_default_timeout(Duration::from_secs(cfg.timeout_secs)))
+}
+
+/// Applies `print.toml`'s `[daemon].socket_path` to `paths`, so `owo-print mcp` and
+/// `owo-print queue` dial where `owo-printd` listens. A broken `print.toml` keeps the default
+/// socket, as the daemon does.
+///
+/// Fails as [`Paths::with_socket_path`] does.
+pub fn with_configured_socket(paths: Paths) -> io::Result<Paths> {
+    let (fleet, _) = load_fleet(&paths.print_config());
+    paths.with_socket_path(fleet.daemon.socket_path.as_deref())
 }

@@ -537,6 +537,12 @@ impl CliSlicerBackend {
         self
     }
 
+    /// Fallback timeout applied to `slice` subprocesses.
+    #[must_use]
+    pub fn default_timeout(&self) -> Duration {
+        self.default_timeout
+    }
+
     /// Configures a private parent directory under which `0700` per-slice staging directories are created.
     pub fn with_staging_root(mut self, staging_root: PathBuf) -> Self {
         self.staging_root = Some(staging_root);

@@ -4,6 +4,7 @@
 //! with `OWO_CONFIG_DIR` overriding the config dir as `owo-control` does.
 
 use std::ffi::OsString;
+use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -25,6 +26,8 @@ pub struct Paths {
     pub is_user_home: bool,
     /// `OWO_CONFIG_DIR` override for [`Paths::config_dir`].
     pub config_dir_override: Option<PathBuf>,
+    /// `[daemon].socket_path`, already checked by [`Paths::with_socket_path`].
+    pub socket_override: Option<PathBuf>,
 }
 
 impl Paths {
@@ -43,6 +46,7 @@ impl Paths {
             home: validate_home(raw)?,
             is_user_home,
             config_dir_override,
+            socket_override: None,
         })
     }
 
@@ -53,6 +57,7 @@ impl Paths {
             home: home.to_path_buf(),
             is_user_home: false,
             config_dir_override: None,
+            socket_override: None,
         }
     }
 
@@ -90,10 +95,48 @@ impl Paths {
             .join("owo")
     }
 
-    /// `~/Library/Application Support/owo/print/control.sock` (Service RPC v1 socket).
+    /// Applies `[daemon].socket_path`; `None` keeps the default socket.
+    ///
+    /// `~/` expands against `home`. Fails with `InvalidInput` unless the result is absolute,
+    /// free of `..` and control characters, and no existing component is a symlink; bind and
+    /// connect then add the `0700` dir and `0600` socket checks.
+    pub fn with_socket_path(mut self, raw: Option<&str>) -> io::Result<Self> {
+        let Some(raw) = raw else {
+            return Ok(self);
+        };
+        let path = match raw.strip_prefix("~/") {
+            Some(rest) => self.home.join(rest),
+            None => PathBuf::from(raw),
+        };
+        let path = validate_home(path.into_os_string()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "[daemon].socket_path must be absolute or ~/…, without '..' or control characters",
+            )
+        })?;
+        if let Some(link) = path
+            .ancestors()
+            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "[daemon].socket_path runs through symlink {}",
+                    link.display()
+                ),
+            ));
+        }
+        self.socket_override = Some(path);
+        Ok(self)
+    }
+
+    /// `[daemon].socket_path`, else `~/Library/Application Support/owo/print/control.sock`
+    /// (Service RPC v1 socket).
     #[must_use]
     pub fn socket(&self) -> PathBuf {
-        self.support_dir().join("print").join("control.sock")
+        self.socket_override
+            .clone()
+            .unwrap_or_else(|| self.support_dir().join("print").join("control.sock"))
     }
 
     /// Private dir for bed camera snapshots referenced by approval cards.
@@ -132,10 +175,11 @@ impl Paths {
         self.support_dir().join("mcp").join("audit.jsonl")
     }
 
-    /// Socket path as written into the descriptor: `~/…` for the real home, else absolute.
+    /// Socket path as written into the descriptor: `~/…` for the real home's default socket,
+    /// else absolute.
     #[must_use]
     pub fn socket_display(&self) -> String {
-        if self.is_user_home {
+        if self.is_user_home && self.socket_override.is_none() {
             DEFAULT_SOCKET_DISPLAY.to_owned()
         } else {
             self.socket().display().to_string()
