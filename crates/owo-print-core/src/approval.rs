@@ -124,10 +124,12 @@ pub struct CameraSnapshotRef {
     pub height: Option<u32>,
 }
 
-/// Immutable copy of a validated `.gcode.3mf` to upload over FTPS once approved.
+/// Immutable copy of a validated `.gcode.3mf` (a plain `.gcode` on Klipper) to upload once
+/// approved.
 ///
 /// `local_path` is a private `0600` copy made at staging time, never the agent-supplied path.
-/// Approval re-hashes it against `sha256_hex` / `size_bytes` and refuses on any mismatch.
+/// Approval re-hashes it against `sha256_hex` / `size_bytes`, refuses on any mismatch, and
+/// uploads only the verified snapshot that re-hash produced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedUpload {
     /// Private copy to upload; never the agent-supplied path.
@@ -149,7 +151,7 @@ pub struct StagedAction {
     pub printer_id: PrinterId,
     /// Commands dispatched in order after approval (already safety-validated).
     pub commands: Vec<PrinterCommand>,
-    /// File to upload before `commands` run; set only by `owo_print_start_print`.
+    /// File to upload before `commands` run; set only by `owo_print_upload_and_start_print`.
     pub upload: Option<StagedUpload>,
     /// Human-readable card text.
     pub summary: String,
