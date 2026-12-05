@@ -55,6 +55,10 @@ pub enum PrintError {
     #[error("physical safety check rejected: {0}")]
     SafetyRejected(String),
 
+    /// The profile's backend kind parses but has no implementation yet; fails closed.
+    #[error("not implemented: {0}")]
+    NotImplemented(String),
+
     /// Approval id is not `apr_` + 32 lowercase hex chars.
     #[error("invalid approval id: {0}")]
     InvalidApprovalId(String),

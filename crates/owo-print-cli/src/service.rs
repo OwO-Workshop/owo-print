@@ -22,10 +22,11 @@ use std::time::{Duration, Instant};
 use owo_print_bambu::BambuLanBackend;
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
-    CredentialStore, FleetConfig, GcodeFilter, LightMode, MAX_APPROVAL_TTL_SECS,
-    MAX_CONFIG_TOML_BYTES, PrintQueue, PrinterBackend, PrinterCommand, PrinterId, PrinterModel,
-    PrinterProfile, PrinterTelemetry, ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload,
-    TempCaps, UploadTarget, system_unix_ms,
+    CredentialStore, FleetConfig, GcodeFilter, KlipperMoonrakerStub, LightMode,
+    MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrintError, PrintQueue, PrinterBackend,
+    PrinterBackendKind, PrinterCommand, PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry,
+    ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget,
+    system_unix_ms,
 };
 use owo_print_slicer::{
     MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, inspect_3mf,
@@ -385,27 +386,7 @@ impl PrintService {
             .map_err(|_| "last-use lock poisoned".to_owned())?
             .insert(profile.id.clone(), Instant::now());
         let limit = Duration::from_millis(self.fleet.daemon.connect_timeout_ms);
-        runtime()?.block_on(async move {
-            let live = async {
-                backend.connect().await.map_err(|err| err.to_string())?;
-                let mut rx = backend.telemetry_receiver();
-                loop {
-                    if let Some(t) = rx.borrow_and_update().clone() {
-                        return Ok(t);
-                    }
-                    rx.changed()
-                        .await
-                        .map_err(|_| "telemetry channel closed".to_owned())?;
-                }
-            };
-            tokio::time::timeout(limit, live).await.map_err(|_| {
-                format!(
-                    "timed out after {} ms connecting to '{}' or waiting for its first report",
-                    limit.as_millis(),
-                    profile.id
-                )
-            })?
-        })
+        first_report(backend.as_ref(), &profile.id, limit)
     }
 
     /// Every fleet profile with its default flag, backend kind, whether a backend is registered,
@@ -917,6 +898,52 @@ pub fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         })
         .as_ref()
         .map_err(Clone::clone)
+}
+
+/// Connects `backend` and waits for its first telemetry report, all within `limit`.
+pub fn first_report(
+    backend: &dyn PrinterBackend,
+    id: &PrinterId,
+    limit: Duration,
+) -> Result<PrinterTelemetry, String> {
+    runtime()?.block_on(async {
+        let live = async {
+            backend.connect().await.map_err(|err| err.to_string())?;
+            let mut rx = backend.telemetry_receiver();
+            loop {
+                if let Some(t) = rx.borrow_and_update().clone() {
+                    return Ok(t);
+                }
+                rx.changed()
+                    .await
+                    .map_err(|_| "telemetry channel closed".to_owned())?;
+            }
+        };
+        tokio::time::timeout(limit, live).await.map_err(|_| {
+            format!(
+                "timed out after {} ms connecting to '{id}' or waiting for its first report",
+                limit.as_millis(),
+            )
+        })?
+    })
+}
+
+/// The backend for one profile: `bambu-lan` gets [`BambuLanBackend`], `klipper-moonraker` gets
+/// the [`KlipperMoonrakerStub`], which fails every call closed until #57 lands.
+///
+/// `owo-printd` does not register the stub: a registered backend would let a human approve a
+/// card that can only fail at dispatch.
+pub fn backend_for_profile(
+    profile: &PrinterProfile,
+    credentials: Arc<dyn CredentialStore>,
+) -> Result<Arc<dyn PrinterBackend>, PrintError> {
+    match profile.backend {
+        PrinterBackendKind::BambuLan => Ok(Arc::new(BambuLanBackend::from_profile(
+            profile,
+            credentials,
+        )?)),
+        PrinterBackendKind::KlipperMoonraker => Ok(Arc::new(KlipperMoonrakerStub::new())),
+    }
 }
 
 /// A card for `profile` with no upload, snapshot, or telemetry yet.

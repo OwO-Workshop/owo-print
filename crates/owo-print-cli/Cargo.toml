@@ -35,6 +35,8 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 toml.workspace = true
+toml_edit.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

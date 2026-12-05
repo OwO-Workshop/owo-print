@@ -3,16 +3,18 @@
 use std::env;
 use std::io;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use owo_print_cli::cad_cmd;
 use owo_print_cli::daemon::with_configured_socket;
+use owo_print_cli::fleet_cmd::{self, FleetEnv};
 use owo_print_cli::ipc::RpcClient;
 use owo_print_cli::mcp::McpBridge;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::queue_cmd::{self, CallFn};
 use owo_print_cli::queue_tools::tool_result;
-use owo_print_core::{LanIpValidator, PrinterId};
+use owo_print_core::{LanIpValidator, MacOsKeychainStore, PrinterId};
 
 /// Crate version, printed by `--version`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -41,6 +43,7 @@ COMMANDS:
   mcp                        Serve owo_print_* MCP over stdio (bridges to owo-printd)
   queue <COMMAND>            Local print queue and build-plate gate via owo-printd
   cad-to-plate <ARGS>        Slice + slot-plan a build123d plate via owo-printd (--help)
+  fleet <COMMAND>            list | add | set-default | test printers in print.toml
 ";
 
 /// Result of a one-shot subcommand, kept as text so tests can assert on it without a process.
@@ -136,6 +139,32 @@ fn run_socket_cmd(
     }
 }
 
+/// Runs `owo-print fleet …` against `print.toml` and the macOS Keychain.
+fn run_fleet(args: &[String]) -> ExitCode {
+    let out = Paths::from_env()
+        .map_err(|err| err.to_string())
+        .and_then(|paths| {
+            fleet_cmd::run(
+                args,
+                FleetEnv {
+                    config: paths.print_config(),
+                    credentials: Arc::new(MacOsKeychainStore::new()),
+                    read_access_code: &mut fleet_cmd::prompt_access_code,
+                },
+            )
+        });
+    match out {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     match args.get(1..).unwrap_or(&[]) {
@@ -146,6 +175,7 @@ fn main() -> ExitCode {
         [cmd, rest @ ..] if cmd == "cad-to-plate" => {
             return run_socket_cmd(rest, cad_cmd::run, CAD_TIMEOUT);
         }
+        [cmd, rest @ ..] if cmd == "fleet" => return run_fleet(rest),
         _ => {}
     }
     match run_args(&args) {
