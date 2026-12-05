@@ -249,7 +249,7 @@ impl PrintService {
             "owo_print_get_status" => {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
                 let telemetry = self.telemetry(profile)?;
-                self.observe_plate(&profile.id, &telemetry.gcode_state);
+                self.observe_plate(&profile.id, &telemetry);
                 let mut status = to_json(&telemetry)?;
                 status["telemetry_age_ms"] = json!(telemetry_age_ms(Some(&telemetry)));
                 Ok(status)

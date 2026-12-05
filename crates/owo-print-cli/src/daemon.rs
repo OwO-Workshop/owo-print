@@ -125,3 +125,13 @@ pub fn with_configured_socket(paths: Paths) -> io::Result<Paths> {
     let (fleet, _) = load_fleet(&paths.print_config());
     paths.with_socket_path(fleet.daemon.socket_path.as_deref())
 }
+
+/// Returns `err` only when it differs from the last error seen, and remembers it, so a loop
+/// that fails the same way every sweep logs it once. `None` (a clean sweep) resets it.
+pub fn new_error(last: &mut Option<String>, err: Option<String>) -> Option<String> {
+    if err == *last {
+        return None;
+    }
+    last.clone_from(&err);
+    err
+}

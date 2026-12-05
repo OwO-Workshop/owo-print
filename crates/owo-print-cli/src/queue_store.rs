@@ -132,8 +132,14 @@ fn read_queue(path: &Path) -> Result<PrintQueue, String> {
     else {
         return Ok(PrintQueue::default());
     };
-    let queue: PrintQueue =
-        serde_json::from_str(&raw).map_err(|err| format!("queue file is corrupt: {err}"))?;
-    queue.validate().map_err(|err| err.to_string())?;
+    let corrupt = |err: &dyn std::fmt::Display| {
+        format!(
+            "queue file {} is corrupt ({err}); fix it, or move it aside to start an empty queue \
+             (every plate then reads ready, so check the plates first)",
+            path.display()
+        )
+    };
+    let queue: PrintQueue = serde_json::from_str(&raw).map_err(|err| corrupt(&err))?;
+    queue.validate().map_err(|err| corrupt(&err))?;
     Ok(queue)
 }

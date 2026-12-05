@@ -380,3 +380,37 @@ fn a_queue_file_without_start_cards_still_loads() -> TestResult {
     q.validate()?;
     Ok(())
 }
+
+#[test]
+fn an_approved_adhoc_start_takes_a_ready_plate_like_a_queue_start() -> TestResult {
+    let p = h2c()?;
+    let mut q = PrintQueue::default();
+    add(&mut q, &p, "queued")?;
+    q.take_for_start(&p, "apr_adhoc")?;
+    assert!(matches!(
+        q.plate(&p),
+        PlateReadiness::Printing { started: false, .. }
+    ));
+    assert!(
+        q.next_runnable(&p).is_none(),
+        "the queue can't offer onto it"
+    );
+    assert_eq!(q.jobs().len(), 1, "the queued job is untouched");
+    q.validate()?;
+    assert!(q.take_for_start(&p, "apr_other").is_err(), "plate taken");
+
+    // The ad-hoc print runs, ends and needs a human clear, as a queued one does.
+    assert!(q.observe(&p, &GcodeState::Running, 1_100));
+    assert!(q.observe(&p, &GcodeState::Finish, 1_200));
+    assert!(q.next_runnable(&p).is_none());
+    clear(&mut q, &p)?;
+
+    // A queue start's own armed card leaves its locked plate as it is.
+    let job = q.next_runnable(&p).map(|j| j.id).ok_or("no job")?;
+    q.begin(&p, job)?;
+    q.arm_start(&p, "apr_q")?;
+    let locked = q.plate(&p);
+    q.take_for_start(&p, "apr_q")?;
+    assert_eq!(q.plate(&p), locked);
+    Ok(())
+}

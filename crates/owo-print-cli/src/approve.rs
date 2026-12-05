@@ -62,7 +62,8 @@ impl PrintService {
     /// `spawn_blocking`; called inside a runtime it errors instead of panicking. Hashing the
     /// staged `.3mf` holds the card store's lock, so other card calls wait for it. A start or
     /// resume card also holds the `queue.json` lock until it is resolved, and is refused (left
-    /// pending) while the plate gate forbids it.
+    /// pending) while the plate gate forbids it; an approved start takes the plate under that
+    /// lock before dispatch (`PrintQueue::take_for_start`).
     pub fn resolve_approval(
         &self,
         id: &str,
@@ -116,7 +117,6 @@ impl PrintService {
         let resolved = self
             .approvals
             .resolve(&id, decision, manual_plate_checked, &revalidate);
-        drop(plate_lock);
         let record = match resolved {
             Ok(record) => record,
             Err(err) => {
@@ -124,13 +124,31 @@ impl PrintService {
                 return Err(err.to_string());
             }
         };
-        let dispatched = if record.status == ApprovalStatus::Approved {
+        let approved = record.status == ApprovalStatus::Approved;
+        let starts = record
+            .action
+            .commands
+            .iter()
+            .any(|c| matches!(c, PrinterCommand::StartProjectFile(_)));
+        // An approved start takes the plate under check_plate's queue lock before anything is
+        // sent, so the queue can't offer its next job onto it; a failed dispatch leaves the
+        // plate locked, as a queue start does.
+        let took = match &plate_lock {
+            Some(lock) if approved && starts => lock
+                .update(|q| q.take_for_start(&record.action.printer_id, id.as_str()))
+                .map_err(|err| format!("plate not taken, nothing sent: {err}")),
+            _ => Ok(()),
+        };
+        drop(plate_lock);
+        let dispatched = if approved {
             // A plate-clear card unlocks the queue's plate gate and sends nothing to the printer.
-            let result = if record.action.tool == PLATE_CLEAR_TOOL {
-                self.clear_plate(&record)
-            } else {
-                self.dispatch_approved(&record)
-            };
+            let result = took.and_then(|()| {
+                if record.action.tool == PLATE_CLEAR_TOOL {
+                    self.clear_plate(&record)
+                } else {
+                    self.dispatch_approved(&record)
+                }
+            });
             let outcome = match &result {
                 Ok(done) => done.clone(),
                 Err(err) => format!("dispatch failed: {err}"),
