@@ -84,11 +84,20 @@ fn run() -> Result<(), String> {
     }
     let watcher = Arc::clone(&service);
     thread::spawn(move || {
-        let mut last = None;
+        let (mut last, mut last_printers) = (None, None);
         loop {
             thread::sleep(PLATE_WATCH_INTERVAL);
-            if let Some(err) = new_error(&mut last, watcher.watch_plates().err()) {
+            let sweep = watcher.watch_plates();
+            let printers = sweep
+                .as_ref()
+                .ok()
+                .filter(|s| !s.printer_errors.is_empty())
+                .map(|s| s.printer_errors.join("; "));
+            if let Some(err) = new_error(&mut last, sweep.err()) {
                 eprintln!("owo-printd: plate watch: {err}");
+            }
+            if let Some(err) = new_error(&mut last_printers, printers) {
+                eprintln!("owo-printd: plate watch for {err}");
             }
         }
     });

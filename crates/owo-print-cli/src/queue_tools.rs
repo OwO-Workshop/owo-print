@@ -8,6 +8,7 @@
 //! ([`PrintService::clear_plate`]), so no agent can unlock the next job.
 
 use std::io;
+use std::time::Duration;
 
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalRecord, GcodeState, JobId, MAX_TELEMETRY_AGE,
@@ -35,6 +36,20 @@ struct AddArgs {
     printer_id: Option<String>,
     /// Display title; the file name when absent.
     title: Option<String>,
+}
+
+/// How long after a successful start dispatch a plate-clear card stays refused while the
+/// printer has not reported the print; past it, a start the printer dropped can be cleared.
+pub const START_REPORT_GRACE: Duration = Duration::from_secs(300);
+
+/// One plate-watch sweep.
+#[derive(Debug, Default)]
+pub struct PlateSweep {
+    /// Printers whose fresh telemetry was fed to the plate gate.
+    pub fed: usize,
+    /// One `'<printer>': <error>` per printing printer that could not be read; the daemon
+    /// logs them once per distinct set.
+    pub printer_errors: Vec<String>,
 }
 
 /// `owo_print_queue_list` arguments.
@@ -108,6 +123,20 @@ impl PrintService {
         // Best effort: a reachable printer's state is observed before the plate is judged.
         let _ = self.call("owo_print_get_status", json!({ "printer_id": profile.id }));
         let lock = store.lock()?;
+        // Checked under the queue lock, the lock an approved start marks it under.
+        let waiting = self
+            .in_flight()
+            .get(&profile.id)
+            .is_some_and(|at| at.is_none_or(|at| at.elapsed() < START_REPORT_GRACE));
+        if waiting {
+            return Err(format!(
+                "a print start to '{}' is in flight or not reported by the printer yet; stage \
+                 the plate-clear card once the printer reports it (or {} s after dispatch if it \
+                 never starts)",
+                profile.id,
+                START_REPORT_GRACE.as_secs()
+            ));
+        }
         let mut queue = lock.load()?;
         let plate = queue.plate(&profile.id);
         queue
@@ -147,21 +176,22 @@ impl PrintService {
 
     /// Daemon-side plate watch: reads live telemetry (connecting if needed) for every printer
     /// whose plate is `Printing` and feeds it to the gate, so a finish is recorded even when
-    /// nobody polls. Returns how many printers had fresh telemetry to feed.
+    /// nobody polls.
     ///
     /// Fails only when `queue.json` is unreadable; a printer that is offline, has no backend
-    /// or left the fleet is logged and skipped, and one with stale telemetry is skipped.
-    pub fn watch_plates(&self) -> Result<usize, String> {
-        let mut read = 0;
-        // shortcut: printers are read one after another and each failure logs every sweep; add
-        // per-printer backoff (as the camera worker has) if offline printing printers get common.
+    /// or left the fleet is skipped with its error in [`PlateSweep::printer_errors`], and one
+    /// with stale telemetry is skipped.
+    pub fn watch_plates(&self) -> Result<PlateSweep, String> {
+        let mut sweep = PlateSweep::default();
+        // shortcut: printers are read one after another and an offline one is retried every
+        // sweep; add per-printer backoff (as the camera worker has) if they get common.
         for id in self.printing_plates()? {
             match self.printer(id.as_str()).and_then(|p| self.telemetry(p)) {
-                Ok(t) => read += usize::from(self.observe_plate(&id, &t)),
-                Err(err) => eprintln!("owo-printd: plate watch for '{id}': {err}"),
+                Ok(t) => sweep.fed += usize::from(self.observe_plate(&id, &t)),
+                Err(err) => sweep.printer_errors.push(format!("'{id}': {err}")),
             }
         }
-        Ok(read)
+        Ok(sweep)
     }
 
     /// Printers whose plate is `Printing`, from a lockless read of `queue.json`.
@@ -208,7 +238,12 @@ impl PrintService {
         let observed = store.try_lock().and_then(|lock| match lock {
             Some(lock) => lock
                 .update(|q| Ok(q.observe(id, state, system_unix_ms() / 1000)))
-                .map(|_| ()),
+                .map(|changed| {
+                    // The printer reported the start (or its end): a plate-clear may follow.
+                    if changed {
+                        self.in_flight().remove(id);
+                    }
+                }),
             None => Ok(()),
         });
         if let Err(err) = observed {
