@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 
 use owo_print_slicer::{Build123dRunner, MAX_STDIO_CAPTURE_BYTES, SlicerError};
 
+/// Test outcome; `?` replaces `unwrap` in tests.
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Per-process counter that keeps parallel tests' workspace names apart.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Fake interpreter: records argv, cwd and env into the out dir (`$3`), then runs the
@@ -26,10 +28,14 @@ pwd -P > \"$3/cwd.txt\"
 
 /// `0700` temp workspace with a fake interpreter and an out dir, removed on drop.
 struct Workspace {
+    /// Canonical root, so assertions compare against the paths the runner passes.
     root: PathBuf,
 }
 
 impl Workspace {
+    /// Creates `<temp>/owo-build-script-<label>-<pid>-<seq>` with `python3` and `out/`.
+    ///
+    /// Fails if the dir already exists or any write fails.
     fn new(label: &str) -> Result<Self, std::io::Error> {
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
@@ -45,14 +51,17 @@ impl Workspace {
         Ok(ws)
     }
 
+    /// The fake interpreter (`0700`, a regular file).
     fn python(&self) -> PathBuf {
         self.root.join("python3")
     }
 
+    /// The `0700` out dir handed to the runner.
     fn out(&self) -> PathBuf {
         self.root.join("out")
     }
 
+    /// Writes a shell-bodied "script" named `name` in the root (default `0644`).
     fn script(&self, name: &str, body: &str) -> Result<PathBuf, std::io::Error> {
         let path = self.root.join(name);
         fs::write(&path, body)?;

@@ -346,6 +346,9 @@ pub fn check_build_volume(
 }
 
 /// Default wall-clock bound for one `build123d` script run (300 seconds).
+///
+/// Matches the default slice timeout; exporting a print-sized part takes seconds, so this
+/// only stops a hung script.
 pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 300;
 
 /// Runs a `build123d` script on a local Python interpreter to regenerate STEP/STL exports.

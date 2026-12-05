@@ -61,6 +61,7 @@ struct PlateSlicer {
 }
 
 impl PlateSlicer {
+    /// Slicer double whose plate uses PLA (14 g) and PETG (6 g) on extruder group 0.
     fn new() -> Self {
         let filament = |id, kind: &str, grams| FilamentUsage {
             id,
@@ -88,11 +89,13 @@ impl PlateSlicer {
         }
     }
 
+    /// Every slice request so far, in order; errors on a poisoned lock.
     fn recorded(&self) -> BoxResult<Vec<SliceRequest>> {
         Ok(self.requests.lock().map_err(|_| "poisoned")?.clone())
     }
 }
 
+/// The error the double returns for calls a plate test never makes.
 fn refused(field: &'static str) -> SlicerError {
     SlicerError::InvalidArgument {
         field,
@@ -182,6 +185,7 @@ fn setup(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>, Arc<PlateSl
     Ok((service, sim, slicer))
 }
 
+/// Parses a successful tool result as JSON; errors on an `isError` result.
 fn ok_json(result: &ToolCallResult) -> BoxResult<Value> {
     let text: String = result.content.iter().map(|c| c.text.as_str()).collect();
     if result.is_error {
@@ -190,11 +194,13 @@ fn ok_json(result: &ToolCallResult) -> BoxResult<Value> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// Text of a tool result that must be an error (asserts `isError`).
 fn err_text(result: &ToolCallResult) -> String {
     assert!(result.is_error, "expected isError result");
     result.content.iter().map(|c| c.text.as_str()).collect()
 }
 
+/// `owo_print_cad_to_plate` args for the pad coupon from the fixture manifest, slot 2 on the external spool.
 fn coupon_args(dir: &TestDir, output: &str) -> Value {
     json!({
         "printer_id": "h2c-desk",
@@ -412,6 +418,7 @@ fn build_tools(dir: &TestDir, script: &str) -> BoxResult<(PathBuf, PathBuf)> {
     Ok((python, script))
 }
 
+/// Owned argv from string literals.
 fn strings(argv: &[&str]) -> Vec<String> {
     argv.iter().map(|s| (*s).to_owned()).collect()
 }
