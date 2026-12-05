@@ -430,6 +430,10 @@ async fn pinned_tls_connect_subscribes_pushes_telemetry_and_publishes_commands()
     })?;
     assert_eq!(snapshot.gcode_state, GcodeState::Idle);
     assert_eq!(snapshot.bed_temp_c, Some(25.5));
+    assert!(
+        snapshot.age().is_some_and(|age| age < TEST_TIMEOUT),
+        "a merged report must carry its monotonic received-at"
+    );
     let vortek = snapshot.vortek.as_ref().ok_or_else(|| {
         PrintError::ProtocolError("expected vortek state in mock report".to_owned())
     })?;

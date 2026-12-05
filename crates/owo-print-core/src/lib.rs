@@ -39,10 +39,10 @@ pub use credentials::{
 pub use domain::{
     AMS_SLOTS_PER_UNIT, AmsMapping, AmsSlotRef, AmsUnit, CameraFrame, CameraFrameFormat,
     EXTERNAL_SPOOL_TRAY_ID, FilamentTray, GcodeState, HmsAlert, HmsSeverity,
-    LEGACY_UNUSED_AMS_INDEX, LightMode, LightStates, NozzleState, PrinterCommand, PrinterModel,
-    PrinterTelemetry, ProjectFileRequest, SpeedProfile, UNUSED_AMS_SLOT_REF, UploadTarget,
-    UploadedProjectFile, VORTEK_MAX_SLOT, VORTEK_MIN_SLOT, VortekHolderPosition, VortekHolderState,
-    VortekRackState, VortekSlot,
+    LEGACY_UNUSED_AMS_INDEX, LightMode, LightStates, MAX_TELEMETRY_AGE, NozzleState,
+    PrinterCommand, PrinterModel, PrinterTelemetry, ProjectFileRequest, SpeedProfile,
+    UNUSED_AMS_SLOT_REF, UploadTarget, UploadedProjectFile, VORTEK_MAX_SLOT, VORTEK_MIN_SLOT,
+    VortekHolderPosition, VortekHolderState, VortekRackState, VortekSlot,
 };
 pub use error::PrintError;
 pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};

@@ -13,14 +13,16 @@ use std::sync::Arc;
 
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalRecord, ApprovalStatus, CAMERA_UNAVAILABLE_BANNER,
-    LanGuard, PrintError, PrinterCommand, PrinterModel, StagedAction, StagedUpload, TempCaps,
+    LanGuard, MAX_TELEMETRY_AGE, PrintError, PrinterCommand, PrinterModel, StagedAction,
+    StagedUpload, TempCaps,
 };
 use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
 use serde_json::{Value, json};
 
 use crate::queue_tools::PLATE_CLEAR_TOOL;
 use crate::service::{
-    BACKEND_NOT_CONNECTED, PrintService, copy_hashed, utc_rfc3339, without_thumbnail_bytes,
+    BACKEND_NOT_CONNECTED, PrintService, copy_hashed, telemetry_age_ms, utc_rfc3339,
+    without_thumbnail_bytes,
 };
 
 impl PrintService {
@@ -66,18 +68,27 @@ impl PrintService {
             if tokio::runtime::Handle::try_current().is_ok() {
                 return Err("resolve_approval blocks; call it outside an async runtime".to_owned());
             }
-            // Checked before resolving so a missing backend leaves the card pending for a retry.
-            let printer_id = self
+            // Checked before resolving so a missing backend or an unreachable printer leaves
+            // the card pending for a retry.
+            let action = self
                 .approvals
                 .get(&id)
                 .map_err(|err| err.to_string())?
                 .filter(|r| r.action.tool != PLATE_CLEAR_TOOL)
-                .map(|r| r.action.printer_id);
+                .map(|r| r.action);
             // A plate-clear card sends nothing, so an offline printer may still be cleared.
-            if let Some(printer_id) = printer_id
-                && !self.backends.contains_key(&printer_id)
-            {
-                return Err(BACKEND_NOT_CONNECTED.to_owned());
+            if let Some(action) = action {
+                if !self.backends.contains_key(&action.printer_id) {
+                    return Err(BACKEND_NOT_CONNECTED.to_owned());
+                }
+                // Reconnects an idle-disconnected printer so revalidate sees a fresh report.
+                // shortcut: stale-but-present telemetry is not refreshed and the card is denied;
+                // send a pushall and wait here if quiet idle printers trip it.
+                if needs_fresh_telemetry(&action)
+                    && self.latest_telemetry(&action.printer_id).is_none()
+                {
+                    self.telemetry(self.printer(action.printer_id.as_str())?)?;
+                }
             }
         }
         let revalidate =
@@ -120,12 +131,27 @@ impl PrintService {
     /// Re-checks everything staging checked, against the current fleet and live telemetry.
     ///
     /// Runs under the queue lock. Fails with the reason when a required bed frame is missing
-    /// under `[safety].require_live_bed_frame`, the printer left the fleet or
-    /// moved IP, a heater target, nozzle index, G-code payload, light node or AMS mapping is
+    /// under `[safety].require_live_bed_frame`, the printer left the fleet or moved IP, live
+    /// telemetry is missing or older than [`MAX_TELEMETRY_AGE`], a heater target, nozzle
+    /// index, G-code payload, light node or AMS mapping is
     /// out of bounds, the card's upload and start don't pair, or the frozen copy changed.
     fn revalidate(&self, record: &ApprovalRecord) -> Result<(), String> {
         let action = &record.action;
         let profile = self.printer(action.printer_id.as_str())?;
+        if needs_fresh_telemetry(action) {
+            let age = self
+                .latest_telemetry(&profile.id)
+                .and_then(|t| t.received_at)
+                .map(|at| at.elapsed())
+                .ok_or("no monotonic-stamped live telemetry; the printer may be reconnecting")?;
+            if age > MAX_TELEMETRY_AGE {
+                return Err(format!(
+                    "live telemetry is {} s old (limit {} s); the printer may be reconnecting",
+                    age.as_secs(),
+                    MAX_TELEMETRY_AGE.as_secs()
+                ));
+            }
+        }
         if profile.lan_ip != action.printer_lan_ip {
             return Err(format!(
                 "printer '{}' LAN IP changed since staging",
@@ -383,6 +409,7 @@ impl PrintService {
                 "chamber_c": c.chamber_c,
             })),
             "current_telemetry": action.current_telemetry,
+            "telemetry_age_ms": telemetry_age_ms(action.current_telemetry.as_ref()),
             "camera": {
                 "status": action.camera_status(),
                 "banner": needs_check.then_some(CAMERA_UNAVAILABLE_BANNER),
@@ -418,4 +445,12 @@ pub(crate) fn needs_live_bed_frame(action: &StagedAction) -> bool {
             PrinterCommand::Resume | PrinterCommand::StartProjectFile(_)
         )
     })
+}
+
+/// Stop and pause take energy out, so refusing them on stale telemetry would fail unsafe.
+fn needs_fresh_telemetry(action: &StagedAction) -> bool {
+    !action
+        .commands
+        .iter()
+        .all(|c| matches!(c, PrinterCommand::Stop | PrinterCommand::Pause))
 }

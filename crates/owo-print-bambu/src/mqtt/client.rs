@@ -536,7 +536,8 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
                     }
                     let prev = ctx.telemetry_tx.borrow().clone();
                     match apply_report_patch(prev.as_ref(), &publish.payload) {
-                        Ok(ReportOutcome::TelemetryUpdated(updated)) => {
+                        Ok(ReportOutcome::TelemetryUpdated(mut updated)) => {
+                            updated.stamp_received();
                             ctx.telemetry_tx.send_replace(Some(*updated));
                         }
                         Ok(ReportOutcome::CommandAck { .. } | ReportOutcome::Ignored) => {}
