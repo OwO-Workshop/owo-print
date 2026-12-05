@@ -38,4 +38,9 @@ toml.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+owo-print-core = { workspace = true, features = ["test-loopback"] }
+rcgen.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net"] }
+tokio-rustls.workspace = true
 zip.workspace = true
