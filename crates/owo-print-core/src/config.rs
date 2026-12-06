@@ -13,6 +13,7 @@ use crate::credentials::validate_printer_serial;
 use crate::domain::{PrinterId, PrinterModel};
 use crate::error::PrintError;
 use crate::lan_guard::{LanGuard, LanIp};
+use crate::mux_bridge::MuxBridgeConfig;
 
 /// Maximum accepted byte size of a fleet configuration TOML document (256 KiB).
 pub const MAX_CONFIG_TOML_BYTES: usize = 256 * 1024;
@@ -219,6 +220,9 @@ pub struct FleetConfig {
     /// `[slicer]`, defaulted when absent.
     #[serde(default)]
     pub slicer: SlicerConfig,
+    /// `[mux_bridge]`, defaulted to `enabled = false` (fail-closed) when absent.
+    #[serde(default)]
+    pub mux_bridge: MuxBridgeConfig,
     /// Profiles from the `[printers.<id>]` map, ordered by id.
     #[serde(default, deserialize_with = "printers_from_map")]
     pub printers: Vec<PrinterProfile>,
@@ -232,6 +236,7 @@ impl Default for FleetConfig {
             safety: SafetyConfig::default(),
             daemon: DaemonConfig::default(),
             slicer: SlicerConfig::default(),
+            mux_bridge: MuxBridgeConfig::default(),
             printers: Vec::new(),
         }
     }
@@ -520,6 +525,7 @@ impl FleetConfig {
         ] {
             opt_len(field, value.as_ref(), max)?;
         }
-        in_range("slicer.timeout_secs", sl.timeout_secs, 10, 1800)
+        in_range("slicer.timeout_secs", sl.timeout_secs, 10, 1800)?;
+        self.mux_bridge.validate()
     }
 }

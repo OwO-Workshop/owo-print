@@ -104,28 +104,7 @@ impl Paths {
         let Some(raw) = raw else {
             return Ok(self);
         };
-        let path = match raw.strip_prefix("~/") {
-            Some(rest) => self.home.join(rest),
-            None => PathBuf::from(raw),
-        };
-        let path = validate_home(path.into_os_string()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "[daemon].socket_path must be absolute or ~/…, without '..' or control characters",
-            )
-        })?;
-        if let Some(link) = path
-            .ancestors()
-            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "[daemon].socket_path runs through symlink {}",
-                    link.display()
-                ),
-            ));
-        }
+        let path = resolve_private_socket_path(&self.home, raw, "[daemon].socket_path")?;
         self.socket_override = Some(path);
         Ok(self)
     }
@@ -191,6 +170,36 @@ impl Paths {
             self.socket().display().to_string()
         }
     }
+}
+
+/// Returns the first existing ancestor (or `path` itself) that is a symlink.
+#[must_use]
+pub fn find_symlink_ancestor(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+        .map(Path::to_path_buf)
+}
+
+/// Expands `~/` against `home` and verifies the socket path is absolute, free of `..` and
+/// control characters, and has no symlinked component.
+pub fn resolve_private_socket_path(home: &Path, raw: &str, field: &str) -> io::Result<PathBuf> {
+    let path = match raw.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(raw),
+    };
+    let path = validate_home(path.into_os_string()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{field} must be absolute or ~/…, without '..' or control characters"),
+        )
+    })?;
+    if let Some(link) = find_symlink_ancestor(&path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{field} runs through symlink {}", link.display()),
+        ));
+    }
+    Ok(path)
 }
 
 /// Accepts `raw` as a root dir only if absolute, free of `..` and control characters.

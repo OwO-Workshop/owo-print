@@ -14,6 +14,7 @@ pub mod domain;
 pub mod error;
 pub mod lan_guard;
 pub mod lan_ip;
+pub mod mux_bridge;
 pub mod printer_id;
 pub mod queue;
 pub mod safety;
@@ -47,6 +48,13 @@ pub use domain::{
 pub use error::PrintError;
 pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};
 pub use lan_ip::{LanIpError, LanIpValidator, LanPrinterIp};
+pub use mux_bridge::{
+    DEFAULT_DEBOUNCE_MS, DEFAULT_MUX_FOLDER, DEFAULT_MUX_SOCKET_PATH, DEFAULT_RECONNECT_INITIAL_MS,
+    DEFAULT_RECONNECT_MAX_MS, MuxBridgeConfig, MuxBridgeController, MuxBridgeError, MuxBridgeMode,
+    MuxSessionClient, MuxSessionRegistration, MuxSessionStatus, MuxSessionUpdate,
+    PrinterBridgeInput, SimMuxBridgeClient, SimStatusCall, reduce_fleet_status,
+    reduce_printer_status, sanitize_sidebar_text,
+};
 pub use printer_id::{PrinterId, PrinterIdError};
 pub use queue::{
     JobEnd, JobId, MAX_QUEUED_JOBS, PLATE_CLEAR_TOOL, PlateReadiness, PrintQueue, QueuedJob,
