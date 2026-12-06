@@ -22,8 +22,8 @@ use owo_print_cli::mux_bridge::{
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::PrintService;
 use owo_print_core::{
-    FleetConfig, MuxBridgeConfig, MuxBridgeController, MuxBridgeError, MuxSessionClient,
-    MuxSessionRegistration, MuxSessionStatus, PlateReadiness, PrinterBridgeInput, PrinterId,
+    FleetConfig, MuxBridgeConfig, MuxBridgeController, MuxBridgeError, PlateReadiness,
+    PrinterBridgeInput, PrinterId,
 };
 use serde_json::{Value, json};
 
@@ -186,14 +186,5 @@ backend = "bambu-lan"
     assert_eq!(inputs[0].display_name, "Bambu Lab H2C");
     assert_eq!(inputs[0].pending_approvals, 0);
     assert_eq!(inputs[0].plate_readiness, PlateReadiness::Ready);
-    // Keep unused imports checked.
-    let _ = MuxSessionRegistration {
-        title: "H2C".to_owned(),
-        surface: "print/h2c-desk".to_owned(),
-        folder: "3D Print".to_owned(),
-    };
-    let _ = MuxSessionStatus::Stopped;
-    let _: fn(&UnixMuxControlClient, &MuxSessionRegistration) -> Result<u64, MuxBridgeError> =
-        MuxSessionClient::register_app;
     Ok(())
 }

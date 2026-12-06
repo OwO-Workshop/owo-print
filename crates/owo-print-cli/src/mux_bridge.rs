@@ -3,33 +3,27 @@
 //! `OwO Mux` `0600` `AF_UNIX` control socket client and `owo-printd` background bridge worker.
 //!
 //! Speaks `OwO Mux`'s JSON-RPC 2.0 `ctl/call` NDJSON protocol (`register_external_app_session`
-//! with `--surface print` / `print/<printer_id>`, and `set_session_status`) verified with
-//! symlink refusal, `0700`/`0600` ownership checks, and `getpeereid()`.
+//! with `--surface print` / `print/<printer_id>`, and `set_session_status`) over [`RpcClient`],
+//! verified with symlink refusal, `0700`/`0600` ownership checks, and `getpeereid()`.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_print_core::{
-    ApprovalStatus, MAX_TELEMETRY_AGE, MuxBridgeConfig, MuxBridgeController, MuxBridgeError,
-    MuxSessionClient, MuxSessionRegistration, MuxSessionStatus, PlateReadiness, PrintQueue,
-    PrinterBridgeInput, PrinterId, PrinterTelemetry,
+    ApprovalStatus, GcodeState, MAX_TELEMETRY_AGE, MuxBridgeConfig, MuxBridgeController,
+    MuxBridgeError, MuxSessionClient, MuxSessionRegistration, MuxSessionStatus, PlateReadiness,
+    PrintQueue, PrinterBridgeInput, PrinterId, PrinterTelemetry,
 };
 use serde_json::{Value, json};
 
 use crate::daemon::new_error;
-use crate::ipc::connect_verified;
-use crate::paths::Paths;
+use crate::ipc::{IpcError, RpcClient};
+use crate::paths::{Paths, find_symlink_ancestor, resolve_private_socket_path};
 use crate::queue_store::QueueStore;
 use crate::service::PrintService;
-
-/// Maximum bytes accepted on one JSON-RPC response line from `OwO Mux` (64 KiB).
-const MAX_MUX_RESPONSE_BYTES: u64 = 64 * 1024;
 
 /// Per-call read/write timeout on `OwO Mux`'s `control.sock`.
 const MUX_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -40,42 +34,14 @@ const MAX_POLL_MS: u64 = 1_000;
 
 /// Expands `~/` against `home`, rejects traversal/control chars and any symlinked component.
 pub fn resolve_mux_socket_path(home: &Path, raw: &str) -> Result<PathBuf, MuxBridgeError> {
-    let expanded = match raw.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(raw),
-    };
-    let bad = !expanded.is_absolute()
-        || expanded
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        || expanded
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|&b| b <= 0x1F || b == 0x7F);
-    if bad {
-        return Err(MuxBridgeError::Protocol(
-            "mux_bridge.socket_path must resolve to an absolute path without '..' or control chars"
-                .to_owned(),
-        ));
-    }
-    if let Some(link) = expanded
-        .ancestors()
-        .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
-    {
-        return Err(MuxBridgeError::Protocol(format!(
-            "mux_bridge.socket_path runs through symlink {}",
-            link.display()
-        )));
-    }
-    Ok(expanded)
+    resolve_private_socket_path(home, raw, "mux_bridge.socket_path")
+        .map_err(|err| MuxBridgeError::Protocol(err.to_string()))
 }
 
 /// Fail-closed `0600` `AF_UNIX` client for `OwO Mux`'s `control.sock`.
 pub struct UnixMuxControlClient {
     socket_path: PathBuf,
     io_timeout: Duration,
-    next_id: AtomicI64,
 }
 
 impl UnixMuxControlClient {
@@ -85,7 +51,6 @@ impl UnixMuxControlClient {
         Self {
             socket_path,
             io_timeout: MUX_IO_TIMEOUT,
-            next_id: AtomicI64::new(1),
         }
     }
 
@@ -95,76 +60,44 @@ impl UnixMuxControlClient {
         Ok(Self::new(resolved))
     }
 
-    /// Sends one JSON-RPC 2.0 `ctl/call` line and returns its `"result"` payload.
+    /// Sends one JSON-RPC 2.0 `ctl/call` request over `RpcClient` and returns its `"result"`.
     fn call(&self, tool_name: &str, arguments: Value) -> Result<Value, MuxBridgeError> {
-        if let Some(link) = self
-            .socket_path
-            .ancestors()
-            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
-        {
+        if let Some(link) = find_symlink_ancestor(&self.socket_path) {
             return Err(MuxBridgeError::Protocol(format!(
                 "refusing symlinked socket path {}",
                 link.display()
             )));
         }
 
-        let (mut stream, _peer) = connect_verified(&self.socket_path, self.io_timeout)
+        let mut rpc = RpcClient::connect(&self.socket_path, self.io_timeout)
             .map_err(|err| MuxBridgeError::Disconnected(err.to_string()))?;
 
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "ctl/call",
-            "params": {
+        rpc.call(
+            "ctl/call",
+            json!({
                 "name": tool_name,
                 "arguments": arguments,
+            }),
+        )
+        .map_err(|err| match err {
+            IpcError::Rpc { message, .. } => {
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("not found")
+                    || lower.contains("unknown session")
+                    || lower.contains("no session")
+                {
+                    MuxBridgeError::SessionNotFound
+                } else {
+                    MuxBridgeError::Protocol(message)
+                }
             }
-        });
-        let mut line = serde_json::to_string(&request)
-            .map_err(|err| MuxBridgeError::Protocol(err.to_string()))?;
-        line.push('\n');
-        stream
-            .write_all(line.as_bytes())
-            .and_then(|()| stream.flush())
-            .map_err(|err| MuxBridgeError::Disconnected(err.to_string()))?;
-
-        let mut reader = BufReader::new(stream.take(MAX_MUX_RESPONSE_BYTES));
-        let mut response_line = String::new();
-        let bytes_read = reader
-            .read_line(&mut response_line)
-            .map_err(|err| MuxBridgeError::Disconnected(err.to_string()))?;
-        if bytes_read == 0 {
-            return Err(MuxBridgeError::Disconnected(
-                "control socket closed before replying".to_owned(),
-            ));
-        }
-
-        let parsed: Value = serde_json::from_str(response_line.trim())
-            .map_err(|err| MuxBridgeError::Protocol(format!("invalid JSON-RPC response: {err}")))?;
-        if parsed.get("id").and_then(Value::as_i64) != Some(id) {
-            return Err(MuxBridgeError::Protocol(
-                "mismatched JSON-RPC response id".to_owned(),
-            ));
-        }
-        if let Some(err_obj) = parsed.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown owo-mux error");
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("not found")
-                || lower.contains("unknown session")
-                || lower.contains("no session")
-            {
-                return Err(MuxBridgeError::SessionNotFound);
-            }
-            return Err(MuxBridgeError::Protocol(msg.to_owned()));
-        }
-        parsed
-            .get("result")
-            .cloned()
-            .ok_or_else(|| MuxBridgeError::Protocol("JSON-RPC response missing result".to_owned()))
+            IpcError::Io { .. }
+            | IpcError::StreamIo(_)
+            | IpcError::PeerVerification(_)
+            | IpcError::PeerUidMismatch { .. }
+            | IpcError::InsecurePermissions { .. } => MuxBridgeError::Disconnected(err.to_string()),
+            other => MuxBridgeError::Protocol(other.to_string()),
+        })
     }
 }
 
@@ -235,13 +168,20 @@ pub fn snapshot_bridge_inputs(service: &PrintService) -> Vec<PrinterBridgeInput>
                 .get(&profile.id)
                 .and_then(|backend| backend.telemetry_receiver().borrow().clone());
             let plate_readiness = queue.plate(&profile.id);
-            let lan_disconnected = matches!(
+            let stale_active_telemetry = telemetry.as_ref().is_some_and(|t| {
+                matches!(
+                    t.gcode_state,
+                    GcodeState::Running | GcodeState::Prepare | GcodeState::Pause
+                ) && t.age().is_some_and(|age| age > MAX_TELEMETRY_AGE)
+            });
+            let printing_plate_lost = matches!(
                 plate_readiness,
                 PlateReadiness::Printing { started: true, .. }
             ) && telemetry
                 .as_ref()
                 .and_then(PrinterTelemetry::age)
-                .is_some_and(|age| age > MAX_TELEMETRY_AGE);
+                .is_none_or(|age| age > MAX_TELEMETRY_AGE);
+            let lan_disconnected = stale_active_telemetry || printing_plate_lost;
             let pending_approvals = pending_by_printer.get(&profile.id).copied().unwrap_or(0);
             PrinterBridgeInput {
                 printer_id: profile.id.clone(),
@@ -280,8 +220,13 @@ pub fn spawn_mux_bridge_if_enabled(
     Some(thread::spawn(move || {
         let mut last_err = None;
         loop {
+            let now = Instant::now();
+            if let Some(wait) = controller.retry_delay(now) {
+                thread::sleep(wait);
+                continue;
+            }
             let inputs = snapshot_bridge_inputs(&service);
-            let err = controller.sync(&inputs, Instant::now());
+            let err = controller.sync(&inputs, now);
             if let Some(msg) = new_error(&mut last_err, err) {
                 eprintln!("owo-printd: mux_bridge: {msg}");
             }

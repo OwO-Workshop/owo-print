@@ -274,12 +274,7 @@ fn is_ipv4_literal(token: &str) -> bool {
 
 /// True when `token` resembles a Unix/home/Windows filesystem path.
 fn is_path_like(token: &str) -> bool {
-    token.starts_with('/')
-        || token.starts_with("~/")
-        || token.starts_with("./")
-        || token.starts_with("../")
-        || token.contains('/')
-        || token.contains('\\')
+    token.contains('/') || token.contains('\\')
 }
 
 /// Formats `minutes` as compact ETA (`"1h12m"`, `"45m"`, `"2h"`).
@@ -415,12 +410,20 @@ pub fn reduce_printer_status(input: &PrinterBridgeInput) -> MuxSessionUpdate {
             GcodeState::Running | GcodeState::Prepare
         ) || is_actively_heating(telemetry))
     {
-        let detail = match (telemetry.print_percent, telemetry.remaining_minutes) {
-            (Some(pct), Some(mins)) => format!("{pct}% · {}", format_eta(mins)),
-            (Some(pct), None) => format!("{pct}%"),
-            (None, _) if telemetry.gcode_state == GcodeState::Prepare => "Preparing".to_owned(),
-            (None, _) if is_actively_heating(telemetry) => "Heating".to_owned(),
-            (None, _) => "Printing".to_owned(),
+        let active_job = matches!(
+            telemetry.gcode_state,
+            GcodeState::Running | GcodeState::Prepare
+        );
+        let detail = if active_job {
+            match (telemetry.print_percent, telemetry.remaining_minutes) {
+                (Some(pct), Some(mins)) => format!("{pct}% · {}", format_eta(mins)),
+                (Some(pct), None) => format!("{pct}%"),
+                (None, _) if telemetry.gcode_state == GcodeState::Prepare => "Preparing".to_owned(),
+                (None, _) if is_actively_heating(telemetry) => "Heating".to_owned(),
+                (None, _) => "Printing".to_owned(),
+            }
+        } else {
+            "Heating".to_owned()
         };
         return MuxSessionUpdate {
             status: MuxSessionStatus::Running,
@@ -539,6 +542,14 @@ impl<C: MuxSessionClient> MuxBridgeController<C> {
         }
     }
 
+    /// Remaining reconnect backoff delay at `now`, or `None` if ready to sync immediately.
+    #[must_use]
+    pub fn retry_delay(&self, now: Instant) -> Option<Duration> {
+        self.next_retry_at
+            .and_then(|retry_at| retry_at.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
     /// Synchronizes current printer snapshots to `OwO Mux` at monotonic timestamp `now`.
     ///
     /// When `config.enabled == false`, performs zero probes and zero RPC calls.
@@ -547,9 +558,7 @@ impl<C: MuxSessionClient> MuxBridgeController<C> {
         if !self.config.enabled {
             return None;
         }
-        if let Some(retry_at) = self.next_retry_at
-            && now < retry_at
-        {
+        if self.retry_delay(now).is_some() {
             return None;
         }
 
@@ -642,12 +651,16 @@ impl<C: MuxSessionClient> MuxBridgeController<C> {
                 Ok(())
             }
             Err(MuxBridgeError::SessionNotFound) => {
-                // OwO Mux restarted: clear stale session_id and re-register idempotently.
-                slot.session_id = None;
+                // OwO Mux restarted: invalidate every cached slot so idle siblings also re-register.
+                self.invalidate_all_slots();
                 let fresh_id = self.client.register_app(reg)?;
-                slot.session_id = Some(fresh_id);
                 self.client
                     .set_status(fresh_id, update.status, &update.subtitle)?;
+                let slot = self
+                    .slots
+                    .entry(key.to_owned())
+                    .or_insert_with(SessionSlot::new);
+                slot.session_id = Some(fresh_id);
                 slot.last_sent = Some(update.clone());
                 slot.last_sent_at = Some(now);
                 self.reset_backoff();
@@ -655,19 +668,32 @@ impl<C: MuxSessionClient> MuxBridgeController<C> {
             }
             Err(err) => {
                 slot.session_id = None;
+                slot.last_sent = None;
                 Err(err)
             }
         }
     }
 
+    /// Clears cached `session_id` and `last_sent` on every tracked slot after restart/disconnect.
+    fn invalidate_all_slots(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.session_id = None;
+            slot.last_sent = None;
+        }
+    }
+
     /// Schedules the next retry using bounded exponential backoff (`reconnect_initial_ms..=reconnect_max_ms`).
     fn record_disconnect(&mut self, now: Instant) {
-        let delay = self.backoff_ms.clamp(
-            self.config.reconnect_initial_ms,
-            self.config.reconnect_max_ms,
-        );
+        self.invalidate_all_slots();
+        let max_ms = self
+            .config
+            .reconnect_max_ms
+            .max(self.config.reconnect_initial_ms);
+        let delay = self
+            .backoff_ms
+            .clamp(self.config.reconnect_initial_ms, max_ms);
         self.next_retry_at = Some(now + Duration::from_millis(delay));
-        self.backoff_ms = delay.saturating_mul(2).min(self.config.reconnect_max_ms);
+        self.backoff_ms = delay.saturating_mul(2).min(max_ms);
     }
 
     /// Resets exponential backoff after a successful RPC round-trip.

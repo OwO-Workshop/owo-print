@@ -509,3 +509,60 @@ fn privacy_sanitizer_strips_lan_ips_paths_control_chars_and_secrets() -> Result<
     assert!(!update.subtitle.contains("12345678"));
     Ok(())
 }
+
+#[test]
+fn per_printer_restart_reregisters_idle_siblings_and_preheat_after_finish_shows_heating()
+-> Result<(), PrintError> {
+    // Preheating after a completed print must not display stale "100% · 0m".
+    let mut preheat = base_input("h2c-desk", "H2C")?;
+    preheat.telemetry = Some(PrinterTelemetry {
+        gcode_state: GcodeState::Finish,
+        print_percent: Some(100),
+        remaining_minutes: Some(0),
+        bed_target_temp_c: Some(60.0),
+        ..PrinterTelemetry::default()
+    });
+    let update = reduce_printer_status(&preheat);
+    assert_eq!(update.status, MuxSessionStatus::Running);
+    assert_eq!(update.subtitle, "H2C · Heating");
+
+    // Multi-printer PerPrinter restart: idle sibling must re-register when another hits SessionNotFound.
+    let cfg = MuxBridgeConfig {
+        enabled: true,
+        mode: MuxBridgeMode::PerPrinter,
+        debounce_ms: 0,
+        ..MuxBridgeConfig::default()
+    };
+    let client = SimMuxBridgeClient::new();
+    let mut ctrl = MuxBridgeController::new(cfg, client.clone());
+    let t0 = Instant::now();
+    let mut p1 = base_input("h2c-desk", "H2C")?;
+    let p2 = base_input("x1c-bench", "X1C")?;
+
+    ctrl.sync(&[p1.clone(), p2.clone()], t0);
+    assert_eq!(client.register_calls().len(), 2);
+
+    // Simulate OwO Mux restart while p1 changes state and p2 remains idle.
+    client.fail_next_status(MuxBridgeError::SessionNotFound);
+    p1.pending_approvals = 1;
+    ctrl.sync(&[p1, p2], t0 + Duration::from_millis(20));
+    // Both p1 and idle sibling p2 re-registered in the same sync pass.
+    assert_eq!(client.register_calls().len(), 4);
+    assert_eq!(client.register_calls()[2].surface, "print/h2c-desk");
+    assert_eq!(client.register_calls()[3].surface, "print/x1c-bench");
+
+    // Inverted backoff bounds (e.g. direct struct construction) must never panic.
+    let inverted = MuxBridgeConfig {
+        enabled: true,
+        reconnect_initial_ms: 5_000,
+        reconnect_max_ms: 1_000,
+        ..MuxBridgeConfig::default()
+    };
+    let bad_client = SimMuxBridgeClient::new();
+    bad_client.set_disconnected(true);
+    let mut bad_ctrl = MuxBridgeController::new(inverted, bad_client);
+    let err = bad_ctrl.sync(&[base_input("h2c-desk", "H2C")?], t0);
+    assert!(err.is_some());
+    assert!(bad_ctrl.retry_delay(t0).is_some());
+    Ok(())
+}
