@@ -1,3 +1,7 @@
+<p align="left">
+  <img src=".owo-spec/assets/product-icons/svg/owo-print.svg" alt="OwO Print" width="72" height="72">
+</p>
+
 # OwO Print
 
 [![Apple Silicon M-Series](https://img.shields.io/badge/Apple_Silicon-M--Series_(arm64)-C8A86B?style=flat-square&labelColor=17191D)](.owo-spec/policies/apple-silicon-performance.md)
