@@ -14,6 +14,7 @@ use owo_print_cli::daemon::{
 };
 use owo_print_cli::descriptor::write_descriptor;
 use owo_print_cli::ipc::UnixIpcListener;
+use owo_print_cli::mux_bridge::spawn_mux_bridge_if_enabled;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
 use owo_print_core::MacOsKeychainStore;
@@ -101,6 +102,7 @@ fn run() -> Result<(), String> {
             }
         }
     });
+    let _mux_bridge = spawn_mux_bridge_if_enabled(Arc::clone(&service), &paths);
     let gate = ConnectionGate::new(MAX_CONNECTIONS);
     loop {
         if let Err(err) = serve_next(&listener, &service, &gate, CONNECTION_IO_TIMEOUT) {

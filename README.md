@@ -66,6 +66,25 @@ Every tool in **[The OwO Line](https://constdecimalserrno.dev/owo/)** works stan
    cargo run --locked -p owo-print-cli -- validate-ip 192.168.1.50
    ```
 
+## Opt-In OwO Mux Sidebar Status Bridge (`[mux_bridge]`)
+
+`owo-printd` can optionally surface configured printers in **`OwO Mux`**'s Left Sidebar as headless External App Sessions using the suite-wide 4-state attention vocabulary (`error` breathing red for HMS faults/thermal errors/spaghetti/LAN disconnect > `needs_attention` breathing yellow for pending Micro-Approval Cards, `AwaitingPlateClear`, or filament swap > `running` green > `stopped` dimmed). Clicking a printer row opens or focuses **`owo ui print`** (`--surface print/<printer_id>` in `per_printer` mode, or `--surface print` in `fleet` mode) inside `OwO Mux` over `owo-ui://` (`0600` `AF_UNIX`, zero TCP ports).
+
+By default, `[mux_bridge]` is **disabled** (`enabled = false`): `owo-printd` spawns zero bridge threads, performs zero `AF_UNIX` probes, and adds zero idle wakeups. To opt in, add `[mux_bridge]` to `~/.config/owo/print.toml`:
+
+```toml
+[mux_bridge]
+enabled = true
+mode = "per_printer"             # "per_printer" | "fleet"
+folder = "3D Print"
+debounce_ms = 250
+reconnect_initial_ms = 1000
+reconnect_max_ms = 30000
+# socket_path = "~/Library/Application Support/owo/mux/control.sock"
+```
+
+Sidebar titles and subtitles are sanitized and never include printer LAN IPs, Access Codes, TLS certificates, or local filesystem paths.
+
 ## Klipper camera over TLS
 
 `owo-printd` never opens a plaintext socket to a printer. A Klipper webcam that crowsnest, ustreamer or mjpg-streamer serves over plain HTTP is refused, and with `[safety].require_live_bed_frame = true` (the default) Klipper starts and resumes are refused too. The camera works once the printer serves the webcam over TLS:

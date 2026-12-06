@@ -13,6 +13,7 @@ pub mod descriptor;
 pub mod fleet_cmd;
 pub mod ipc;
 pub mod mcp;
+pub mod mux_bridge;
 pub mod paths;
 pub mod queue_cmd;
 pub mod queue_store;
