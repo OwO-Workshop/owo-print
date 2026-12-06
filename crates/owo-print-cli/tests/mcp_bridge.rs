@@ -97,6 +97,12 @@ fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
         ),
         Ok(PolicyTier::Allow)
     );
+    assert_eq!(
+        parse_print_tier(
+            "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"read-only\"\n"
+        ),
+        Ok(PolicyTier::Allow)
+    );
     for bad in [
         "",
         "not toml = = =",

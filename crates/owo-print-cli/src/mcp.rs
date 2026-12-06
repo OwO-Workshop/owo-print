@@ -150,6 +150,8 @@ struct ServicesPolicy {
     /// Accepted unparsed; owo-control validates it.
     hardware: Option<toml::Table>,
     /// Accepted unparsed; owo-control validates it.
+    macros: Option<toml::Table>,
+    /// Accepted unparsed; owo-control validates it.
     config: Option<toml::Table>,
     /// Accepted unparsed; owo-control validates it.
     harness: Option<toml::Table>,
