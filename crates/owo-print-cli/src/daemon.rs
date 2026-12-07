@@ -135,3 +135,61 @@ pub fn new_error(last: &mut Option<String>, err: Option<String>) -> Option<Strin
     last.clone_from(&err);
     err
 }
+
+/// Marks the current thread as `QOS_CLASS_UTILITY` so macOS schedules background daemon work
+/// onto Apple Silicon Efficiency cores.
+pub fn set_current_thread_utility_qos() -> io::Result<()> {
+    // SAFETY: `pthread_set_qos_class_self_np` operates only on the calling thread and takes
+    // plain scalar arguments (`QOS_CLASS_UTILITY` and relative priority `0`).
+    let rc =
+        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(rc))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn current_thread_qos() -> io::Result<(libc::qos_class_t, libc::c_int)> {
+        let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+        let mut rel_prio: libc::c_int = -1;
+        // SAFETY: `pthread_self()` returns the calling thread handle; `qos` and `rel_prio`
+        // are valid, aligned stack pointers written by `pthread_get_qos_class_np`.
+        let rc = unsafe {
+            libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel_prio)
+        };
+        if rc == 0 {
+            Ok((qos, rel_prio))
+        } else {
+            Err(io::Error::from_raw_os_error(rc))
+        }
+    }
+
+    #[test]
+    fn set_current_thread_utility_qos_applies_to_spawned_worker() -> Result<(), String> {
+        let handle = thread::spawn(|| -> Result<(), String> {
+            let (before_qos, _) = current_thread_qos().map_err(|e| e.to_string())?;
+            if matches!(before_qos, libc::qos_class_t::QOS_CLASS_UTILITY) {
+                return Err(format!(
+                    "fresh worker unexpectedly started at {before_qos:?}"
+                ));
+            }
+            set_current_thread_utility_qos().map_err(|e| e.to_string())?;
+            let (after_qos, rel_prio) = current_thread_qos().map_err(|e| e.to_string())?;
+            if !matches!(after_qos, libc::qos_class_t::QOS_CLASS_UTILITY) {
+                return Err(format!("expected QOS_CLASS_UTILITY, got {after_qos:?}"));
+            }
+            if rel_prio != 0 {
+                return Err(format!("expected relative priority 0, got {rel_prio}"));
+            }
+            Ok(())
+        });
+        handle
+            .join()
+            .map_err(|_| "worker thread panicked".to_owned())?
+    }
+}
