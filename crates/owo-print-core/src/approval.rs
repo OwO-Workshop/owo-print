@@ -140,6 +140,10 @@ pub struct StagedUpload {
     pub sha256_hex: String,
     /// Byte size of `local_path` at staging time.
     pub size_bytes: u64,
+    /// Cached JSON of the selected plate manifest (without thumbnail bytes) captured at
+    /// staging time so listing cards never re-runs `inspect_3mf`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_summary_json: Option<String>,
 }
 
 /// One validated physical action awaiting a human decision.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The 23 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
+//! The 26 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
 //!
 //! Read tools are `read_only: true, destructive: false`. Physical tools are
 //! `read_only: false, destructive: false`: calling one only stages a Micro-Approval Card. The
@@ -65,7 +65,7 @@ fn tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> 
     }
 }
 
-/// Every tool in wire order: 9 read tools, 8 physical (approval-staging) tools, then the 6
+/// Every tool in wire order: 12 read tools, 8 physical (approval-staging) tools, then the 6
 /// local queue tools (`owo_print_queue_list` is the only read-only one).
 #[must_use]
 pub fn tools() -> Vec<ServiceToolDef> {
@@ -93,6 +93,38 @@ pub fn tools() -> Vec<ServiceToolDef> {
             "owo_print_get_camera_snapshot",
             "Capture one local bed camera frame to a 0600 file; returns path, SHA-256, and UTC timestamp.",
             printer_only(),
+            true,
+        ),
+        tool(
+            "owo_print_get_camera_frame",
+            "Return a validated base64 JPEG data URL from a printer's live bed camera or a staged card's bed snapshot. Never returns local file paths, LAN IPs, or access codes.",
+            schema(
+                json!({
+                    "printer_id": printer_id(),
+                    "approval_id": { "type": "string", "pattern": "^apr_[0-9a-f]{32}$" },
+                }),
+                &[],
+            ),
+            true,
+        ),
+        tool(
+            "owo_print_get_plate_preview",
+            "Return a .3mf plate preview (inline PNG thumbnail <= 512 KiB, summary, and AMS/Vortek filament/nozzle mismatch warnings) for a staged card or local .3mf file.",
+            schema(
+                json!({
+                    "approval_id": { "type": "string", "pattern": "^apr_[0-9a-f]{32}$" },
+                    "path": path(),
+                    "printer_id": printer_id(),
+                    "plate_index": { "type": "integer", "minimum": 1, "maximum": 64 },
+                }),
+                &[],
+            ),
+            true,
+        ),
+        tool(
+            "owo_print_list_approvals",
+            "List staged physical-safety Micro-Approval Cards (newest first, expiry applied, printer LAN IP and local snapshot paths redacted). Agents can never approve cards.",
+            schema(json!({}), &[]),
             true,
         ),
         tool(

@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
@@ -16,18 +16,20 @@ use std::time::Instant;
 
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalRecord, ApprovalStatus, CAMERA_UNAVAILABLE_BANNER,
-    LanGuard, MAX_TELEMETRY_AGE, PrintError, PrinterCommand, PrinterModel, StagedAction,
-    StagedUpload, TempCaps,
+    CameraSnapshotRef, LanGuard, MAX_TELEMETRY_AGE, PrintError, PrinterCommand, PrinterModel,
+    StagedAction, StagedUpload, TempCaps,
 };
-use owo_print_slicer::{MAX_ARCHIVE_FILE_BYTES, inspect_3mf};
+use owo_print_slicer::MAX_ARCHIVE_FILE_BYTES;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::queue_store::{QueueLock, QueueStore};
 use crate::queue_tools::PLATE_CLEAR_TOOL;
 use crate::service::{
-    BACKEND_NOT_CONNECTED, PrintService, copy_hashed, telemetry_age_ms, unique_stem, utc_rfc3339,
-    without_thumbnail_bytes,
+    BACKEND_NOT_CONNECTED, PrintService, copy_hashed, hex, telemetry_age_ms, unique_stem,
+    utc_rfc3339,
 };
+use crate::ui_tools::{scrub_ipv4, validate_jpeg_bounded};
 
 impl PrintService {
     /// Every card, newest first, as `{ "approvals": [card, …] }` for the UI list.
@@ -80,12 +82,23 @@ impl PrintService {
             if tokio::runtime::Handle::try_current().is_ok() {
                 return Err("resolve_approval blocks; call it outside an async runtime".to_owned());
             }
-            // Checked before resolving so a missing backend or an unreachable printer leaves
-            // the card pending for a retry.
-            let action = self
-                .approvals
-                .get(&id)
-                .map_err(|err| err.to_string())?
+            // Checked before resolving so a missing backend, unreachable printer, or missing
+            // staged bed snapshot leaves the card pending for a retry.
+            let pending_record = self.approvals.get(&id).map_err(|err| err.to_string())?;
+            if let Some(ref record) = pending_record
+                && record.status == ApprovalStatus::Pending
+                && record.action.camera_required
+                && !manual_plate_checked
+                && let Some(snap) = &record.action.camera_snapshot
+                && !self.snapshot_is_valid_jpeg(snap)
+            {
+                return Err(
+                    "staged bed snapshot is missing or unreadable; physically inspect the build \
+                     plate and confirm with manual_plate_checked: true"
+                        .to_owned(),
+                );
+            }
+            let action = pending_record
                 .filter(|r| r.action.tool != PLATE_CLEAR_TOOL)
                 .map(|r| r.action);
             // A plate-clear card sends nothing, so an offline printer may still be cleared.
@@ -181,8 +194,8 @@ impl PrintService {
                 })
             });
             let outcome = match &result {
-                Ok(done) => done.clone(),
-                Err(err) => format!("dispatch failed: {err}"),
+                Ok(done) => scrub_ipv4(done),
+                Err(err) => scrub_ipv4(&format!("dispatch failed: {err}")),
             };
             // The printer already acted, so a lost outcome is logged rather than reported as a
             // failure the human might "retry".
@@ -370,10 +383,13 @@ impl PrintService {
         // Read from the commands, not the stored flag, so a tampered card can't skip it.
         if self.fleet.safety.require_live_bed_frame
             && needs_live_bed_frame(action)
-            && action.camera_snapshot.is_none()
+            && action
+                .camera_snapshot
+                .as_ref()
+                .is_none_or(|snap| !self.snapshot_is_valid_jpeg(snap))
         {
             return Err(
-                "no live bed frame and [safety].require_live_bed_frame is true; \
+                "no valid live bed frame and [safety].require_live_bed_frame is true; \
                         a manual plate check cannot stand in"
                     .to_owned(),
             );
@@ -493,8 +509,75 @@ impl PrintService {
 
     /// The card's copy sits directly in `uploads/`; card files on disk can be tampered with,
     /// so no other path is ever read or deleted on a card's say-so.
-    fn in_upload_dir(&self, upload: &StagedUpload) -> bool {
+    pub(crate) fn in_upload_dir(&self, upload: &StagedUpload) -> bool {
         upload.local_path.parent() == Some(self.upload_dir.as_path())
+    }
+
+    /// Reads a staged bed snapshot from `snapshot_dir` (`O_NOFOLLOW`, bounded) and verifies it
+    /// is a complete JPEG whose SHA-256 matches the card's digest.
+    pub(crate) fn read_staged_snapshot_jpeg(
+        &self,
+        snap: &CameraSnapshotRef,
+    ) -> Result<Vec<u8>, String> {
+        if snap.path.parent() != Some(self.snapshot_dir.as_path()) {
+            return Err("staged bed snapshot is outside the private snapshots dir".to_owned());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&snap.path)
+            .map_err(|err| format!("staged bed snapshot unreadable: {err}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("staged bed snapshot metadata unreadable: {err}"))?;
+        if !meta.is_file() {
+            return Err("staged bed snapshot is not a regular file".to_owned());
+        }
+        let limit = self.max_snapshot_bytes.saturating_add(1) as u64;
+        let mut bytes = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("staged bed snapshot read failed: {err}"))?;
+        validate_jpeg_bounded(&bytes, self.max_snapshot_bytes)?;
+        let digest = hex(&Sha256::digest(&bytes));
+        if digest != snap.sha256_hex {
+            return Err("staged bed snapshot digest mismatch".to_owned());
+        }
+        Ok(bytes)
+    }
+
+    /// True when the staged bed snapshot is still readable, confined, and a valid JPEG matching
+    /// its recorded digest.
+    pub(crate) fn snapshot_is_valid_jpeg(&self, snap: &CameraSnapshotRef) -> bool {
+        self.read_staged_snapshot_jpeg(snap).is_ok()
+    }
+
+    /// Effective camera status, manual-plate-check requirement, scrubbed error text, and whether
+    /// the staged snapshot is still usable.
+    pub(crate) fn effective_camera_state(
+        &self,
+        action: &StagedAction,
+    ) -> (&'static str, bool, Option<String>, bool) {
+        let scrubbed_err = action.camera_error.as_deref().map(scrub_ipv4);
+        match &action.camera_snapshot {
+            Some(snap) if self.snapshot_is_valid_jpeg(snap) => ("fresh", false, scrubbed_err, true),
+            Some(_) if action.camera_required => (
+                "unavailable",
+                true,
+                Some(scrubbed_err.unwrap_or_else(|| {
+                    "staged bed snapshot is missing or unreadable; manual plate check required"
+                        .to_owned()
+                })),
+                false,
+            ),
+            Some(_) => ("not_required", false, scrubbed_err, false),
+            None => (
+                action.camera_status(),
+                action.needs_manual_plate_check(),
+                scrubbed_err,
+                false,
+            ),
+        }
     }
 
     /// Deletes a closed card's frozen upload copy; it can never be sent again.
@@ -515,21 +598,17 @@ impl PrintService {
     }
 
     /// The card payload `owo ui print` renders. Printer identity is an explicit allowlist,
-    /// so no credential can ride along.
+    /// so no credential can ride along; plate summary is read from the stage-time cache and
+    /// dotted-quad printer IPs are scrubbed from free-text fields.
     fn card_view(&self, record: &ApprovalRecord) -> Value {
         let action = &record.action;
         let profile = self.printer(action.printer_id.as_str()).ok();
         let caps = profile.map(|p| TempCaps::for_model(&p.model));
-        let plate_index = action.commands.iter().find_map(|cmd| match cmd {
-            PrinterCommand::StartProjectFile(req) => Some(req.plate_index),
-            _ => None,
-        });
         let upload = action.upload.as_ref().map(|u| {
             let plate = Some(u)
                 .filter(|u| self.in_upload_dir(u))
-                .and_then(|u| inspect_3mf(&u.local_path).ok())
-                .map(without_thumbnail_bytes)
-                .and_then(|m| m.plates.into_iter().find(|p| Some(p.index) == plate_index));
+                .and_then(|u| u.plate_summary_json.as_deref())
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
             json!({
                 "file": u.target.remote_filename,
                 "sha256": u.sha256_hex,
@@ -537,12 +616,27 @@ impl PrintService {
                 "plate": plate,
             })
         });
-        let needs_check = action.needs_manual_plate_check();
+        let (camera_status, needs_check, camera_error, snapshot_valid) =
+            self.effective_camera_state(action);
+        let snapshot_json = action
+            .camera_snapshot
+            .as_ref()
+            .filter(|_| snapshot_valid)
+            .map(|s| {
+                json!({
+                    "path": s.path,
+                    "sha256": s.sha256_hex,
+                    "captured_at": utc_rfc3339(s.captured_at_unix_ms),
+                    "captured_at_secs": s.captured_at_unix_ms / 1000,
+                    "width": s.width,
+                    "height": s.height,
+                })
+            });
         json!({
             "approval_id": record.id,
             "status": record.status,
             "tool": action.tool,
-            "summary": action.summary,
+            "summary": scrub_ipv4(&action.summary),
             "danger": action.danger
                 || action.commands.iter().any(|c| matches!(
                     c,
@@ -564,17 +658,10 @@ impl PrintService {
             "current_telemetry": action.current_telemetry,
             "telemetry_age_ms": telemetry_age_ms(action.current_telemetry.as_ref()),
             "camera": {
-                "status": action.camera_status(),
+                "status": camera_status,
                 "banner": needs_check.then_some(CAMERA_UNAVAILABLE_BANNER),
-                "error": action.camera_error,
-                "snapshot": action.camera_snapshot.as_ref().map(|s| json!({
-                    "path": s.path,
-                    "sha256": s.sha256_hex,
-                    "captured_at": utc_rfc3339(s.captured_at_unix_ms),
-                    "captured_at_secs": s.captured_at_unix_ms / 1000,
-                    "width": s.width,
-                    "height": s.height,
-                })),
+                "error": camera_error,
+                "snapshot": snapshot_json,
             },
             "upload": upload,
             "requires_manual_plate_check": needs_check,
@@ -583,7 +670,7 @@ impl PrintService {
             "expires_at_secs": record.expires_at_unix_ms / 1000,
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
             "resolved_at_secs": record.resolved_at_unix_ms.map(|ms| ms / 1000),
-            "outcome": record.outcome,
+            "outcome": record.outcome.as_deref().map(scrub_ipv4),
             "can_agent_self_approve": false,
         })
     }
