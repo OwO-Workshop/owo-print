@@ -18,6 +18,7 @@ pub mod mux_bridge;
 pub mod printer_id;
 pub mod queue;
 pub mod safety;
+pub mod terminal_bridge;
 
 pub use approval::{
     APPROVAL_ID_PREFIX, ApprovalDecision, ApprovalId, ApprovalQueue, ApprovalRecord,
@@ -63,4 +64,17 @@ pub use queue::{
 };
 pub use safety::{
     GCODE_HARD_BLOCKLIST, GcodeFilter, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES, TempCaps,
+};
+pub use terminal_bridge::{
+    ACCENT_ALERT_CORAL, ACCENT_IDLE_VIOLET, ACCENT_STATUS_GREEN, ACCENT_WORKING_AMBER,
+    AVATAR_SUBTITLE_MAX_BYTES, CARD_LINE_MAX_BYTES, CARD_MAX_LINES, CARD_TITLE_MAX_BYTES,
+    CP2102N_USB_VID, DEFAULT_BROKER_SOCKET_PATH, DEFAULT_TERMINAL_DEBOUNCE_MS,
+    DEFAULT_TERMINAL_RECONNECT_INITIAL_MS, DEFAULT_TERMINAL_RECONNECT_MAX_MS, ESPRESSIF_USB_VID,
+    SimPrintTerminalBridge, StatusCard, TerminalAvatarState, TerminalBridgeClient,
+    TerminalBridgeConfig, TerminalBridgeController, TerminalBridgeError, TerminalCommand,
+    TerminalPrintPhase, TerminalPrinterInput, TerminalState, UsbSerialCandidate,
+    WIRE_FRAME_COMMAND, WIRE_FRAME_RESPONSE, WIRE_MAX_RAW_FRAME_BYTES, WIRE_PROTOCOL_VERSION,
+    WireFrame, cobs_decode, cobs_encode, crc16_ccitt_false, decode_wire_frame, encode_wire_command,
+    is_valid_hex_color, reduce_printer_terminal_state, reduce_terminal_state,
+    sanitize_terminal_text, select_usb_cdc_ports, truncate_utf8_bytes,
 };
