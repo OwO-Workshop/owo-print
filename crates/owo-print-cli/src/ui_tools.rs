@@ -3,12 +3,21 @@
 //! Pure helpers for the P1 `owo ui print` Service RPC tools: JPEG validation, base64 encoding,
 //! IPv4 redaction, 6-state status pill mapping, `.3mf` plate preview, and card redaction.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use owo_print_bambu::validate_jpeg_frame;
-use owo_print_core::{GcodeState, HmsSeverity, PrinterTelemetry};
+use owo_print_core::{
+    AMS_SLOTS_PER_UNIT, AmsSlotRef, ApprovalRecord, ApprovalStatus, EXTERNAL_SPOOL_TRAY_ID,
+    FilamentTray, GcodeState, HmsSeverity, LEGACY_UNUSED_AMS_INDEX, PrinterCommand,
+    PrinterTelemetry, is_filament_runout_hms, is_spaghetti_hms,
+};
 use owo_print_slicer::{SlicedArchiveManifest, SlicedPlateManifest};
+use serde::Serialize;
 use serde_json::{Value, json};
+
+/// Maximum thermal history samples retained per printer in `owo-printd` (~2–10 min at typical
+/// 1–5 s UI polling cadence; keeps per-printer memory and RPC payload strictly bounded).
+pub const MAX_THERMAL_HISTORY_SAMPLES: usize = 120;
 
 /// Largest raw JPEG returned inline over Service RPC (`control.sock` caps NDJSON frames at
 /// 1 MiB; 700 KiB raw expands to ~933 KiB base64, leaving ample headroom for JSON framing).
@@ -84,10 +93,11 @@ pub fn status_pill(telemetry: Option<&PrinterTelemetry>) -> &'static str {
     let Some(t) = telemetry else {
         return "sleeping";
     };
-    let faulted = t
-        .hms_alerts
-        .iter()
-        .any(|a| matches!(a.severity, HmsSeverity::Fatal | HmsSeverity::Serious));
+    let faulted = t.has_spaghetti_detected()
+        || t.has_filament_runout()
+        || t.hms_alerts
+            .iter()
+            .any(|a| matches!(a.severity, HmsSeverity::Fatal | HmsSeverity::Serious));
     match t.gcode_state {
         _ if faulted => "alert",
         GcodeState::Failed => "alert",
@@ -96,6 +106,418 @@ pub fn status_pill(telemetry: Option<&PrinterTelemetry>) -> &'static str {
         GcodeState::Finish => "happy",
         GcodeState::Idle | GcodeState::Unknown(_) => "idle",
     }
+}
+
+/// One timestamped thermal telemetry sample for dashboard sparklines.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThermalSample {
+    pub timestamp_unix_ms: u64,
+    pub nozzle_c: Option<f32>,
+    pub nozzle_target_c: Option<f32>,
+    pub bed_c: Option<f32>,
+    pub bed_target_c: Option<f32>,
+    pub chamber_c: Option<f32>,
+    pub chamber_target_c: Option<f32>,
+}
+
+impl ThermalSample {
+    /// Extracts a thermal point from `telemetry`, picking the active extruder nozzle if present.
+    #[must_use]
+    pub fn from_telemetry(t: &PrinterTelemetry, fallback_unix_ms: u64) -> Self {
+        let active_nozzle = t
+            .active_extruder
+            .and_then(|idx| t.nozzles.iter().find(|n| n.index == idx))
+            .or_else(|| t.nozzles.iter().find(|n| n.is_active))
+            .or_else(|| t.nozzles.first());
+        Self {
+            timestamp_unix_ms: t.received_at_unix_ms.unwrap_or(fallback_unix_ms),
+            nozzle_c: active_nozzle.map(|n| n.temp_c),
+            nozzle_target_c: active_nozzle.map(|n| n.target_temp_c),
+            bed_c: t.bed_temp_c,
+            bed_target_c: t.bed_target_temp_c,
+            chamber_c: t.chamber_temp_c,
+            chamber_target_c: t.chamber_target_temp_c,
+        }
+    }
+}
+
+/// Appends `sample` to a bounded per-printer ring buffer, deduplicating identical consecutive
+/// points and evicting the oldest entry past [`MAX_THERMAL_HISTORY_SAMPLES`].
+pub fn push_thermal_sample(history: &mut VecDeque<ThermalSample>, sample: ThermalSample) {
+    if history.back() == Some(&sample) {
+        return;
+    }
+    if history.len() >= MAX_THERMAL_HISTORY_SAMPLES {
+        history.pop_front();
+    }
+    history.push_back(sample);
+}
+
+/// Builds IPv4-scrubbed dashboard alert banners for active spaghetti-detection and
+/// filament-runout conditions.
+#[must_use]
+pub fn alert_banners(telemetry: &PrinterTelemetry) -> Vec<Value> {
+    let mut banners = Vec::new();
+    if telemetry.has_spaghetti_detected() {
+        let msg = telemetry
+            .hms_alerts
+            .iter()
+            .find(|a| is_spaghetti_hms(a))
+            .and_then(|a| a.message.as_deref())
+            .map(scrub_ipv4)
+            .unwrap_or_else(|| {
+                "AI vision detected a possible spaghetti print defect. Inspect the live bed camera and pause or stop the print."
+                    .to_owned()
+            });
+        banners.push(json!({
+            "kind": "spaghetti_detected",
+            "severity": "critical",
+            "title": "Spaghetti defect detected",
+            "message": msg,
+        }));
+    }
+    if telemetry.has_filament_runout() {
+        let msg = telemetry
+            .hms_alerts
+            .iter()
+            .find(|a| is_filament_runout_hms(a))
+            .and_then(|a| a.message.as_deref())
+            .map(scrub_ipv4)
+            .unwrap_or_else(|| {
+                "Filament runout reported. Load a replacement spool and resume when ready."
+                    .to_owned()
+            });
+        banners.push(json!({
+            "kind": "filament_runout",
+            "severity": "warning",
+            "title": "Filament runout detected",
+            "message": msg,
+        }));
+    }
+    banners
+}
+
+/// Seconds remaining until a pending approval card expires (`0` once expired or resolved).
+#[must_use]
+pub fn remaining_ttl_secs(record: &ApprovalRecord, now_unix_ms: u64) -> u64 {
+    if record.status != ApprovalStatus::Pending {
+        return 0;
+    }
+    record
+        .expires_at_unix_ms
+        .saturating_sub(now_unix_ms)
+        .div_ceil(1000)
+}
+
+/// Compares a `StartProjectFile` card's AMS mapping (or cached stage-time plate filaments)
+/// against live or stage-time AMS/Vortek trays. Never touches the filesystem or re-runs
+/// `inspect_3mf`; all free text is IPv4-scrubbed.
+///
+/// Returns `(diff_lines, has_mismatch)`.
+#[must_use]
+pub fn build_ams_mapping_diff(
+    commands: &[PrinterCommand],
+    plate_summary: Option<&Value>,
+    telemetry: Option<&PrinterTelemetry>,
+) -> (Vec<Value>, bool) {
+    let Some(req) = commands.iter().find_map(|c| match c {
+        PrinterCommand::StartProjectFile(req) => Some(req),
+        _ => None,
+    }) else {
+        return (Vec::new(), false);
+    };
+
+    let plate_filaments: &[Value] = plate_summary
+        .and_then(|p| p.get("filaments"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice);
+
+    let find_plate_filament = |filament_index: usize| -> Option<&Value> {
+        let target_id = u64::try_from(filament_index).ok()?;
+        plate_filaments
+            .iter()
+            .find(|f| f.get("id").and_then(Value::as_u64) == Some(target_id))
+            .or_else(|| {
+                filament_index
+                    .checked_sub(1)
+                    .and_then(|idx| plate_filaments.get(idx))
+            })
+    };
+
+    let mut lines = Vec::new();
+    let mut has_mismatch = false;
+
+    if let Some(mapping) = &req.ams_mapping {
+        let slots = resolved_slot_refs(mapping);
+        for (idx, slot_ref) in slots.into_iter().enumerate() {
+            if slot_ref.is_unused() {
+                continue;
+            }
+            let filament_index = idx + 1;
+            let expected = find_plate_filament(filament_index);
+            let expected_material = expected
+                .and_then(|f| f.get("filament_type").or_else(|| f.get("type")))
+                .and_then(Value::as_str)
+                .map(scrub_ipv4);
+            let expected_color = expected
+                .and_then(|f| f.get("color"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            let target_slot = format_slot_label(slot_ref);
+            let live_tray = telemetry.and_then(|t| lookup_tray(t, slot_ref));
+            let loaded_material = live_tray
+                .and_then(|tr| tr.material.as_deref())
+                .map(scrub_ipv4);
+            let loaded_color = live_tray.and_then(|tr| tr.color_rgba.clone());
+            let remain_percent = live_tray.and_then(|tr| tr.remain_percent);
+
+            let (status, summary) = match (
+                telemetry,
+                live_tray,
+                &expected_material,
+                &loaded_material,
+            ) {
+                (None, _, _, _) => (
+                    "unknown",
+                    format!(
+                        "Filament {filament_index} -> {target_slot}: no live AMS/Vortek telemetry"
+                    ),
+                ),
+                (Some(_), None, _, _) => {
+                    has_mismatch = true;
+                    (
+                        "missing",
+                        format!(
+                            "Filament {filament_index} -> {target_slot}: target tray not present"
+                        ),
+                    )
+                }
+                (Some(_), Some(_), Some(exp), None) => {
+                    has_mismatch = true;
+                    (
+                        "missing",
+                        format!(
+                            "Filament {filament_index} -> {target_slot}: expects {exp}, tray is empty"
+                        ),
+                    )
+                }
+                (Some(_), Some(_), None, None) => {
+                    has_mismatch = true;
+                    (
+                        "missing",
+                        format!("Filament {filament_index} -> {target_slot}: tray is empty"),
+                    )
+                }
+                (Some(_), Some(_), Some(exp), Some(got)) if !exp.eq_ignore_ascii_case(got) => {
+                    has_mismatch = true;
+                    (
+                        "mismatch",
+                        format!(
+                            "Filament {filament_index} -> {target_slot}: expects {exp}, loaded {got}"
+                        ),
+                    )
+                }
+                (Some(_), Some(_), _, Some(got)) => (
+                    "match",
+                    format!("Filament {filament_index} -> {target_slot}: {got} ready"),
+                ),
+            };
+
+            lines.push(json!({
+                "filament_index": filament_index,
+                "target_slot": target_slot,
+                "ams_id": slot_ref.ams_id,
+                "slot_id": slot_ref.slot_id,
+                "expected_material": expected_material,
+                "expected_color": expected_color,
+                "loaded_material": loaded_material,
+                "loaded_color": loaded_color,
+                "remain_percent": remain_percent,
+                "status": status,
+                "summary": scrub_ipv4(&summary),
+            }));
+        }
+        return (lines, has_mismatch);
+    }
+
+    // No explicit ams_mapping: check each cached plate filament against loaded AMS/external trays.
+    for (idx, filament) in plate_filaments.iter().enumerate() {
+        let filament_index = filament
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|id| usize::try_from(id).ok())
+            .unwrap_or(idx + 1);
+        let expected_material = filament
+            .get("filament_type")
+            .or_else(|| filament.get("type"))
+            .and_then(Value::as_str)
+            .map(scrub_ipv4);
+        let expected_color = filament
+            .get("color")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let Some(t) = telemetry else {
+            lines.push(json!({
+                "filament_index": filament_index,
+                "target_slot": Value::Null,
+                "ams_id": Value::Null,
+                "slot_id": Value::Null,
+                "expected_material": expected_material,
+                "expected_color": expected_color,
+                "loaded_material": Value::Null,
+                "loaded_color": Value::Null,
+                "remain_percent": Value::Null,
+                "status": "unknown",
+                "summary": format!("Filament {filament_index}: no live AMS/Vortek telemetry"),
+            }));
+            continue;
+        };
+
+        let matched = expected_material
+            .as_deref()
+            .and_then(|exp| find_matching_loaded_tray(t, exp));
+        let (
+            target_slot,
+            ams_id,
+            slot_id,
+            loaded_material,
+            loaded_color,
+            remain_percent,
+            status,
+            summary,
+        ) = match (expected_material.as_deref(), matched) {
+            (Some(exp), Some((slot_ref, tray))) => (
+                Some(format_slot_label(slot_ref)),
+                Some(slot_ref.ams_id),
+                Some(slot_ref.slot_id),
+                tray.material.as_deref().map(scrub_ipv4),
+                tray.color_rgba.clone(),
+                tray.remain_percent,
+                "match",
+                format!(
+                    "Filament {filament_index}: {exp} available in {}",
+                    format_slot_label(slot_ref)
+                ),
+            ),
+            (Some(exp), None) => {
+                has_mismatch = true;
+                (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "mismatch",
+                    format!(
+                        "Filament {filament_index}: expects {exp}, not loaded in any AMS/external tray"
+                    ),
+                )
+            }
+            (None, _) => (
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "unknown",
+                format!("Filament {filament_index}: plate material unspecified"),
+            ),
+        };
+
+        lines.push(json!({
+            "filament_index": filament_index,
+            "target_slot": target_slot,
+            "ams_id": ams_id,
+            "slot_id": slot_id,
+            "expected_material": expected_material,
+            "expected_color": expected_color,
+            "loaded_material": loaded_material,
+            "loaded_color": loaded_color,
+            "remain_percent": remain_percent,
+            "status": status,
+            "summary": scrub_ipv4(&summary),
+        }));
+    }
+
+    (lines, has_mismatch)
+}
+
+fn resolved_slot_refs(mapping: &owo_print_core::AmsMapping) -> Vec<AmsSlotRef> {
+    if !mapping.ams_mapping2.is_empty() {
+        return mapping.ams_mapping2.clone();
+    }
+    mapping
+        .ams_mapping
+        .iter()
+        .copied()
+        .filter_map(|flat| {
+            if flat == LEGACY_UNUSED_AMS_INDEX {
+                return Some(owo_print_core::UNUSED_AMS_SLOT_REF);
+            }
+            if flat == i32::from(EXTERNAL_SPOOL_TRAY_ID) {
+                return Some(AmsSlotRef::external_spool());
+            }
+            let per_unit = i32::from(AMS_SLOTS_PER_UNIT);
+            if flat < 0 {
+                return None;
+            }
+            let ams_id = u8::try_from(flat / per_unit).ok()?;
+            let slot_id = u8::try_from(flat % per_unit).ok()?;
+            Some(AmsSlotRef { ams_id, slot_id })
+        })
+        .collect()
+}
+
+fn format_slot_label(slot: AmsSlotRef) -> String {
+    if slot.is_external_spool() {
+        "ext".to_owned()
+    } else {
+        format!("ams{}:{}", slot.ams_id, slot.slot_id)
+    }
+}
+
+fn lookup_tray(telemetry: &PrinterTelemetry, slot: AmsSlotRef) -> Option<&FilamentTray> {
+    if slot.is_external_spool() {
+        return telemetry.vt_tray.as_ref();
+    }
+    telemetry
+        .ams_units
+        .iter()
+        .find(|u| u.id == slot.ams_id)
+        .and_then(|u| u.trays.iter().find(|t| t.id == slot.slot_id))
+}
+
+fn find_matching_loaded_tray<'a>(
+    telemetry: &'a PrinterTelemetry,
+    expected_material: &str,
+) -> Option<(AmsSlotRef, &'a FilamentTray)> {
+    for unit in &telemetry.ams_units {
+        for tray in &unit.trays {
+            if tray
+                .material
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(expected_material))
+            {
+                return Some((
+                    AmsSlotRef {
+                        ams_id: unit.id,
+                        slot_id: tray.id,
+                    },
+                    tray,
+                ));
+            }
+        }
+    }
+    telemetry.vt_tray.as_ref().and_then(|tray| {
+        tray.material
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(expected_material))
+            .then_some((AmsSlotRef::external_spool(), tray))
+    })
 }
 
 /// Builds the `.3mf` plate preview payload: inline PNG thumbnail (`<= 512 KiB`), summary, and

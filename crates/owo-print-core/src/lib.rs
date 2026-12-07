@@ -44,6 +44,8 @@ pub use domain::{
     PrinterCommand, PrinterModel, PrinterTelemetry, ProjectFileRequest, SpeedProfile,
     UNUSED_AMS_SLOT_REF, UploadTarget, UploadedProjectFile, VORTEK_MAX_SLOT, VORTEK_MIN_SLOT,
     VortekHolderPosition, VortekHolderState, VortekRackState, VortekSlot,
+    hms_indicates_filament_runout, hms_indicates_spaghetti, is_filament_runout_hms,
+    is_spaghetti_hms,
 };
 pub use error::PrintError;
 pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};

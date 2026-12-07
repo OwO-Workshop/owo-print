@@ -7,7 +7,8 @@ use std::str::FromStr;
 use owo_print_core::{
     AmsUnit, EXTERNAL_SPOOL_TRAY_ID, FilamentTray, GcodeState, HmsAlert, HmsSeverity, LightMode,
     NozzleState, PrintError, PrinterTelemetry, SpeedProfile, VortekHolderPosition,
-    VortekHolderState, VortekRackState, VortekSlot,
+    VortekHolderState, VortekRackState, VortekSlot, hms_indicates_filament_runout,
+    hms_indicates_spaghetti,
 };
 use serde_json::{Map, Value};
 
@@ -246,6 +247,8 @@ fn has_telemetry_keys(print_obj: &Map<String, Value>) -> bool {
         "big_fan1_speed",
         "big_fan2_speed",
         "hms",
+        "filament_runout",
+        "spaghetti_detected",
         "wifi_signal",
     ];
 
@@ -372,12 +375,26 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
     }
 
     // Replace HMS alert list when the `hms` key is explicitly present (`[]` clears alerts).
+    let explicit_runout = print.get("filament_runout").and_then(Value::as_bool);
+    if let Some(runout) = explicit_runout {
+        state.filament_runout = runout;
+    }
+    let explicit_spaghetti = print.get("spaghetti_detected").and_then(Value::as_bool);
+    if let Some(spaghetti) = explicit_spaghetti {
+        state.spaghetti_detected = spaghetti;
+    }
     if let Some(hms_arr) = print.get("hms").and_then(Value::as_array) {
         state.hms_alerts = hms_arr
             .iter()
             .filter_map(Value::as_object)
             .filter_map(parse_hms_alert)
             .collect();
+        if explicit_runout != Some(true) {
+            state.filament_runout = hms_indicates_filament_runout(&state.hms_alerts);
+        }
+        if explicit_spaghetti != Some(true) {
+            state.spaghetti_detected = hms_indicates_spaghetti(&state.hms_alerts);
+        }
     }
 }
 

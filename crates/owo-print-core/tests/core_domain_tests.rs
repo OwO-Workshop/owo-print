@@ -807,6 +807,8 @@ fn full_h2c_telemetry_and_domain_serde_roundtrip() -> Result<(), Box<dyn std::er
             severity: HmsSeverity::Common,
             message: Some("AMS slot low filament".to_owned()),
         }],
+        filament_runout: false,
+        spaghetti_detected: false,
         wifi_signal_dbm: Some(-52),
         sequence_id: Some("1001".to_owned()),
         received_at: None,
