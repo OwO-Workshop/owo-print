@@ -162,14 +162,14 @@ fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
         ))
     );
     assert_eq!(tools_for_tier(PolicyTier::Off).len(), 0);
-    assert_eq!(tools_for_tier(PolicyTier::ReadOnly).len(), 10);
+    assert_eq!(tools_for_tier(PolicyTier::ReadOnly).len(), 13);
     assert!(
         tools_for_tier(PolicyTier::ReadOnly)
             .iter()
             .all(|t| t.read_only)
     );
-    assert_eq!(tools_for_tier(PolicyTier::PromptUser).len(), 23);
-    assert_eq!(tools_for_tier(PolicyTier::Allow).len(), 23);
+    assert_eq!(tools_for_tier(PolicyTier::PromptUser).len(), 26);
+    assert_eq!(tools_for_tier(PolicyTier::Allow).len(), 26);
 }
 
 #[test]
@@ -202,7 +202,7 @@ fn policy_accepts_services_maker_and_unknown_services_still_fail_closed() -> Tes
     let paths = Paths::rooted_at(dir.path());
     let bridge = bridge(&paths);
     write_policy(&paths, shared_with_maker, 0o600)?;
-    assert_eq!(tool_count(&bridge)?, 10);
+    assert_eq!(tool_count(&bridge)?, 13);
 
     write_policy(&paths, unknown_service, 0o600)?;
     assert_eq!(tool_count(&bridge)?, 0);
@@ -221,9 +221,9 @@ fn tools_list_is_empty_for_missing_malformed_0644_or_symlinked_policy() -> TestR
     write_policy(&paths, &policy("allow"), 0o644)?;
     assert_eq!(tool_count(&bridge)?, 0, "0644 policy");
     write_policy(&paths, &policy("allow"), 0o600)?;
-    assert_eq!(tool_count(&bridge)?, 23);
+    assert_eq!(tool_count(&bridge)?, 26);
     write_policy(&paths, &policy("read-only"), 0o600)?;
-    assert_eq!(tool_count(&bridge)?, 10);
+    assert_eq!(tool_count(&bridge)?, 13);
     write_policy(&paths, &policy("off"), 0o600)?;
     assert_eq!(tool_count(&bridge)?, 0);
 

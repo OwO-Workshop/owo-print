@@ -14,6 +14,7 @@ use owo_print_cli::mcp::McpBridge;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::queue_cmd::{self, CallFn};
 use owo_print_cli::queue_tools::tool_result;
+use owo_print_cli::ui_cmd;
 use owo_print_core::{LanIpValidator, MacOsKeychainStore, PrinterId};
 
 /// Crate version, printed by `--version`.
@@ -44,6 +45,7 @@ COMMANDS:
   queue <COMMAND>            Local print queue and build-plate gate via owo-printd
   cad-to-plate <ARGS>        Slice + slot-plan a build123d plate via owo-printd (--help)
   fleet <COMMAND>            list | add | set-default | test printers in print.toml
+  ui [PRINTER_ID] [OPTIONS]  Open the OwO Print dashboard via `owo ui print --detach`
 ";
 
 /// Result of a one-shot subcommand, kept as text so tests can assert on it without a process.
@@ -167,6 +169,20 @@ fn run_fleet(args: &[String]) -> ExitCode {
     }
 }
 
+/// Runs `owo-print ui …` by delegating to `owo ui print --detach`.
+fn run_ui(args: &[String]) -> ExitCode {
+    match ui_cmd::run(args) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     match args.get(1..).unwrap_or(&[]) {
@@ -181,6 +197,7 @@ fn main() -> ExitCode {
             );
         }
         [cmd, rest @ ..] if cmd == "fleet" => return run_fleet(rest),
+        [cmd, rest @ ..] if cmd == "ui" => return run_ui(rest),
         _ => {}
     }
     match run_args(&args) {

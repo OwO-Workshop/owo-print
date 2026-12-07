@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `owo-printd` Service RPC v1 handler: dispatches the 23 `owo_print_*` tools.
+//! `owo-printd` Service RPC v1 handler: dispatches the 26 `owo_print_*` tools.
 //!
 //! Read tools run directly. Physical tools validate their input and then only call
 //! [`ApprovalQueue::stage`]; nothing reachable from a tool call ever calls
@@ -47,6 +47,10 @@ use crate::ipc::{
 };
 use crate::paths::Paths;
 use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
+use crate::ui_tools::{
+    MAX_RPC_JPEG_BYTES, base64, plate_preview, redact_card_for_ui, scrub_ipv4, status_pill,
+    validate_jpeg_bounded,
+};
 
 /// Returned by live tools for a printer with no registered backend.
 pub const BACKEND_NOT_CONNECTED: &str = "no live backend for this printer (unsupported backend kind or setup failed; see owo-printd log)";
@@ -259,6 +263,7 @@ impl PrintService {
                 self.observe_plate(&profile.id, &telemetry);
                 let mut status = to_json(&telemetry)?;
                 status["telemetry_age_ms"] = json!(telemetry_age_ms(Some(&telemetry)));
+                status["status_pill"] = json!(status_pill(Some(&telemetry)));
                 Ok(status)
             }
             "owo_print_get_ams_vortek" => {
@@ -275,6 +280,12 @@ impl PrintService {
             "owo_print_get_camera_snapshot" => {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
                 Ok(self.capture_snapshot(profile)?.1)
+            }
+            "owo_print_get_camera_frame" => self.get_camera_frame(parse(arguments)?),
+            "owo_print_get_plate_preview" => self.get_plate_preview(parse(arguments)?),
+            "owo_print_list_approvals" => {
+                parse::<NoArgs>(arguments)?;
+                self.list_approvals()
             }
             "owo_print_list_files" => {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
@@ -649,21 +660,169 @@ impl PrintService {
             .get(&id)
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("unknown approval_id '{id}'"))?;
+        let (camera_status, needs_check, _, _) = self.effective_camera_state(&record.action);
         Ok(json!({
             "approval_id": record.id,
             "status": record.status,
             "tool": record.action.tool,
             "printer_id": record.action.printer_id,
-            "summary": record.action.summary,
+            "summary": scrub_ipv4(&record.action.summary),
             "danger": record.action.danger,
-            "camera_status": record.action.camera_status(),
-            "requires_manual_plate_check": record.action.needs_manual_plate_check(),
+            "camera_status": camera_status,
+            "requires_manual_plate_check": needs_check,
             "telemetry_age_ms": telemetry_age_ms(record.action.current_telemetry.as_ref()),
-            "outcome": record.outcome,
+            "outcome": record.outcome.as_deref().map(scrub_ipv4),
             "staged_at": utc_rfc3339(record.staged_at_unix_ms),
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
             "can_agent_self_approve": false,
         }))
+    }
+
+    /// Returns a validated base64 JPEG `data:` URL from either a live printer camera or a staged
+    /// approval card's bed snapshot. Never returns local file paths, LAN IPs, or secrets.
+    fn get_camera_frame(&self, args: CameraFrameArgs) -> ToolResult {
+        match (args.printer_id.as_deref(), args.approval_id.as_deref()) {
+            (Some(_), Some(_)) | (None, None) => {
+                Err("provide exactly one of 'printer_id' or 'approval_id'".to_owned())
+            }
+            (Some(raw_printer), None) => {
+                let profile = self.printer(raw_printer)?;
+                let backend = Arc::clone(self.backend(profile)?);
+                let open = move || async move { backend.start_camera_stream().await };
+                let frame = runtime()?
+                    .block_on(self.cameras.frame(&profile.id, open, SNAPSHOT_TIMEOUT))
+                    .map_err(|err| scrub_ipv4(&err))?;
+                if frame.format != CameraFrameFormat::Jpeg {
+                    return Err(format!(
+                        "camera produced {:?} frames, not JPEG; H2C/H2D/X1 RTSPS needs ffmpeg \
+                         (`brew install ffmpeg`)",
+                        frame.format
+                    ));
+                }
+                let rpc_cap = self.max_snapshot_bytes.min(MAX_RPC_JPEG_BYTES);
+                validate_jpeg_bounded(&frame.bytes, rpc_cap)?;
+                let sha256_hex = hex(&Sha256::digest(&frame.bytes));
+                let captured_at_unix_ms = system_unix_ms();
+                Ok(json!({
+                    "printer_id": profile.id,
+                    "content_type": "image/jpeg",
+                    "data_url": format!("data:image/jpeg;base64,{}", base64(&frame.bytes)),
+                    "sha256": sha256_hex,
+                    "bytes": frame.bytes.len(),
+                    "width": frame.width,
+                    "height": frame.height,
+                    "captured_at": utc_rfc3339(captured_at_unix_ms),
+                }))
+            }
+            (None, Some(raw_id)) => {
+                let id = ApprovalId::parse(raw_id).map_err(|err| err.to_string())?;
+                let record = self
+                    .approvals
+                    .get(&id)
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| format!("unknown approval_id '{id}'"))?;
+                let snap = record
+                    .action
+                    .camera_snapshot
+                    .as_ref()
+                    .ok_or_else(|| format!("approval '{id}' has no staged bed snapshot"))?;
+                let bytes = self
+                    .read_staged_snapshot_jpeg(snap)
+                    .map_err(|err| scrub_ipv4(&err))?;
+                let rpc_cap = self.max_snapshot_bytes.min(MAX_RPC_JPEG_BYTES);
+                validate_jpeg_bounded(&bytes, rpc_cap)?;
+                Ok(json!({
+                    "approval_id": record.id,
+                    "printer_id": record.action.printer_id,
+                    "content_type": "image/jpeg",
+                    "data_url": format!("data:image/jpeg;base64,{}", base64(&bytes)),
+                    "sha256": snap.sha256_hex,
+                    "bytes": bytes.len(),
+                    "width": snap.width,
+                    "height": snap.height,
+                    "captured_at": utc_rfc3339(snap.captured_at_unix_ms),
+                }))
+            }
+        }
+    }
+
+    /// Builds a `.3mf` plate preview (inline PNG thumbnail `<= 512 KiB`, plate summary, and
+    /// filament/nozzle mismatch warnings) for either a staged approval card or a confined local
+    /// `.3mf` path.
+    fn get_plate_preview(&self, args: PlatePreviewArgs) -> ToolResult {
+        match (args.approval_id.as_deref(), args.path.as_deref()) {
+            (Some(_), Some(_)) | (None, None) => {
+                Err("provide exactly one of 'approval_id' or 'path'".to_owned())
+            }
+            (Some(raw_id), None) => {
+                let id = ApprovalId::parse(raw_id).map_err(|err| err.to_string())?;
+                let record = self
+                    .approvals
+                    .get(&id)
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| format!("unknown approval_id '{id}'"))?;
+                let upload = record
+                    .action
+                    .upload
+                    .as_ref()
+                    .ok_or_else(|| format!("approval '{id}' has no staged upload"))?;
+                if !self.in_upload_dir(upload) {
+                    return Err("staged upload is outside the private uploads dir".to_owned());
+                }
+                let manifest = inspect_3mf(&upload.local_path).map_err(|err| err.to_string())?;
+                let plate_index = args.plate_index.or_else(|| {
+                    record.action.commands.iter().find_map(|cmd| match cmd {
+                        PrinterCommand::StartProjectFile(req) => Some(req.plate_index),
+                        _ => None,
+                    })
+                });
+                let telemetry = self
+                    .latest_telemetry(&record.action.printer_id)
+                    .or(record.action.current_telemetry);
+                plate_preview(
+                    &upload.target.remote_filename,
+                    Some(&upload.sha256_hex),
+                    plate_index,
+                    &manifest,
+                    telemetry.as_ref(),
+                )
+            }
+            (None, Some(raw_path)) => {
+                let path = self.input_file("path", raw_path)?;
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let manifest = inspect_3mf(&path).map_err(|err| err.to_string())?;
+                let telemetry = match args.printer_id.as_deref() {
+                    Some(raw_printer) => {
+                        let profile = self.printer(raw_printer)?;
+                        self.latest_telemetry(&profile.id)
+                    }
+                    None => None,
+                };
+                plate_preview(
+                    &file_name,
+                    None,
+                    args.plate_index,
+                    &manifest,
+                    telemetry.as_ref(),
+                )
+            }
+        }
+    }
+
+    /// Lists all staged Micro-Approval Cards for `owo ui print`, redacting `printer.lan_ip` and
+    /// `camera.snapshot.path`.
+    fn list_approvals(&self) -> ToolResult {
+        let mut payload = self.approval_cards()?;
+        if let Some(cards) = payload.get_mut("approvals").and_then(Value::as_array_mut) {
+            for card in cards {
+                redact_card_for_ui(card);
+            }
+        }
+        Ok(payload)
     }
 
     /// Freezes a private copy of the `.gcode.3mf` (a plain `.gcode` on a `klipper-moonraker`
@@ -683,13 +842,14 @@ impl PrintService {
         let extension = if klipper { ".gcode" } else { ".gcode.3mf" };
         named_file("file_path", &file_name, extension)?;
 
-        let staged = self.copy_for_upload(&source, &file_name)?;
+        let mut staged = self.copy_for_upload(&source, &file_name)?;
         let validated = if klipper {
             klipper_start(profile, &staged.local_path, &file_name, &args)
+                .map(|(req, summary)| (req, summary, None))
         } else {
             self.validate_upload(profile, &staged.local_path, &file_name, args)
         };
-        let (request, summary) = match validated {
+        let (request, summary, plate_summary_json) = match validated {
             Ok(ok) => ok,
             Err(err) => {
                 if let Err(rm) = fs::remove_file(&staged.local_path) {
@@ -698,6 +858,7 @@ impl PrintService {
                 return Err(err);
             }
         };
+        staged.plate_summary_json = plate_summary_json;
         let mut staged_action = action(
             "owo_print_upload_and_start_print",
             profile,
@@ -748,6 +909,7 @@ impl PrintService {
             },
             sha256_hex,
             size_bytes,
+            plate_summary_json: None,
         })
     }
 
@@ -762,7 +924,7 @@ impl PrintService {
         staged: &Path,
         original: &str,
         args: StartArgs,
-    ) -> Result<(ProjectFileRequest, String), String> {
+    ) -> Result<(ProjectFileRequest, String, Option<String>), String> {
         let manifest = inspect_3mf(staged).map_err(|err| err.to_string())?;
         let plate_index = args.plate_index.unwrap_or(1);
         let plate = manifest
@@ -819,7 +981,12 @@ impl PrintService {
             profile.id,
             profile.model.as_str()
         );
-        Ok((request, summary))
+        let plate_summary_json = without_thumbnail_bytes(manifest)
+            .plates
+            .into_iter()
+            .find(|p| p.index == plate_index)
+            .and_then(|p| serde_json::to_string(&p).ok());
+        Ok((request, summary, plate_summary_json))
     }
 
     /// Stages one card for every heater target given, each bounded by the model's caps.
@@ -946,14 +1113,16 @@ impl PrintService {
                             eprintln!("owo-printd: could not remove refused upload copy: {rm}");
                         }
                         return Err(format!(
-                            "camera unavailable ({err}) and [safety].require_live_bed_frame is \
-                             true; nothing was staged"
+                            "camera unavailable ({}) and [safety].require_live_bed_frame is \
+                             true; nothing was staged",
+                            scrub_ipv4(&err)
                         ));
                     }
-                    action.camera_error = Some(err);
+                    action.camera_error = Some(scrub_ipv4(&err));
                 }
             }
         }
+        action.summary = scrub_ipv4(&action.summary);
         action.current_telemetry = self.latest_telemetry(&action.printer_id);
         let record = self
             .approvals
@@ -1227,7 +1396,7 @@ pub(crate) fn unique_stem() -> String {
 }
 
 /// Lowercase hex encoding.
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1379,6 +1548,30 @@ struct InspectArgs {
 struct ApprovalArgs {
     /// Id returned when the card was staged.
     approval_id: String,
+}
+
+/// `owo_print_get_camera_frame` arguments: exactly one of `printer_id` or `approval_id`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CameraFrameArgs {
+    /// Live printer camera source.
+    printer_id: Option<String>,
+    /// Staged card bed snapshot source.
+    approval_id: Option<String>,
+}
+
+/// `owo_print_get_plate_preview` arguments: either a staged `approval_id` or a local `path`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlatePreviewArgs {
+    /// Staged approval card with a frozen `.gcode.3mf` upload.
+    approval_id: Option<String>,
+    /// Local `.3mf` / `.gcode.3mf` path inside the home root.
+    path: Option<String>,
+    /// Optional printer id for live AMS/Vortek mismatch warnings when previewing by `path`.
+    printer_id: Option<String>,
+    /// Optional 1-based plate index override.
+    plate_index: Option<u32>,
 }
 
 /// `owo_print_slice_model` arguments.

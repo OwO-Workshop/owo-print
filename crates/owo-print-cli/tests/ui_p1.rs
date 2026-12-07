@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! P1 `owo ui print` Service RPC, launcher wrapper, and approval-card safety tests (PRINT-08 #1).
+
+mod common;
+
+use std::fs;
+use std::io::{self, Cursor, Write};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use common::{BoxResult, SimBackend, TestDir, TestResult, fleet, h2c_telemetry, sliced_archive};
+use owo_print_cli::ipc::{RpcClient, UnixIpcListener, serve_rpc_connection};
+use owo_print_cli::paths::Paths;
+use owo_print_cli::service::PrintService;
+use owo_print_cli::ui_cmd::{self, INSTALL_HINT};
+use owo_print_cli::ui_tools::{
+    MAX_RPC_JPEG_BYTES, base64, scrub_ipv4, status_pill, validate_jpeg_bounded,
+};
+use owo_print_core::{
+    ApprovalDecision, ApprovalId, GcodeState, HmsAlert, HmsSeverity, PrinterBackendKind,
+    PrinterCommand, PrinterId, StagedAction,
+};
+use serde_json::{Value, json};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+fn ok_json(result: &owo_print_cli::ipc::ToolCallResult) -> BoxResult<Value> {
+    if result.is_error {
+        let msg = result
+            .content
+            .first()
+            .map_or("", |c| c.text.as_str())
+            .to_owned();
+        return Err(format!("expected ok tool result, got error: {msg}").into());
+    }
+    let text = result
+        .content
+        .first()
+        .ok_or("tool result had no content")?
+        .text
+        .as_str();
+    Ok(serde_json::from_str(text)?)
+}
+
+fn service_with_sim(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
+    let paths = Paths::rooted_at(dir.path());
+    let mut service = PrintService::new(fleet()?, &paths);
+    let sim = Arc::new(SimBackend::new(
+        Some(h2c_telemetry()),
+        vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9],
+    ));
+    service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, Arc::clone(&sim) as _);
+    Ok((service, sim))
+}
+
+#[test]
+fn ui_cmd_builds_detach_argv_and_validates_printer_id() -> TestResult {
+    let args = ui_cmd::build_owo_ui_args(&[])?;
+    assert_eq!(args, vec!["ui", "print", "--detach"]);
+
+    let args = ui_cmd::build_owo_ui_args(&["h2c-desk".to_owned(), "--browser".to_owned()])?;
+    assert_eq!(args, vec!["ui", "print/h2c-desk", "--detach", "--browser"]);
+
+    let args = ui_cmd::build_owo_ui_args(&[
+        "--json".to_owned(),
+        "--no-open".to_owned(),
+        "--idle-timeout-secs".to_owned(),
+        "120".to_owned(),
+    ])?;
+    assert_eq!(
+        args,
+        vec![
+            "ui",
+            "print",
+            "--detach",
+            "--json",
+            "--no-open",
+            "--idle-timeout-secs",
+            "120",
+        ]
+    );
+
+    assert!(ui_cmd::build_owo_ui_args(&["../bad".to_owned()]).is_err());
+    assert!(ui_cmd::build_owo_ui_args(&["--unknown".to_owned()]).is_err());
+    assert!(
+        ui_cmd::build_owo_ui_args(&["--idle-timeout-secs".to_owned(), "0".to_owned()]).is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn ui_cmd_prints_install_command_when_owo_is_missing() -> TestResult {
+    let err = ui_cmd::run_with_launcher(&[], |_argv| {
+        Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
+    })
+    .err()
+    .ok_or("expected missing-owo error")?;
+    assert!(err.contains(INSTALL_HINT), "missing install hint: {err}");
+    Ok(())
+}
+
+#[test]
+fn get_status_includes_six_state_status_pill() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+
+    let body = ok_json(&service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" })))?;
+    assert_eq!(body["status_pill"], json!("working"));
+
+    let mut idle = h2c_telemetry();
+    idle.gcode_state = GcodeState::Idle;
+    sim.telemetry.send_replace(Some(idle));
+    let body = ok_json(&service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" })))?;
+    assert_eq!(body["status_pill"], json!("idle"));
+
+    let mut faulted = h2c_telemetry();
+    faulted.hms_alerts.push(HmsAlert {
+        attr: 0x0300_0100,
+        code: 0x0001_0001,
+        severity: HmsSeverity::Fatal,
+        message: Some("thermal fault".to_owned()),
+    });
+    assert_eq!(status_pill(Some(&faulted)), "alert");
+    assert_eq!(status_pill(None), "sleeping");
+    Ok(())
+}
+
+#[test]
+fn get_camera_frame_returns_base64_jpeg_without_leaking_path_or_ip() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+
+    let body = ok_json(&service.call(
+        "owo_print_get_camera_frame",
+        json!({ "printer_id": "h2c-desk" }),
+    ))?;
+    assert_eq!(body["printer_id"], json!("h2c-desk"));
+    assert_eq!(body["content_type"], json!("image/jpeg"));
+    let expected_url = format!(
+        "data:image/jpeg;base64,{}",
+        base64(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])
+    );
+    assert_eq!(body["data_url"], json!(expected_url));
+    let serialized = body.to_string();
+    assert!(!serialized.contains("192.168.1.50"), "must not leak LAN IP");
+    assert!(body.get("path").is_none(), "must not leak local file path");
+    Ok(())
+}
+
+#[test]
+fn get_camera_frame_scrubs_ipv4_from_errors_and_serves_staged_snapshot() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+
+    assert_eq!(
+        scrub_ipv4("connect 192.168.1.50:322 failed (alt 10.0.0.20)"),
+        "connect <printer>:322 failed (alt <printer>)"
+    );
+    assert!(validate_jpeg_bounded(&[0xFF, 0xD8, 0x00, 0xFF, 0xD9], MAX_RPC_JPEG_BYTES).is_ok());
+    assert!(validate_jpeg_bounded(&[0x00, 0x01, 0x02, 0x03], MAX_RPC_JPEG_BYTES).is_err());
+
+    // Oversized JPEG (> MAX_RPC_JPEG_BYTES) returns a clean tool error instead of breaking IPC.
+    let mut big_jpeg = vec![0x00u8; MAX_RPC_JPEG_BYTES + 16];
+    big_jpeg[0] = 0xFF;
+    big_jpeg[1] = 0xD8;
+    let n = big_jpeg.len();
+    big_jpeg[n - 2] = 0xFF;
+    big_jpeg[n - 1] = 0xD9;
+    let big_paths = Paths::rooted_at(dir.path());
+    let mut big_service = PrintService::new(fleet()?, &big_paths);
+    let big_sim = Arc::new(SimBackend::new(Some(h2c_telemetry()), big_jpeg));
+    big_service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, big_sim as _);
+    let big_res = big_service.call(
+        "owo_print_get_camera_frame",
+        json!({ "printer_id": "h2c-desk" }),
+    );
+    assert!(
+        big_res.is_error,
+        "oversized RPC JPEG must return tool error"
+    );
+
+    let file = dir.path().join("part.gcode.3mf");
+    fs::write(&file, sliced_archive(220)?)?;
+    let staged = ok_json(&service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "file_path": file }),
+    ))?;
+    let id = staged["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?;
+
+    let frame = ok_json(&service.call("owo_print_get_camera_frame", json!({ "approval_id": id })))?;
+    assert_eq!(frame["approval_id"], json!(id));
+    assert_eq!(frame["content_type"], json!("image/jpeg"));
+    assert!(
+        frame["data_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,"))
+    );
+    assert!(frame.get("path").is_none());
+    Ok(())
+}
+
+#[test]
+fn get_plate_preview_returns_metadata_warnings_and_enforces_upload_dir() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+
+    let file = dir.path().join("part.gcode.3mf");
+    fs::write(&file, sliced_archive(220)?)?;
+    let staged = ok_json(&service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "file_path": file }),
+    ))?;
+    let id = staged["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?;
+
+    let preview =
+        ok_json(&service.call("owo_print_get_plate_preview", json!({ "approval_id": id })))?;
+    assert_eq!(preview["file"], json!("part.gcode.3mf"));
+    assert_eq!(preview["plate"]["index"], json!(1));
+    assert_eq!(preview["plate_count"], json!(1));
+
+    // Direct path preview also works for files confined under home.
+    let direct = ok_json(&service.call(
+        "owo_print_get_plate_preview",
+        json!({ "path": file, "printer_id": "h2c-desk" }),
+    ))?;
+    assert_eq!(direct["plate"]["index"], json!(1));
+
+    // Explicit missing plate_index must error rather than silently returning plate 1.
+    let missing_plate = service.call(
+        "owo_print_get_plate_preview",
+        json!({ "path": file, "plate_index": 99 }),
+    );
+    assert!(missing_plate.is_error, "missing plate_index must error");
+
+    // Archive with an unloaded filament (ASA) + 0.8 mm nozzle triggers deduplicated warnings.
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("Metadata/slice_info.config", opts)?;
+        zip.write_all(
+            br##"<config><plate>
+                <metadata key="index" value="1"/>
+                <metadata key="nozzle_diameters" value="0.8"/>
+                <filament id="1" type="ASA" color="#112233" used_g="12.5" used_m="4.1"/>
+                <filament id="2" type="ASA" color="#445566" used_g="5.0" used_m="1.6"/>
+            </plate></config>"##,
+        )?;
+        zip.start_file("Metadata/plate_1.gcode", opts)?;
+        zip.write_all(b"M104 S240\nM140 S90\n")?;
+        zip.finish()?;
+    }
+    let mismatch_file = dir.path().join("asa.gcode.3mf");
+    fs::write(&mismatch_file, buf.into_inner())?;
+    let mismatch = ok_json(&service.call(
+        "owo_print_get_plate_preview",
+        json!({ "path": mismatch_file, "printer_id": "h2c-desk" }),
+    ))?;
+    let warnings: Vec<&str> = mismatch["warnings"]
+        .as_array()
+        .ok_or("warnings not array")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        warnings.iter().filter(|w| w.contains("ASA")).count(),
+        1,
+        "missing material warning must be deduplicated: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("0.8 mm nozzle")),
+        "missing nozzle warning expected: {warnings:?}"
+    );
+
+    // Tampering with upload.local_path on disk to escape upload_dir must be refused.
+    let card_file = Paths::rooted_at(dir.path())
+        .approvals_dir()
+        .join(format!("{id}.json"));
+    let mut card_json: Value = serde_json::from_str(&fs::read_to_string(&card_file)?)?;
+    card_json["action"]["upload"]["local_path"] = json!(file);
+    fs::write(&card_file, serde_json::to_vec(&card_json)?)?;
+    let tampered = service.call("owo_print_get_plate_preview", json!({ "approval_id": id }));
+    assert!(tampered.is_error, "out-of-upload_dir card must be refused");
+    Ok(())
+}
+
+#[test]
+fn get_camera_frame_round_trips_over_real_af_unix_ipc() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+    let sock = dir.path().join("control.sock");
+    let listener = UnixIpcListener::bind(&sock)?;
+    let service = Arc::new(service);
+    let server_svc = Arc::clone(&service);
+    let handle = thread::spawn(move || {
+        if let Ok((stream, peer)) = listener.accept_verified() {
+            let _ = serve_rpc_connection(stream, &peer, server_svc.as_ref());
+        }
+    });
+
+    let mut client = RpcClient::connect(&sock, Duration::from_secs(5))?;
+    let res = client.call_tool(
+        "owo_print_get_camera_frame",
+        json!({ "printer_id": "h2c-desk" }),
+    )?;
+    let body = ok_json(&res)?;
+    assert_eq!(body["content_type"], json!("image/jpeg"));
+    assert!(
+        body["data_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,"))
+    );
+    drop(client);
+    handle.join().map_err(|_| "server thread panicked")?;
+    Ok(())
+}
+
+#[test]
+fn list_approvals_redacts_lan_ip_and_snapshot_path_and_scrubs_text() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+
+    let file = dir.path().join("part.gcode.3mf");
+    fs::write(&file, sliced_archive(220)?)?;
+    let _ = ok_json(&service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "file_path": file }),
+    ))?;
+
+    let listed = ok_json(&service.call("owo_print_list_approvals", json!({})))?;
+    let approvals = listed["approvals"]
+        .as_array()
+        .ok_or("approvals not an array")?;
+    assert_eq!(approvals.len(), 1);
+    let card = &approvals[0];
+    assert!(
+        card["printer"].get("lan_ip").is_none(),
+        "list_approvals must redact printer.lan_ip"
+    );
+    assert!(
+        card["camera"]["snapshot"].get("path").is_none(),
+        "list_approvals must redact camera.snapshot.path"
+    );
+    assert_eq!(card["can_agent_self_approve"], json!(false));
+    assert!(!listed.to_string().contains("192.168.1.50"));
+    Ok(())
+}
+
+#[test]
+fn addendum_a_plate_summary_is_cached_at_stage_time() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+
+    let file = dir.path().join("part.gcode.3mf");
+    fs::write(&file, sliced_archive(220)?)?;
+    let staged = ok_json(&service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "file_path": file }),
+    ))?;
+    let id = staged["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?;
+
+    // Delete the frozen upload copy on disk; card_view must still serve the cached plate summary
+    // without re-running inspect_3mf.
+    let parsed_id = ApprovalId::parse(id)?;
+    let record = service
+        .approvals
+        .get(&parsed_id)?
+        .ok_or("missing approval record")?;
+    let upload_path = record
+        .action
+        .upload
+        .as_ref()
+        .ok_or("missing upload")?
+        .local_path
+        .clone();
+    fs::remove_file(&upload_path)?;
+
+    let card = service.approval_card(id)?;
+    assert_eq!(card["upload"]["plate"]["index"], json!(1));
+    Ok(())
+}
+
+#[test]
+fn addendum_b_card_text_fields_scrub_dotted_quad_ips() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+    let profile = service
+        .fleet
+        .printers
+        .iter()
+        .find(|p| p.id.as_str() == "h2c-desk")
+        .ok_or("missing profile")?;
+
+    let record = service.approvals.stage(StagedAction {
+        tool: "owo_print_pause_print".to_owned(),
+        printer_id: profile.id.clone(),
+        commands: vec![PrinterCommand::Pause],
+        upload: None,
+        summary: "Pause job on 192.168.1.50".to_owned(),
+        danger: false,
+        camera_snapshot: None,
+        current_telemetry: None,
+        printer_lan_ip: profile.lan_ip,
+        printer_backend: Some(PrinterBackendKind::BambuLan),
+        camera_required: true,
+        camera_error: Some("camera connect 192.168.1.50:322 refused".to_owned()),
+    })?;
+    service.resolve_approval(record.id.as_str(), ApprovalDecision::Approve, true)?;
+    service.approvals.record_outcome(
+        &record.id,
+        "dispatch failed: 192.168.1.50 unreachable".to_owned(),
+    )?;
+
+    let card = service.approval_card(record.id.as_str())?;
+    assert_eq!(card["summary"], json!("Pause job on <printer>"));
+    assert_eq!(
+        card["camera"]["error"],
+        json!("camera connect <printer>:322 refused")
+    );
+    assert_eq!(
+        card["outcome"],
+        json!("dispatch failed: <printer> unreachable")
+    );
+    Ok(())
+}
+
+#[test]
+fn addendum_c_corrupt_or_missing_snapshot_forces_manual_plate_check() -> TestResult {
+    let dir = TestDir::new()?;
+    let (mut service, _sim) = service_with_sim(&dir)?;
+    service.fleet.safety.require_live_bed_frame = false;
+
+    let file = dir.path().join("part.gcode.3mf");
+    fs::write(&file, sliced_archive(220)?)?;
+    let staged = ok_json(&service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "file_path": file }),
+    ))?;
+    let id = staged["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?;
+
+    let parsed_id = ApprovalId::parse(id)?;
+    let record = service
+        .approvals
+        .get(&parsed_id)?
+        .ok_or("missing approval record")?;
+    let snap_path = record
+        .action
+        .camera_snapshot
+        .as_ref()
+        .ok_or("missing snapshot")?
+        .path
+        .clone();
+
+    // Corrupt the staged snapshot on disk.
+    fs::write(&snap_path, b"not-a-jpeg")?;
+
+    let card = service.approval_card(id)?;
+    assert_eq!(card["requires_manual_plate_check"], json!(true));
+    assert_eq!(card["camera"]["status"], json!("unavailable"));
+    assert!(card["camera"]["banner"].as_str().is_some());
+
+    // Approving without manual_plate_checked must fail and leave the card pending.
+    let refused = service.resolve_approval(id, ApprovalDecision::Approve, false);
+    assert!(refused.is_err(), "must require manual_plate_checked");
+    assert_eq!(service.approval_card(id)?["status"], json!("pending"));
+
+    // Approving with manual_plate_checked: true succeeds when require_live_bed_frame is false.
+    let approved = service.resolve_approval(id, ApprovalDecision::Approve, true)?;
+    assert_eq!(approved["status"], json!("approved"));
+    Ok(())
+}
