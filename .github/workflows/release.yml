@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version-sync:
+    uses: OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main
+    with:
+      cargo_toml: Cargo.toml
+      expected_tag: ${{ github.ref_name }}
+
+  build:
+    name: Build & Package (Apple Silicon)
+    needs: verify-version-sync
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      tarball: ${{ steps.package.outputs.tarball }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify annotated Git tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --force origin "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
+          OBJ_TYPE="$(git cat-file -t "refs/tags/${TAG_NAME}")"
+          if [ "$OBJ_TYPE" != "tag" ]; then
+            echo "ERROR: ${TAG_NAME} is a lightweight tag (${OBJ_TYPE}); annotated tags are required." >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build arm64 release binaries
+        env:
+          RUSTFLAGS: "-C target-cpu=apple-m1"
+          VERSION: ${{ needs.verify-version-sync.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-apple-darwin -p owo-print-cli --bin owo-print --bin owo-printd
+          for bin in owo-print owo-printd; do
+            BIN_PATH="target/aarch64-apple-darwin/release/${bin}"
+            file "$BIN_PATH"
+            file "$BIN_PATH" | grep -q "arm64"
+          done
+          VER_OUT="$(target/aarch64-apple-darwin/release/owo-print --version)"
+          echo "Built binary version: ${VER_OUT}"
+          printf '%s\n' "$VER_OUT" | grep -qF "$VERSION"
+
+      - name: Sign binaries with Developer ID (when configured)
+        env:
+          CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT_P12_B64" ] && [ -z "$CERT_PASS" ] && [ -z "$SIGN_IDENTITY" ]; then
+            echo "Developer ID signing secrets not configured; keeping ad-hoc signature for pre-1.0 build."
+            exit 0
+          fi
+          if [ -z "$CERT_P12_B64" ] || [ -z "$CERT_PASS" ] || [ -z "$SIGN_IDENTITY" ]; then
+            echo "ERROR: Partial Developer ID signing secrets configured; all three (APPLE_DEVELOPER_ID_CERT_P12, APPLE_DEVELOPER_ID_CERT_PASSWORD, APPLE_DEVELOPER_ID_IDENTITY) are required." >&2
+            exit 1
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/owo-print-release.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="${RUNNER_TEMP}/dev-id.p12"
+          trap 'rm -f "$P12_PATH"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
+
+          umask 077
+          printf '%s' "$CERT_P12_B64" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          for bin in owo-print owo-printd; do
+            BIN_PATH="target/aarch64-apple-darwin/release/${bin}"
+            codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$BIN_PATH"
+            codesign --verify --deep --strict --verbose=2 "$BIN_PATH"
+          done
+
+      - name: Package release tarball
+        id: package
+        env:
+          VERSION: ${{ needs.verify-version-sync.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE_NAME="owo-print-${VERSION}-aarch64-apple-darwin"
+          TARBALL="${STAGE_NAME}.tar.gz"
+          rm -rf dist stage
+          mkdir -p "dist" "stage/${STAGE_NAME}"
+          cp target/aarch64-apple-darwin/release/owo-print "stage/${STAGE_NAME}/owo-print"
+          cp target/aarch64-apple-darwin/release/owo-printd "stage/${STAGE_NAME}/owo-printd"
+          cp LICENSE "stage/${STAGE_NAME}/LICENSE"
+          cp README.md "stage/${STAGE_NAME}/README.md"
+          COPYFILE_DISABLE=1 tar -czf "dist/${TARBALL}" -C stage "${STAGE_NAME}"
+          SHA256="$(shasum -a 256 "dist/${TARBALL}" | awk '{print $1}')"
+          echo "Packaged dist/${TARBALL} (sha256: ${SHA256})"
+          {
+            echo "artifact_name=release-assets"
+            echo "tarball=${TARBALL}"
+            echo "sha256=${SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload staged release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: dist/${{ steps.package.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 1
+
+  attest-and-verify:
+    needs: [verify-version-sync, build]
+    uses: OwO-Workshop/.github/.github/workflows/attest-and-verify-release.yml@main
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      tag: ${{ github.ref_name }}
+      artifact_name: ${{ needs.build.outputs.artifact_name }}
+      create_release: true
+      prerelease: ${{ contains(github.ref_name, '-') }}
+
+  dispatch-homebrew-tap:
+    name: Dispatch Verified Homebrew Tap Bump
+    needs: [verify-version-sync, build, attest-and-verify]
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
+      TAG: ${{ github.ref_name }}
+      ARTIFACT: ${{ needs.build.outputs.tarball }}
+      SHA256: ${{ needs.build.outputs.sha256 }}
+    steps:
+      - name: Dispatch bump-release to OwO-Workshop/homebrew-owo
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_DISPATCH_TOKEN not configured; skipping automated homebrew-owo tap bump dispatch."
+            exit 0
+          fi
+          GH_TOKEN="$TAP_TOKEN" gh api \
+            --method POST \
+            repos/OwO-Workshop/homebrew-owo/dispatches \
+            -f event_type=bump-release \
+            -f "client_payload[repo]=owo-print" \
+            -f "client_payload[tag]=${TAG}" \
+            -f "client_payload[artifact]=${ARTIFACT}" \
+            -f "client_payload[sha256]=${SHA256}" \
+            -f "client_payload[kind]=formula" \
+            -f "client_payload[target]=owo-print"
