@@ -155,6 +155,8 @@ struct ServicesPolicy {
     config: Option<toml::Table>,
     /// Accepted unparsed; owo-control validates it.
     harness: Option<toml::Table>,
+    /// Accepted unparsed; owo-control validates it.
+    maker: Option<toml::Table>,
 }
 
 /// `[services.print]`. Every waiver flag is a schema `const` that `parse_policy` rejects when

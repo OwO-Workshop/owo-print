@@ -173,6 +173,43 @@ fn policy_parsing_resolves_print_mode_then_default_action_and_fails_closed() {
 }
 
 #[test]
+fn policy_accepts_services_maker_and_unknown_services_still_fail_closed() -> TestResult {
+    let shared_with_maker = "schema_version = 1\ndefault_action = \"off\"\n\
+        [services.print]\nmode = \"read-only\"\n\
+        [services.maker]\nmode = \"prompt-user\"\n";
+    assert_eq!(
+        parse_print_tier(shared_with_maker),
+        Ok(PolicyTier::ReadOnly)
+    );
+    assert_eq!(
+        parse_print_tier(
+            "schema_version = 1\ndefault_action = \"prompt-user\"\n\
+             [services.maker]\nmode = \"read-only\"\n"
+        ),
+        Ok(PolicyTier::PromptUser)
+    );
+
+    let unknown_service = "schema_version = 1\ndefault_action = \"allow\"\n\
+        [services.print]\nmode = \"read-only\"\n\
+        [services.maker]\nmode = \"prompt-user\"\n\
+        [services.unknown_service]\nmode = \"off\"\n";
+    assert!(
+        parse_print_tier(unknown_service).is_err(),
+        "unknown service key must fail closed"
+    );
+
+    let dir = TestDir::new()?;
+    let paths = Paths::rooted_at(dir.path());
+    let bridge = bridge(&paths);
+    write_policy(&paths, shared_with_maker, 0o600)?;
+    assert_eq!(tool_count(&bridge)?, 10);
+
+    write_policy(&paths, unknown_service, 0o600)?;
+    assert_eq!(tool_count(&bridge)?, 0);
+    Ok(())
+}
+
+#[test]
 fn tools_list_is_empty_for_missing_malformed_0644_or_symlinked_policy() -> TestResult {
     let dir = TestDir::new()?;
     let paths = Paths::rooted_at(dir.path());
