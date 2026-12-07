@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `owo-printd` Service RPC v1 handler: dispatches the 26 `owo_print_*` tools.
+//! `owo-printd` Service RPC v1 handler: dispatches the 27 `owo_print_*` tools.
 //!
 //! Read tools run directly. Physical tools validate their input and then only call
 //! [`ApprovalQueue::stage`]; nothing reachable from a tool call ever calls
@@ -17,7 +17,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use owo_print_bambu::{BambuLanBackend, MoonrakerBackend};
 use owo_print_core::{
@@ -71,6 +71,10 @@ const MAX_ARTIFACT_NAME_BYTES: usize = 128;
 
 /// Upper bound on one `list_files` call (FTPS connect, login and listing).
 const LIST_FILES_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Upper bound on entries returned by `owo_print_list_slices` so responses stay well under the
+/// 1 MiB Service RPC frame cap.
+const MAX_LISTED_SLICES: usize = 256;
 
 /// Process-wide runtime that owns every backend's background tasks (MQTT event loops).
 static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
@@ -298,6 +302,10 @@ impl PrintService {
                 })?;
                 Ok(json!({ "printer_id": profile.id, "files": files }))
             }
+            "owo_print_list_slices" => {
+                parse::<NoArgs>(arguments)?;
+                self.list_slices()
+            }
             "owo_print_slice_model" => self.slice_model(parse(arguments)?),
             "owo_print_cad_to_plate" => self.cad_to_plate(arguments),
             "owo_print_inspect_3mf" => {
@@ -500,6 +508,98 @@ impl PrintService {
             return Err(format!("{field} must be inside the home directory"));
         }
         Ok(canonical)
+    }
+
+    /// Resolves a bare `slice_name` directly inside the private `slices/` dir (matching one of
+    /// `extensions`, regular non-symlink file, canonical parent equals canonical `slices_dir`).
+    fn slice_file(&self, field: &str, name: &str, extensions: &[&str]) -> Result<PathBuf, String> {
+        if !extensions
+            .iter()
+            .any(|ext| named_file(field, name, ext).is_ok())
+        {
+            return Err(format!(
+                "{field} must name a {} file using only [A-Za-z0-9._-] (max {MAX_ARTIFACT_NAME_BYTES} bytes)",
+                extensions.join(" or ")
+            ));
+        }
+        let dir_meta =
+            fs::symlink_metadata(&self.slices_dir).map_err(|err| format!("{field}: {err}"))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err("slices directory is not a regular directory".to_owned());
+        }
+        let slices = self
+            .slices_dir
+            .canonicalize()
+            .map_err(|err| format!("slices directory: {err}"))?;
+        let candidate = self.slices_dir.join(name);
+        let meta = fs::symlink_metadata(&candidate).map_err(|err| format!("{field}: {err}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("{field} must be a regular file, not a symlink"));
+        }
+        let canonical = candidate
+            .canonicalize()
+            .map_err(|err| format!("{field}: {err}"))?;
+        if canonical.parent() != Some(slices.as_path()) {
+            return Err(format!(
+                "{field} must be directly inside the slices directory"
+            ));
+        }
+        Ok(canonical)
+    }
+
+    /// Lists regular, non-symlink `.gcode.3mf` / `.gcode` files in `slices/`, newest first,
+    /// returning bare names, byte sizes, and UTC timestamps with zero local filesystem paths.
+    fn list_slices(&self) -> ToolResult {
+        let dir_meta = match fs::symlink_metadata(&self.slices_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(json!({ "slices": [] }));
+            }
+            Err(err) => return Err(format!("slices directory: {err}")),
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err("slices directory is not a regular directory".to_owned());
+        }
+        let entries =
+            fs::read_dir(&self.slices_dir).map_err(|err| format!("slices directory: {err}"))?;
+        let mut items: Vec<(u64, String, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if named_file("slice", &name, ".gcode.3mf").is_err()
+                && named_file("slice", &name, ".gcode").is_err()
+            {
+                continue;
+            }
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(0);
+            items.push((modified_ms, name, meta.len()));
+        }
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        items.truncate(MAX_LISTED_SLICES);
+        let slices: Vec<Value> = items
+            .into_iter()
+            .map(|(modified_ms, name, size_bytes)| {
+                json!({
+                    "name": name,
+                    "size_bytes": size_bytes,
+                    "modified_at": utc_rfc3339(modified_ms),
+                })
+            })
+            .collect();
+        Ok(json!({ "slices": slices }))
     }
 
     /// Resolves a slice destination: a bare `.gcode.3mf` name or a path directly inside the
@@ -747,14 +847,15 @@ impl PrintService {
     }
 
     /// Builds a `.3mf` plate preview (inline PNG thumbnail `<= 512 KiB`, plate summary, and
-    /// filament/nozzle mismatch warnings) for either a staged approval card or a confined local
-    /// `.3mf` path.
+    /// filament/nozzle mismatch warnings) for a staged approval card, a `slice_name` inside
+    /// `slices/`, or a confined local `.3mf` path.
     fn get_plate_preview(&self, args: PlatePreviewArgs) -> ToolResult {
-        match (args.approval_id.as_deref(), args.path.as_deref()) {
-            (Some(_), Some(_)) | (None, None) => {
-                Err("provide exactly one of 'approval_id' or 'path'".to_owned())
-            }
-            (Some(raw_id), None) => {
+        match (
+            args.approval_id.as_deref(),
+            args.path.as_deref(),
+            args.slice_name.as_deref(),
+        ) {
+            (Some(raw_id), None, None) => {
                 let id = ApprovalId::parse(raw_id).map_err(|err| err.to_string())?;
                 let record = self
                     .approvals
@@ -787,8 +888,12 @@ impl PrintService {
                     telemetry.as_ref(),
                 )
             }
-            (None, Some(raw_path)) => {
-                let path = self.input_file("path", raw_path)?;
+            (None, Some(raw_path), None) | (None, None, Some(raw_path)) => {
+                let path = if args.slice_name.is_some() {
+                    self.slice_file("slice_name", raw_path, &[".gcode.3mf", ".3mf"])?
+                } else {
+                    self.input_file("path", raw_path)?
+                };
                 let file_name = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -810,6 +915,7 @@ impl PrintService {
                     telemetry.as_ref(),
                 )
             }
+            _ => Err("provide exactly one of 'approval_id', 'path', or 'slice_name'".to_owned()),
         }
     }
 
@@ -833,13 +939,17 @@ impl PrintService {
     pub(crate) fn upload_and_start(&self, args: StartArgs) -> ToolResult {
         let profile = self.printer(&args.printer_id)?;
         let klipper = profile.backend == PrinterBackendKind::KlipperMoonraker;
-        let source = self.input_file("file_path", &args.file_path)?;
+        let extension = if klipper { ".gcode" } else { ".gcode.3mf" };
+        let source = match (args.file_path.as_deref(), args.slice_name.as_deref()) {
+            (Some(raw_path), None) => self.input_file("file_path", raw_path)?,
+            (None, Some(name)) => self.slice_file("slice_name", name, &[extension])?,
+            _ => return Err("provide exactly one of 'file_path' or 'slice_name'".to_owned()),
+        };
         let file_name = source
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_owned();
-        let extension = if klipper { ".gcode" } else { ".gcode.3mf" };
         named_file("file_path", &file_name, extension)?;
 
         let mut staged = self.copy_for_upload(&source, &file_name)?;
@@ -1560,7 +1670,7 @@ struct CameraFrameArgs {
     approval_id: Option<String>,
 }
 
-/// `owo_print_get_plate_preview` arguments: either a staged `approval_id` or a local `path`.
+/// `owo_print_get_plate_preview` arguments: exactly one of `approval_id`, `path`, or `slice_name`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlatePreviewArgs {
@@ -1568,7 +1678,9 @@ struct PlatePreviewArgs {
     approval_id: Option<String>,
     /// Local `.3mf` / `.gcode.3mf` path inside the home root.
     path: Option<String>,
-    /// Optional printer id for live AMS/Vortek mismatch warnings when previewing by `path`.
+    /// Bare `.3mf` / `.gcode.3mf` filename inside the private `slices/` dir.
+    slice_name: Option<String>,
+    /// Optional printer id for live AMS/Vortek mismatch warnings when previewing by `path` or `slice_name`.
     printer_id: Option<String>,
     /// Optional 1-based plate index override.
     plate_index: Option<u32>,
@@ -1607,7 +1719,9 @@ pub(crate) struct StartArgs {
     /// Fleet profile id.
     printer_id: String,
     /// Absolute `.gcode.3mf` path inside the home root; a plain `.gcode` for Klipper.
-    file_path: String,
+    file_path: Option<String>,
+    /// Bare `.gcode.3mf` (or `.gcode` for Klipper) filename inside the private `slices/` dir.
+    slice_name: Option<String>,
     /// Plate to print; defaults to 1.
     plate_index: Option<u32>,
     /// Defaults to whether `ams_mapping` is given.

@@ -227,7 +227,7 @@ fn rpc_round_trip_ping_health_describe_and_tools_call() -> TestResult {
     let describe = client.describe()?;
     assert_eq!(describe.service, "print");
     assert_eq!(describe.protocol_version, SERVICE_RPC_VERSION);
-    assert_eq!(describe.tools.len(), 26);
+    assert_eq!(describe.tools.len(), 27);
 
     let listed = client.call_tool("owo_print_list_printers", json!({}))?;
     assert!(!listed.is_error);

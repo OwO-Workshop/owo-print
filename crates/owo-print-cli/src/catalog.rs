@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The 26 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
+//! The 27 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
 //!
 //! Read tools are `read_only: true, destructive: false`. Physical tools are
 //! `read_only: false, destructive: false`: calling one only stages a Micro-Approval Card. The
@@ -65,7 +65,7 @@ fn tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> 
     }
 }
 
-/// Every tool in wire order: 12 read tools, 8 physical (approval-staging) tools, then the 6
+/// Every tool in wire order: 13 read tools, 8 physical (approval-staging) tools, then the 6
 /// local queue tools (`owo_print_queue_list` is the only read-only one).
 #[must_use]
 pub fn tools() -> Vec<ServiceToolDef> {
@@ -109,11 +109,12 @@ pub fn tools() -> Vec<ServiceToolDef> {
         ),
         tool(
             "owo_print_get_plate_preview",
-            "Return a .3mf plate preview (inline PNG thumbnail <= 512 KiB, summary, and AMS/Vortek filament/nozzle mismatch warnings) for a staged card or local .3mf file.",
+            "Return a .3mf plate preview (inline PNG thumbnail <= 512 KiB, summary, and AMS/Vortek filament/nozzle mismatch warnings) for a staged card, a slice_name in the private slices dir, or a confined local .3mf path.",
             schema(
                 json!({
                     "approval_id": { "type": "string", "pattern": "^apr_[0-9a-f]{32}$" },
                     "path": path(),
+                    "slice_name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
                     "printer_id": printer_id(),
                     "plate_index": { "type": "integer", "minimum": 1, "maximum": 64 },
                 }),
@@ -131,6 +132,12 @@ pub fn tools() -> Vec<ServiceToolDef> {
             "owo_print_list_files",
             "List printable .3mf / .gcode.3mf files on printer storage over LAN FTPS (.gcode in Moonraker's gcodes root on Klipper).",
             printer_only(),
+            true,
+        ),
+        tool(
+            "owo_print_list_slices",
+            "List printable .gcode.3mf / .gcode files in the private local slices directory (newest first; returns names, sizes, and timestamps with zero local paths).",
+            schema(json!({}), &[]),
             true,
         ),
         tool(
@@ -185,11 +192,12 @@ pub fn tools() -> Vec<ServiceToolDef> {
         ),
         tool(
             "owo_print_upload_and_start_print",
-            "Validate a local .gcode.3mf (a plain .gcode on a klipper-moonraker printer) and stage a pre-print Micro-Approval Card; uploads and starts only after a human approves. Refused while the printer's build plate is locked by the queue; once approved, the print locks the plate until a human approves owo_print_queue_confirm_plate_cleared.",
+            "Validate a local .gcode.3mf (a plain .gcode on a klipper-moonraker printer; provide exactly one of file_path or slice_name in the private slices dir) and stage a pre-print Micro-Approval Card; uploads and starts only after a human approves. Refused while the printer's build plate is locked by the queue; once approved, the print locks the plate until a human approves owo_print_queue_confirm_plate_cleared.",
             schema(
                 json!({
                     "printer_id": printer_id(),
                     "file_path": path(),
+                    "slice_name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
                     "plate_index": { "type": "integer", "minimum": 1, "maximum": 64 },
                     "use_ams": { "type": "boolean" },
                     "ams_mapping": {
@@ -208,7 +216,7 @@ pub fn tools() -> Vec<ServiceToolDef> {
                     "bed_leveling": { "type": "boolean" },
                     "timelapse": { "type": "boolean" },
                 }),
-                &["printer_id", "file_path"],
+                &["printer_id"],
             ),
             false,
         ),
