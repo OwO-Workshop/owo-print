@@ -13,6 +13,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify-version-sync:
+    uses: OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main
+    with:
+      cargo_toml: Cargo.toml
+
   verify:
     name: Verify (Apple Silicon macOS)
     runs-on: macos-15
