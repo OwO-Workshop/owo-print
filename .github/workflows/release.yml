@@ -116,6 +116,8 @@ jobs:
           mkdir -p "dist" "stage/${STAGE_NAME}"
           cp target/aarch64-apple-darwin/release/owo-print "stage/${STAGE_NAME}/owo-print"
           cp target/aarch64-apple-darwin/release/owo-printd "stage/${STAGE_NAME}/owo-printd"
+          cp scripts/uninstall.sh "stage/${STAGE_NAME}/uninstall.sh"
+          chmod 755 "stage/${STAGE_NAME}/uninstall.sh"
           cp LICENSE "stage/${STAGE_NAME}/LICENSE"
           cp README.md "stage/${STAGE_NAME}/README.md"
           COPYFILE_DISABLE=1 tar -czf "dist/${TARBALL}" -C stage "${STAGE_NAME}"
