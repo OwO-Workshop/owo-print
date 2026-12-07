@@ -19,7 +19,7 @@ use owo_print_core::{
 };
 use serde_json::{Value, json};
 
-use crate::daemon::new_error;
+use crate::daemon::{new_error, set_current_thread_utility_qos};
 use crate::ipc::{IpcError, RpcClient};
 use crate::paths::{Paths, find_symlink_ancestor, resolve_private_socket_path};
 use crate::queue_store::QueueStore;
@@ -218,6 +218,9 @@ pub fn spawn_mux_bridge_if_enabled(
     let poll_interval = Duration::from_millis(config.debounce_ms.clamp(MIN_POLL_MS, MAX_POLL_MS));
     let mut controller = MuxBridgeController::new(config, client);
     Some(thread::spawn(move || {
+        if let Err(err) = set_current_thread_utility_qos() {
+            eprintln!("owo-printd: mux_bridge qos: {err}");
+        }
         let mut last_err = None;
         loop {
             let now = Instant::now();

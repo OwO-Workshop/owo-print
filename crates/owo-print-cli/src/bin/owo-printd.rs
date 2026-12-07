@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use owo_print_cli::daemon::{
     CONNECTION_IO_TIMEOUT, ConnectionGate, MAX_CONNECTIONS, new_error, serve_next,
-    slicer_from_config,
+    set_current_thread_utility_qos, slicer_from_config,
 };
 use owo_print_cli::descriptor::write_descriptor;
 use owo_print_cli::ipc::UnixIpcListener;
@@ -74,6 +74,9 @@ fn run() -> Result<(), String> {
     if !idle.is_zero() {
         let reaper = Arc::clone(&service);
         thread::spawn(move || {
+            if let Err(err) = set_current_thread_utility_qos() {
+                eprintln!("owo-printd: idle reaper qos: {err}");
+            }
             let mut last = None;
             loop {
                 thread::sleep(idle.min(MAX_IDLE_SWEEP));
@@ -85,6 +88,9 @@ fn run() -> Result<(), String> {
     }
     let watcher = Arc::clone(&service);
     thread::spawn(move || {
+        if let Err(err) = set_current_thread_utility_qos() {
+            eprintln!("owo-printd: plate watch qos: {err}");
+        }
         let (mut last, mut last_printers) = (None, None);
         loop {
             thread::sleep(PLATE_WATCH_INTERVAL);
