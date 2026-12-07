@@ -17,6 +17,7 @@ use owo_print_cli::ipc::UnixIpcListener;
 use owo_print_cli::mux_bridge::spawn_mux_bridge_if_enabled;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
+use owo_print_cli::terminal_bridge::spawn_terminal_bridge_if_enabled;
 use owo_print_core::MacOsKeychainStore;
 
 /// Gap between plate-watch sweeps of printers with a `Printing` plate.
@@ -109,6 +110,7 @@ fn run() -> Result<(), String> {
         }
     });
     let _mux_bridge = spawn_mux_bridge_if_enabled(Arc::clone(&service), &paths);
+    let _terminal_bridge = spawn_terminal_bridge_if_enabled(Arc::clone(&service), &paths);
     let gate = ConnectionGate::new(MAX_CONNECTIONS);
     loop {
         if let Err(err) = serve_next(&listener, &service, &gate, CONNECTION_IO_TIMEOUT) {

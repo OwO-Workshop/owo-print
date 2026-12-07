@@ -20,5 +20,6 @@ pub mod queue_store;
 pub mod queue_tools;
 pub mod secure_fs;
 pub mod service;
+pub mod terminal_bridge;
 pub mod ui_cmd;
 pub mod ui_tools;
