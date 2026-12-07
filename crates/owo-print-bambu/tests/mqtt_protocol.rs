@@ -1200,6 +1200,24 @@ fn runout_and_spaghetti_parsed_from_direct_fields_and_hms_and_cleared_on_empty_h
     assert!(direct.filament_runout);
     assert!(direct.spaghetti_detected);
 
+    // A subsequent sparse delta with `hms: []` must not clobber direct flags.
+    let empty_hms_after_direct = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "hms": []
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(still_direct) =
+        apply_report_patch(Some(direct.as_ref()), &empty_hms_after_direct)?
+    else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert!(still_direct.filament_runout);
+    assert!(still_direct.spaghetti_detected);
+
     // Explicit false clears direct flags.
     let cleared_direct = serde_json::to_vec(&json!({
         "print": {

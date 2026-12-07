@@ -209,6 +209,21 @@ pub fn remaining_ttl_secs(record: &ApprovalRecord, now_unix_ms: u64) -> u64 {
         .div_ceil(1000)
 }
 
+#[derive(Serialize)]
+struct AmsDiffLine {
+    filament_index: usize,
+    target_slot: Option<String>,
+    ams_id: Option<u8>,
+    slot_id: Option<u8>,
+    expected_material: Option<String>,
+    expected_color: Option<String>,
+    loaded_material: Option<String>,
+    loaded_color: Option<String>,
+    remain_percent: Option<u8>,
+    status: &'static str,
+    summary: String,
+}
+
 /// Compares a `StartProjectFile` card's AMS mapping (or cached stage-time plate filaments)
 /// against live or stage-time AMS/Vortek trays. Never touches the filesystem or re-runs
 /// `inspect_3mf`; all free text is IPv4-scrubbed.
@@ -231,24 +246,33 @@ pub fn build_ams_mapping_diff(
         .and_then(|p| p.get("filaments"))
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice);
+    let has_explicit_ids = plate_filaments
+        .iter()
+        .any(|f| f.get("id").and_then(Value::as_u64).is_some());
 
     let find_plate_filament = |filament_index: usize| -> Option<&Value> {
-        let target_id = u64::try_from(filament_index).ok()?;
-        plate_filaments
-            .iter()
-            .find(|f| f.get("id").and_then(Value::as_u64) == Some(target_id))
-            .or_else(|| {
-                filament_index
-                    .checked_sub(1)
-                    .and_then(|idx| plate_filaments.get(idx))
-            })
+        if has_explicit_ids {
+            let target_id = u64::try_from(filament_index).ok()?;
+            plate_filaments
+                .iter()
+                .find(|f| f.get("id").and_then(Value::as_u64) == Some(target_id))
+        } else {
+            filament_index
+                .checked_sub(1)
+                .and_then(|idx| plate_filaments.get(idx))
+        }
     };
 
     let mut lines = Vec::new();
     let mut has_mismatch = false;
 
-    if let Some(mapping) = &req.ams_mapping {
-        let slots = resolved_slot_refs(mapping);
+    let explicit_slots = req
+        .ams_mapping
+        .as_ref()
+        .map(resolved_slot_refs)
+        .filter(|slots| !slots.is_empty());
+
+    if let Some(slots) = explicit_slots {
         for (idx, slot_ref) in slots.into_iter().enumerate() {
             if slot_ref.is_unused() {
                 continue;
@@ -262,7 +286,7 @@ pub fn build_ams_mapping_diff(
             let expected_color = expected
                 .and_then(|f| f.get("color"))
                 .and_then(Value::as_str)
-                .map(str::to_owned);
+                .map(scrub_ipv4);
 
             let target_slot = format_slot_label(slot_ref);
             let live_tray = telemetry.and_then(|t| lookup_tray(t, slot_ref));
@@ -324,19 +348,21 @@ pub fn build_ams_mapping_diff(
                 ),
             };
 
-            lines.push(json!({
-                "filament_index": filament_index,
-                "target_slot": target_slot,
-                "ams_id": slot_ref.ams_id,
-                "slot_id": slot_ref.slot_id,
-                "expected_material": expected_material,
-                "expected_color": expected_color,
-                "loaded_material": loaded_material,
-                "loaded_color": loaded_color,
-                "remain_percent": remain_percent,
-                "status": status,
-                "summary": scrub_ipv4(&summary),
-            }));
+            if let Ok(val) = serde_json::to_value(AmsDiffLine {
+                filament_index,
+                target_slot: Some(target_slot),
+                ams_id: Some(slot_ref.ams_id),
+                slot_id: Some(slot_ref.slot_id),
+                expected_material,
+                expected_color,
+                loaded_material,
+                loaded_color,
+                remain_percent,
+                status,
+                summary: scrub_ipv4(&summary),
+            }) {
+                lines.push(val);
+            }
         }
         return (lines, has_mismatch);
     }
@@ -356,97 +382,88 @@ pub fn build_ams_mapping_diff(
         let expected_color = filament
             .get("color")
             .and_then(Value::as_str)
-            .map(str::to_owned);
+            .map(scrub_ipv4);
 
-        let Some(t) = telemetry else {
-            lines.push(json!({
-                "filament_index": filament_index,
-                "target_slot": Value::Null,
-                "ams_id": Value::Null,
-                "slot_id": Value::Null,
-                "expected_material": expected_material,
-                "expected_color": expected_color,
-                "loaded_material": Value::Null,
-                "loaded_color": Value::Null,
-                "remain_percent": Value::Null,
-                "status": "unknown",
-                "summary": format!("Filament {filament_index}: no live AMS/Vortek telemetry"),
-            }));
-            continue;
-        };
-
-        let matched = expected_material
-            .as_deref()
-            .and_then(|exp| find_matching_loaded_tray(t, exp));
-        let (
-            target_slot,
-            ams_id,
-            slot_id,
-            loaded_material,
-            loaded_color,
-            remain_percent,
-            status,
-            summary,
-        ) = match (expected_material.as_deref(), matched) {
-            (Some(exp), Some((slot_ref, tray))) => (
-                Some(format_slot_label(slot_ref)),
-                Some(slot_ref.ams_id),
-                Some(slot_ref.slot_id),
-                tray.material.as_deref().map(scrub_ipv4),
-                tray.color_rgba.clone(),
-                tray.remain_percent,
-                "match",
-                format!(
-                    "Filament {filament_index}: {exp} available in {}",
-                    format_slot_label(slot_ref)
-                ),
-            ),
-            (Some(exp), None) => {
-                has_mismatch = true;
-                (
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    "mismatch",
-                    format!(
-                        "Filament {filament_index}: expects {exp}, not loaded in any AMS/external tray"
-                    ),
-                )
+        let line = if let Some(t) = telemetry {
+            let matched = expected_material
+                .as_deref()
+                .and_then(|exp| find_matching_loaded_tray(t, exp));
+            match (expected_material.as_deref(), matched) {
+                (Some(exp), Some((slot_ref, tray))) => AmsDiffLine {
+                    filament_index,
+                    target_slot: Some(format_slot_label(slot_ref)),
+                    ams_id: Some(slot_ref.ams_id),
+                    slot_id: Some(slot_ref.slot_id),
+                    expected_material: expected_material.clone(),
+                    expected_color,
+                    loaded_material: tray.material.as_deref().map(scrub_ipv4),
+                    loaded_color: tray.color_rgba.clone(),
+                    remain_percent: tray.remain_percent,
+                    status: "match",
+                    summary: scrub_ipv4(&format!(
+                        "Filament {filament_index}: {exp} available in {}",
+                        format_slot_label(slot_ref)
+                    )),
+                },
+                (Some(exp), None) => {
+                    has_mismatch = true;
+                    AmsDiffLine {
+                        filament_index,
+                        target_slot: None,
+                        ams_id: None,
+                        slot_id: None,
+                        expected_material: expected_material.clone(),
+                        expected_color,
+                        loaded_material: None,
+                        loaded_color: None,
+                        remain_percent: None,
+                        status: "mismatch",
+                        summary: scrub_ipv4(&format!(
+                            "Filament {filament_index}: expects {exp}, not loaded in any AMS/external tray"
+                        )),
+                    }
+                }
+                (None, _) => AmsDiffLine {
+                    filament_index,
+                    target_slot: None,
+                    ams_id: None,
+                    slot_id: None,
+                    expected_material,
+                    expected_color,
+                    loaded_material: None,
+                    loaded_color: None,
+                    remain_percent: None,
+                    status: "unknown",
+                    summary: format!("Filament {filament_index}: plate material unspecified"),
+                },
             }
-            (None, _) => (
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                "unknown",
-                format!("Filament {filament_index}: plate material unspecified"),
-            ),
+        } else {
+            AmsDiffLine {
+                filament_index,
+                target_slot: None,
+                ams_id: None,
+                slot_id: None,
+                expected_material,
+                expected_color,
+                loaded_material: None,
+                loaded_color: None,
+                remain_percent: None,
+                status: "unknown",
+                summary: format!("Filament {filament_index}: no live AMS/Vortek telemetry"),
+            }
         };
 
-        lines.push(json!({
-            "filament_index": filament_index,
-            "target_slot": target_slot,
-            "ams_id": ams_id,
-            "slot_id": slot_id,
-            "expected_material": expected_material,
-            "expected_color": expected_color,
-            "loaded_material": loaded_material,
-            "loaded_color": loaded_color,
-            "remain_percent": remain_percent,
-            "status": status,
-            "summary": scrub_ipv4(&summary),
-        }));
+        if let Ok(val) = serde_json::to_value(line) {
+            lines.push(val);
+        }
     }
 
     (lines, has_mismatch)
 }
 
 fn resolved_slot_refs(mapping: &owo_print_core::AmsMapping) -> Vec<AmsSlotRef> {
+    const MAX_LEGACY_FLAT_INDEX: i32 =
+        62 * (AMS_SLOTS_PER_UNIT as i32) + (AMS_SLOTS_PER_UNIT as i32 - 1);
     if !mapping.ams_mapping2.is_empty() {
         return mapping.ams_mapping2.clone();
     }
@@ -454,20 +471,21 @@ fn resolved_slot_refs(mapping: &owo_print_core::AmsMapping) -> Vec<AmsSlotRef> {
         .ams_mapping
         .iter()
         .copied()
-        .filter_map(|flat| {
-            if flat == LEGACY_UNUSED_AMS_INDEX {
-                return Some(owo_print_core::UNUSED_AMS_SLOT_REF);
+        .map(|flat| {
+            if flat == LEGACY_UNUSED_AMS_INDEX || flat < 0 {
+                return owo_print_core::UNUSED_AMS_SLOT_REF;
             }
             if flat == i32::from(EXTERNAL_SPOOL_TRAY_ID) {
-                return Some(AmsSlotRef::external_spool());
+                return AmsSlotRef::external_spool();
+            }
+            if flat > MAX_LEGACY_FLAT_INDEX {
+                return owo_print_core::UNUSED_AMS_SLOT_REF;
             }
             let per_unit = i32::from(AMS_SLOTS_PER_UNIT);
-            if flat < 0 {
-                return None;
+            match (u8::try_from(flat / per_unit), u8::try_from(flat % per_unit)) {
+                (Ok(ams_id), Ok(slot_id)) => AmsSlotRef { ams_id, slot_id },
+                _ => owo_print_core::UNUSED_AMS_SLOT_REF,
             }
-            let ams_id = u8::try_from(flat / per_unit).ok()?;
-            let slot_id = u8::try_from(flat % per_unit).ok()?;
-            Some(AmsSlotRef { ams_id, slot_id })
         })
         .collect()
 }

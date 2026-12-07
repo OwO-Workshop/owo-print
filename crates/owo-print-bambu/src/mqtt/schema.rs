@@ -375,6 +375,8 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
     }
 
     // Replace HMS alert list when the `hms` key is explicitly present (`[]` clears alerts).
+    let prev_hms_runout = hms_indicates_filament_runout(&state.hms_alerts);
+    let prev_hms_spaghetti = hms_indicates_spaghetti(&state.hms_alerts);
     let explicit_runout = print.get("filament_runout").and_then(Value::as_bool);
     if let Some(runout) = explicit_runout {
         state.filament_runout = runout;
@@ -389,11 +391,21 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
             .filter_map(Value::as_object)
             .filter_map(parse_hms_alert)
             .collect();
-        if explicit_runout != Some(true) {
-            state.filament_runout = hms_indicates_filament_runout(&state.hms_alerts);
+        let next_hms_runout = hms_indicates_filament_runout(&state.hms_alerts);
+        let next_hms_spaghetti = hms_indicates_spaghetti(&state.hms_alerts);
+        if explicit_runout.is_none() {
+            if next_hms_runout {
+                state.filament_runout = true;
+            } else if prev_hms_runout {
+                state.filament_runout = false;
+            }
         }
-        if explicit_spaghetti != Some(true) {
-            state.spaghetti_detected = hms_indicates_spaghetti(&state.hms_alerts);
+        if explicit_spaghetti.is_none() {
+            if next_hms_spaghetti {
+                state.spaghetti_detected = true;
+            } else if prev_hms_spaghetti {
+                state.spaghetti_detected = false;
+            }
         }
     }
 }
