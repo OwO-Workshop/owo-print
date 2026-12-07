@@ -22,8 +22,10 @@ fi
 
 echo "==> Checking scripts/uninstall.sh (Bash 3.2 syntax + dry-run)"
 /bin/bash -n scripts/uninstall.sh
-/bin/bash scripts/uninstall.sh --dry-run >/dev/null
-/bin/bash scripts/uninstall.sh --purge-data --dry-run >/dev/null
+UNINSTALL_DRY_RUN_HOME="$(mktemp -d)"
+trap 'rm -rf -- "$UNINSTALL_DRY_RUN_HOME"' EXIT
+env -u OWO_CONFIG_DIR OWO_PRINT_HOME="$UNINSTALL_DRY_RUN_HOME" /bin/bash scripts/uninstall.sh --dry-run >/dev/null
+env -u OWO_CONFIG_DIR OWO_PRINT_HOME="$UNINSTALL_DRY_RUN_HOME" /bin/bash scripts/uninstall.sh --purge-data --dry-run >/dev/null
 
 echo "==> Running cargo fmt --all -- --check"
 cargo fmt --all -- --check

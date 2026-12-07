@@ -59,7 +59,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-validate_abs_dir_path() {
+normalize_abs_dir_path() {
   local label="$1"
   local value="$2"
 
@@ -72,20 +72,24 @@ validate_abs_dir_path() {
       die "${label} must be an absolute path: ${value}"
       ;;
   esac
-  if [ "$value" = "/" ]; then
-    die "${label} must not be /"
-  fi
   case "$value" in
     *"/.."|*"/../"*|"../"*|"..")
       die "${label} must not contain '..' path traversal: ${value}"
       ;;
   esac
-  # Reject control characters (newlines, tabs, etc.).
   local cleaned
   cleaned="$(printf '%s' "$value" | LC_ALL=C tr -d '[:cntrl:]')"
   if [ "$cleaned" != "$value" ]; then
     die "${label} must not contain control characters"
   fi
+  # Strip all trailing slashes so "//" and "/symlink//" cannot bypass checks.
+  while [ "${value%/}" != "$value" ]; do
+    value="${value%/}"
+  done
+  if [ -z "$value" ]; then
+    die "${label} must not be /"
+  fi
+  printf '%s' "$value"
 }
 
 assert_no_symlink_components() {
@@ -108,23 +112,18 @@ assert_no_symlink_components() {
 ISOLATED_HOME=0
 if [ -n "${OWO_PRINT_HOME:-}" ]; then
   ISOLATED_HOME=1
-  HOME_DIR="$OWO_PRINT_HOME"
-  validate_abs_dir_path "OWO_PRINT_HOME" "$HOME_DIR"
+  HOME_DIR="$(normalize_abs_dir_path "OWO_PRINT_HOME" "$OWO_PRINT_HOME")"
 else
-  HOME_DIR="${HOME:-}"
-  validate_abs_dir_path "HOME" "$HOME_DIR"
+  HOME_DIR="$(normalize_abs_dir_path "HOME" "${HOME:-}")"
 fi
-HOME_DIR="${HOME_DIR%/}"
 
 CONFIG_DIR_OVERRIDE=0
 if [ -n "${OWO_CONFIG_DIR:-}" ]; then
   CONFIG_DIR_OVERRIDE=1
-  CONFIG_DIR="$OWO_CONFIG_DIR"
-  validate_abs_dir_path "OWO_CONFIG_DIR" "$CONFIG_DIR"
+  CONFIG_DIR="$(normalize_abs_dir_path "OWO_CONFIG_DIR" "$OWO_CONFIG_DIR")"
 else
   CONFIG_DIR="${HOME_DIR}/.config/owo"
 fi
-CONFIG_DIR="${CONFIG_DIR%/}"
 
 SUPPORT_PRINT_DIR="${HOME_DIR}/Library/Application Support/owo/print"
 CONTROL_SOCK="${SUPPORT_PRINT_DIR}/control.sock"
@@ -132,17 +131,22 @@ SERVICE_DESCRIPTOR="${CONFIG_DIR}/services/print.json"
 PRINT_CONFIG="${CONFIG_DIR}/print.toml"
 PRINT_CONFIG_LOCK="${CONFIG_DIR}/print.toml.lock"
 LAUNCH_AGENTS_DIR="${HOME_DIR}/Library/LaunchAgents"
+CURRENT_UID="$(id -u)"
 
 # Pre-flight symlink validation before any process stop or deletion.
 assert_no_symlink_components "$HOME_DIR" "Library" "LaunchAgents"
-assert_no_symlink_components "$HOME_DIR" "Library" "Application Support" "owo" "print"
+for label in \
+  "dev.constdecimalserrno.owo-printd" \
+  "dev.constdecimalserrno.owo-print" \
+  "homebrew.mxcl.owo-print"
+do
+  assert_no_symlink_components "$HOME_DIR" "Library" "LaunchAgents" "${label}.plist"
+done
 assert_no_symlink_components "$HOME_DIR" "Library" "Application Support" "owo" "print" "control.sock"
 if [ "$CONFIG_DIR_OVERRIDE" -eq 0 ]; then
   assert_no_symlink_components "$HOME_DIR" ".config" "owo"
 fi
 assert_no_symlink_components "$CONFIG_DIR" "services" "print.json"
-assert_no_symlink_components "$HOME_DIR" ".local" "bin"
-assert_no_symlink_components "$HOME_DIR" ".cargo" "bin"
 if [ "$PURGE_DATA" -eq 1 ]; then
   assert_no_symlink_components "$CONFIG_DIR" "print.toml"
   assert_no_symlink_components "$CONFIG_DIR" "print.toml.lock"
@@ -192,21 +196,25 @@ run_rm_dir() {
 }
 
 # --- Tier-1: Unload LaunchAgents & stop processes ---
-for plist_name in \
-  "dev.constdecimalserrno.owo-printd.plist" \
-  "dev.constdecimalserrno.owo-print.plist" \
-  "homebrew.mxcl.owo-print.plist"
+for label in \
+  "dev.constdecimalserrno.owo-printd" \
+  "dev.constdecimalserrno.owo-print" \
+  "homebrew.mxcl.owo-print"
 do
-  plist_path="${LAUNCH_AGENTS_DIR}/${plist_name}"
-  assert_no_symlink_components "$HOME_DIR" "Library" "LaunchAgents" "$plist_name"
-  if [ -e "$plist_path" ]; then
-    if [ "$DRY_RUN" -eq 1 ]; then
-      printf '[dry-run] /bin/launchctl bootout gui/%s %s\n' "$(id -u)" "$plist_path"
+  plist_path="${LAUNCH_AGENTS_DIR}/${label}.plist"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '[dry-run] /bin/launchctl bootout gui/%s/%s\n' "$CURRENT_UID" "$label"
+    if [ -e "$plist_path" ]; then
       printf '[dry-run] rm -f -- %s\n' "$plist_path"
-    else
-      if [ "$ISOLATED_HOME" -eq 0 ] && [ -x /bin/launchctl ]; then
-        /bin/launchctl bootout "gui/$(id -u)" "$plist_path" >/dev/null 2>&1 || true
+    fi
+  else
+    if [ "$ISOLATED_HOME" -eq 0 ] && [ -x /bin/launchctl ]; then
+      /bin/launchctl bootout "gui/${CURRENT_UID}/${label}" >/dev/null 2>&1 || true
+      if [ -e "$plist_path" ]; then
+        /bin/launchctl bootout "gui/${CURRENT_UID}" "$plist_path" >/dev/null 2>&1 || true
       fi
+    fi
+    if [ -e "$plist_path" ]; then
       rm -f -- "$plist_path"
       printf 'removed: %s\n' "$plist_path"
     fi
@@ -215,9 +223,9 @@ done
 
 for proc in "owo-printd" "owo-print"; do
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] /usr/bin/pkill -x %s\n' "$proc"
+    printf '[dry-run] /usr/bin/pkill -u %s -x %s\n' "$CURRENT_UID" "$proc"
   elif [ "$ISOLATED_HOME" -eq 0 ] && [ -x /usr/bin/pkill ]; then
-    /usr/bin/pkill -x "$proc" >/dev/null 2>&1 || true
+    /usr/bin/pkill -u "$CURRENT_UID" -x "$proc" >/dev/null 2>&1 || true
   fi
 done
 
@@ -246,17 +254,23 @@ if [ "$PURGE_DATA" -eq 1 ]; then
       die "reached safety limit (${KEYCHAIN_DELETE_LIMIT}) deleting Keychain items for ${KEYCHAIN_SERVICE}"
     fi
     printf 'removed %s macOS Keychain item(s) for service %s\n' "$deleted_count" "$KEYCHAIN_SERVICE"
+  else
+    die "/usr/bin/security is unavailable; refusing to delete disk data before Keychain Crypto-Shred"
   fi
 fi
 
 # --- Tier-1: Remove installed binaries ---
 remove_binaries_in_dir() {
   local dir="$1"
+  local check_home_rel="${2:-}"
   local bin_name
   local bin_path
   for bin_name in "owo-print" "owo-printd"; do
     bin_path="${dir}/${bin_name}"
     if [ -e "$bin_path" ] || [ -L "$bin_path" ]; then
+      if [ -n "$check_home_rel" ]; then
+        assert_no_symlink_components "$HOME_DIR" "$check_home_rel" "bin"
+      fi
       if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] rm -f -- %s\n' "$bin_path"
       elif [ -w "$dir" ]; then
@@ -269,8 +283,8 @@ remove_binaries_in_dir() {
   done
 }
 
-remove_binaries_in_dir "${HOME_DIR}/.local/bin"
-remove_binaries_in_dir "${HOME_DIR}/.cargo/bin"
+remove_binaries_in_dir "${HOME_DIR}/.local/bin" ".local"
+remove_binaries_in_dir "${HOME_DIR}/.cargo/bin" ".cargo"
 if [ "$ISOLATED_HOME" -eq 0 ]; then
   remove_binaries_in_dir "/opt/homebrew/bin"
   remove_binaries_in_dir "/usr/local/bin"
@@ -290,17 +304,11 @@ if [ "$PURGE_DATA" -eq 0 ]; then
 fi
 
 # --- Tier-2 (--purge-data) Steps 2-4: Remove support dir & overlay config ---
-# 2. Remove product runtime & data directory (re-verify symlink safety).
-assert_no_symlink_components "$HOME_DIR" "Library" "Application Support" "owo" "print"
 run_rm_dir "$SUPPORT_PRINT_DIR"
-
-# 3. Remove product overlay config and lockfile (shared mcp-policy.toml untouched).
-assert_no_symlink_components "$CONFIG_DIR" "print.toml"
-assert_no_symlink_components "$CONFIG_DIR" "print.toml.lock"
 run_rm_file "$PRINT_CONFIG"
 run_rm_file "$PRINT_CONFIG_LOCK"
 
-# 4. TCC: owo-print is a CLI/daemon with no .app bundle or TCC grants (tccutil n/a).
+# TCC: owo-print is a CLI/daemon with no .app bundle or TCC grants (tccutil n/a).
 if [ "$DRY_RUN" -eq 1 ]; then
   printf '[dry-run] Tier-2 Crypto-Shred complete (tccutil n/a for CLI/daemon).\n'
 else

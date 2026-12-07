@@ -323,73 +323,83 @@ fn rejects_unknown_flags_and_non_interactive_without_yes() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn refuses_path_traversal_and_symlinks_at_sensitive_targets() -> TestResult {
+fn assert_refused(
+    args: &[&str],
+    home: &Path,
+    config_dir: Option<&Path>,
+    expected_stderr: &str,
+) -> TestResult {
     let script = uninstall_script()?;
+    let mut cmd = Command::new("/bin/bash");
+    cmd.arg(&script)
+        .args(args)
+        .env("OWO_PRINT_HOME", home)
+        .stdin(Stdio::null());
+    match config_dir {
+        Some(dir) => {
+            cmd.env("OWO_CONFIG_DIR", dir);
+        }
+        None => {
+            cmd.env_remove("OWO_CONFIG_DIR");
+        }
+    }
+    let out = cmd.output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "expected failure for args={args:?} home={} config_dir={config_dir:?}",
+        home.display()
+    );
+    assert!(
+        stderr.contains(expected_stderr),
+        "expected stderr containing `{expected_stderr}`, got: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn refuses_path_traversal_multi_slash_and_symlinks_at_sensitive_targets() -> TestResult {
     let root = TestDir::new()?;
 
-    // 1. Path traversal in OWO_PRINT_HOME must fail closed.
-    let traversal = Command::new("/bin/bash")
-        .arg(&script)
-        .args(["--dry-run"])
-        .env("OWO_PRINT_HOME", "/tmp/../tmp")
-        .stdin(Stdio::null())
-        .output()?;
-    assert!(
-        !traversal.status.success(),
-        "OWO_PRINT_HOME with '..' must fail closed"
-    );
-    assert!(
-        String::from_utf8_lossy(&traversal.stderr).contains(".."),
-        "expected traversal error, got: {}",
-        String::from_utf8_lossy(&traversal.stderr)
-    );
+    // 1. Path traversal, root/multi-slash, and relative OWO_CONFIG_DIR fail closed.
+    assert_refused(&["--dry-run"], Path::new("/tmp/../tmp"), None, "..")?;
+    assert_refused(&["--dry-run"], Path::new("//"), None, "must not be /")?;
+    assert_refused(
+        &["--dry-run"],
+        root.path(),
+        Some(Path::new("///")),
+        "must not be /",
+    )?;
+    assert_refused(
+        &["--dry-run"],
+        root.path(),
+        Some(Path::new("relative/config")),
+        "absolute path",
+    )?;
 
-    // 2. Relative OWO_CONFIG_DIR must fail closed.
-    let rel_cfg = Command::new("/bin/bash")
-        .arg(&script)
-        .args(["--dry-run"])
-        .env("OWO_PRINT_HOME", root.path())
-        .env("OWO_CONFIG_DIR", "relative/config")
-        .stdin(Stdio::null())
-        .output()?;
-    assert!(
-        !rel_cfg.status.success(),
-        "relative OWO_CONFIG_DIR must fail closed"
-    );
-    assert!(
-        String::from_utf8_lossy(&rel_cfg.stderr).contains("absolute path"),
-        "expected absolute path error, got: {}",
-        String::from_utf8_lossy(&rel_cfg.stderr)
-    );
-
-    // 3. Symlink at ~/Library/Application Support/owo/print pointing outside must be refused.
+    // 2. Symlinked OWO_PRINT_HOME with trailing slashes must still fail closed.
     let outside = root.path().join("outside-victim");
     fs::create_dir_all(&outside)?;
     let victim_file = outside.join("precious.txt");
     fs::write(&victim_file, b"keep-me")?;
 
+    let sym_root = root.path().join("sym-home-link");
+    symlink(&outside, &sym_root)?;
+    let sym_root_slashes = PathBuf::from(format!("{}//", sym_root.display()));
+    assert_refused(
+        &["--purge-data", "--yes"],
+        &sym_root_slashes,
+        None,
+        "symlink",
+    )?;
+    assert!(victim_file.exists());
+
+    // 3. Symlink at ~/Library/Application Support/owo/print pointing outside must be refused.
     let home = root.path().join("symlink-home");
     let support_owo = home.join("Library").join("Application Support").join("owo");
     fs::create_dir_all(&support_owo)?;
     symlink(&outside, support_owo.join("print"))?;
-
-    let sym_run = Command::new("/bin/bash")
-        .arg(&script)
-        .args(["--purge-data", "--yes"])
-        .env("OWO_PRINT_HOME", &home)
-        .env_remove("OWO_CONFIG_DIR")
-        .stdin(Stdio::null())
-        .output()?;
-    assert!(
-        !sym_run.status.success(),
-        "symlink at Application Support/owo/print must fail closed"
-    );
-    assert!(
-        String::from_utf8_lossy(&sym_run.stderr).contains("symlink"),
-        "expected symlink error, got: {}",
-        String::from_utf8_lossy(&sym_run.stderr)
-    );
+    assert_refused(&["--purge-data", "--yes"], &home, None, "symlink")?;
     assert!(
         victim_file.exists(),
         "symlink target outside Application Support must remain untouched"
@@ -400,23 +410,7 @@ fn refuses_path_traversal_and_symlinks_at_sensitive_targets() -> TestResult {
     let cfg_dir = home2.join(".config").join("owo");
     fs::create_dir_all(&cfg_dir)?;
     symlink(&victim_file, cfg_dir.join("print.toml"))?;
-
-    let sym_cfg = Command::new("/bin/bash")
-        .arg(&script)
-        .args(["--purge-data", "--yes"])
-        .env("OWO_PRINT_HOME", &home2)
-        .env_remove("OWO_CONFIG_DIR")
-        .stdin(Stdio::null())
-        .output()?;
-    assert!(
-        !sym_cfg.status.success(),
-        "symlink at print.toml must fail closed"
-    );
-    assert!(
-        String::from_utf8_lossy(&sym_cfg.stderr).contains("symlink"),
-        "expected symlink error, got: {}",
-        String::from_utf8_lossy(&sym_cfg.stderr)
-    );
+    assert_refused(&["--purge-data", "--yes"], &home2, None, "symlink")?;
     assert!(
         victim_file.exists(),
         "symlink target of print.toml must remain untouched"
