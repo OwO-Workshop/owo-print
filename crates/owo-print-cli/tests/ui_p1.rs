@@ -483,3 +483,209 @@ fn addendum_c_corrupt_or_missing_snapshot_forces_manual_plate_check() -> TestRes
     assert_eq!(approved["status"], json!("approved"));
     Ok(())
 }
+
+#[test]
+fn job_controls_stage_cards_and_reach_backend_only_after_approval() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+
+    let pause =
+        ok_json(&service.call("owo_print_pause_print", json!({ "printer_id": "h2c-desk" })))?;
+    let resume = ok_json(&service.call(
+        "owo_print_resume_print",
+        json!({ "printer_id": "h2c-desk" }),
+    ))?;
+    let stop = ok_json(&service.call("owo_print_stop_print", json!({ "printer_id": "h2c-desk" })))?;
+    let denied_stop =
+        ok_json(&service.call("owo_print_stop_print", json!({ "printer_id": "h2c-desk" })))?;
+
+    assert_eq!(pause["danger"], json!(false));
+    assert_eq!(resume["danger"], json!(false));
+    assert_eq!(stop["danger"], json!(true));
+    assert_eq!(denied_stop["danger"], json!(true));
+    assert_eq!(
+        sim.mutations(),
+        0,
+        "staging job controls must never touch the backend"
+    );
+
+    let denied_id = denied_stop["approval_id"]
+        .as_str()
+        .ok_or("missing denied stop approval_id")?;
+    let denied_card = service.resolve_approval(denied_id, ApprovalDecision::Deny, false)?;
+    assert_eq!(denied_card["status"], json!("denied"));
+    assert_eq!(
+        sim.mutations(),
+        0,
+        "denying a stop card must not touch the backend"
+    );
+
+    for card in [&pause, &resume, &stop] {
+        let id = card["approval_id"]
+            .as_str()
+            .ok_or("missing job control approval_id")?;
+        let approved = service.resolve_approval(id, ApprovalDecision::Approve, false)?;
+        assert_eq!(approved["status"], json!("approved"));
+    }
+
+    let cmds = sim
+        .commands
+        .lock()
+        .map_err(|_| "sim.commands lock poisoned")?
+        .clone();
+    assert_eq!(
+        cmds,
+        vec![
+            PrinterCommand::Pause,
+            PrinterCommand::Resume,
+            PrinterCommand::Stop,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn list_slices_returns_valid_local_slices_without_paths_or_symlinks() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+
+    // Missing slices dir returns an empty list rather than an error.
+    let empty = ok_json(&service.call("owo_print_list_slices", json!({})))?;
+    assert_eq!(empty["slices"], json!([]));
+
+    owo_print_cli::secure_fs::ensure_private_dir(&service.slices_dir)?;
+    let archive = sliced_archive(220)?;
+    fs::write(service.slices_dir.join("benchy.gcode.3mf"), &archive)?;
+    fs::write(service.slices_dir.join("voron.gcode"), b"G28\n")?;
+    fs::write(service.slices_dir.join(".hidden.gcode.3mf"), &archive)?;
+    fs::write(service.slices_dir.join("notes.txt"), b"ignore me")?;
+    fs::create_dir(service.slices_dir.join("nested.gcode.3mf"))?;
+    let outside = dir.path().join("outside.gcode.3mf");
+    fs::write(&outside, &archive)?;
+    symlink(&outside, service.slices_dir.join("symlinked.gcode.3mf"))?;
+
+    let listed = ok_json(&service.call("owo_print_list_slices", json!({})))?;
+    let items = listed["slices"]
+        .as_array()
+        .ok_or("slices must be an array")?;
+    let names: Vec<&str> = items.iter().filter_map(|v| v["name"].as_str()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"benchy.gcode.3mf"));
+    assert!(names.contains(&"voron.gcode"));
+    for item in items {
+        assert!(item["size_bytes"].as_u64().is_some_and(|n| n > 0));
+        assert!(
+            item["modified_at"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z'))
+        );
+        assert!(item.get("path").is_none(), "must not expose local path");
+    }
+    assert!(
+        !listed
+            .to_string()
+            .contains(dir.path().to_string_lossy().as_ref()),
+        "response must never leak local filesystem paths"
+    );
+    Ok(())
+}
+
+#[test]
+fn ui_staged_print_from_slices_dir_previews_and_stages_by_bare_name() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+    owo_print_cli::secure_fs::ensure_private_dir(&service.slices_dir)?;
+
+    let archive = sliced_archive(220)?;
+    fs::write(service.slices_dir.join("benchy.gcode.3mf"), &archive)?;
+    let outside = dir.path().join("outside.gcode.3mf");
+    fs::write(&outside, &archive)?;
+    symlink(&outside, service.slices_dir.join("escape.gcode.3mf"))?;
+
+    // Preview by bare slice_name succeeds without needing an absolute path.
+    let preview = ok_json(&service.call(
+        "owo_print_get_plate_preview",
+        json!({ "slice_name": "benchy.gcode.3mf", "printer_id": "h2c-desk" }),
+    ))?;
+    assert_eq!(preview["file"], json!("benchy.gcode.3mf"));
+    assert_eq!(preview["plate"]["index"], json!(1));
+
+    // Traversal, symlinked slice, and missing slice are refused.
+    for bad in [
+        "../outside.gcode.3mf",
+        "escape.gcode.3mf",
+        "missing.gcode.3mf",
+    ] {
+        assert!(
+            service
+                .call(
+                    "owo_print_get_plate_preview",
+                    json!({ "slice_name": bad, "printer_id": "h2c-desk" }),
+                )
+                .is_error,
+            "preview must reject {bad}"
+        );
+        assert!(
+            service
+                .call(
+                    "owo_print_upload_and_start_print",
+                    json!({ "printer_id": "h2c-desk", "slice_name": bad }),
+                )
+                .is_error,
+            "upload_and_start must reject {bad}"
+        );
+    }
+
+    // Passing both file_path and slice_name (or neither) is refused.
+    assert!(
+        service
+            .call(
+                "owo_print_upload_and_start_print",
+                json!({ "printer_id": "h2c-desk" }),
+            )
+            .is_error
+    );
+    assert!(
+        service
+            .call(
+                "owo_print_upload_and_start_print",
+                json!({
+                    "printer_id": "h2c-desk",
+                    "file_path": outside,
+                    "slice_name": "benchy.gcode.3mf",
+                }),
+            )
+            .is_error
+    );
+
+    // Stage upload & start by bare slice_name.
+    let staged = ok_json(&service.call(
+        "owo_print_upload_and_start_print",
+        json!({ "printer_id": "h2c-desk", "slice_name": "benchy.gcode.3mf" }),
+    ))?;
+    assert_eq!(staged["status"], json!("prompt_user_required"));
+    assert_eq!(sim.mutations(), 0);
+
+    // Approve card -> uploads and starts on backend.
+    let id = staged["approval_id"]
+        .as_str()
+        .ok_or("missing staged upload approval_id")?;
+    let approved = service.resolve_approval(id, ApprovalDecision::Approve, false)?;
+    assert_eq!(approved["status"], json!("approved"));
+    assert_eq!(sim.uploads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let cmds = sim
+        .commands
+        .lock()
+        .map_err(|_| "sim.commands lock poisoned")?
+        .clone();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        PrinterCommand::StartProjectFile(req) if req.file == "benchy.gcode.3mf"
+    ));
+    Ok(())
+}
