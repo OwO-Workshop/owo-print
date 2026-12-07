@@ -3,12 +3,16 @@
 //! Pure helpers for the P1 `owo ui print` Service RPC tools: JPEG validation, base64 encoding,
 //! IPv4 redaction, 6-state status pill mapping, `.3mf` plate preview, and card redaction.
 
+use std::collections::BTreeSet;
+
+use owo_print_bambu::validate_jpeg_frame;
 use owo_print_core::{GcodeState, HmsSeverity, PrinterTelemetry};
 use owo_print_slicer::{SlicedArchiveManifest, SlicedPlateManifest};
 use serde_json::{Value, json};
 
-/// Largest JPEG camera frame served over Service RPC (2 MiB).
-pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Largest raw JPEG returned inline over Service RPC (`control.sock` caps NDJSON frames at
+/// 1 MiB; 700 KiB raw expands to ~933 KiB base64, leaving ample headroom for JSON framing).
+pub const MAX_RPC_JPEG_BYTES: usize = 700 * 1024;
 
 /// Largest PNG plate thumbnail inlined as a `data:` URL (512 KiB).
 pub const MAX_THUMBNAIL_BYTES: usize = 512 * 1024;
@@ -24,15 +28,7 @@ pub fn validate_jpeg_bounded(bytes: &[u8], max_bytes: usize) -> Result<(), Strin
             bytes.len()
         ));
     }
-    if bytes.len() < 4 || !bytes.starts_with(&[0xFF, 0xD8]) || !bytes.ends_with(&[0xFF, 0xD9]) {
-        return Err("camera frame is not a complete JPEG".to_owned());
-    }
-    Ok(())
-}
-
-/// Accepts complete JPEG frames (`FF D8 .. FF D9`) within [`MAX_FRAME_BYTES`].
-pub fn validate_jpeg(bytes: &[u8]) -> Result<(), String> {
-    validate_jpeg_bounded(bytes, MAX_FRAME_BYTES)
+    validate_jpeg_frame(bytes).map_err(|err| err.to_string())
 }
 
 /// Standard padded base64 encoder (RFC 4648) using std only.
@@ -104,19 +100,25 @@ pub fn status_pill(telemetry: Option<&PrinterTelemetry>) -> &'static str {
 
 /// Builds the `.3mf` plate preview payload: inline PNG thumbnail (`<= 512 KiB`), summary, and
 /// filament/nozzle compatibility warnings against live AMS/Vortek telemetry.
-#[must_use]
+///
+/// Errors when an explicit `plate_index` is requested that does not exist in `manifest`.
 pub fn plate_preview(
     file: &str,
     sha256: Option<&str>,
     plate_index: Option<u32>,
     manifest: &SlicedArchiveManifest,
     telemetry: Option<&PrinterTelemetry>,
-) -> Value {
-    let plate = manifest
-        .plates
-        .iter()
-        .find(|p| Some(p.index) == plate_index)
-        .or_else(|| manifest.plates.first());
+) -> Result<Value, String> {
+    let plate = match plate_index {
+        Some(idx) => Some(
+            manifest
+                .plates
+                .iter()
+                .find(|p| p.index == idx)
+                .ok_or_else(|| format!("plate {idx} not found in the archive"))?,
+        ),
+        None => manifest.plates.first(),
+    };
     let mut warnings = Vec::new();
     let thumbnail = plate.and_then(|p| p.thumbnail.as_ref()).and_then(|t| {
         if t.png_bytes.len() > MAX_THUMBNAIL_BYTES {
@@ -149,7 +151,7 @@ pub fn plate_preview(
         })
     });
     let sha256_prefix = sha256.map(|s| s.get(..12).unwrap_or(s));
-    json!({
+    Ok(json!({
         "file": file,
         "sha256_prefix": sha256_prefix,
         "bed_type": manifest.project_settings.as_ref().and_then(|s| s.curr_bed_type.clone()),
@@ -157,7 +159,7 @@ pub fn plate_preview(
         "plate": plate_view,
         "thumbnail": thumbnail,
         "warnings": warnings,
-    })
+    }))
 }
 
 /// Strips `printer.lan_ip` and `camera.snapshot.path` from a card view before it reaches
@@ -188,11 +190,15 @@ fn mismatches(plate: &SlicedPlateManifest, telemetry: Option<&PrinterTelemetry>)
         .filter_map(|tray| tray.material.as_deref())
         .map(str::to_ascii_uppercase)
         .collect();
+    let mut seen_missing = BTreeSet::new();
     let mut warnings: Vec<String> = plate
         .filaments
         .iter()
         .filter_map(|f| f.filament_type.as_deref())
-        .filter(|kind| !loaded.contains(&kind.to_ascii_uppercase()))
+        .filter(|kind| {
+            let upper = kind.to_ascii_uppercase();
+            !loaded.contains(&upper) && seen_missing.insert(upper)
+        })
         .map(|kind| format!("plate needs {kind} but no loaded AMS tray holds it"))
         .collect();
     let mounted: Vec<f64> = t

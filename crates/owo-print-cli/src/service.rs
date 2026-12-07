@@ -48,7 +48,8 @@ use crate::ipc::{
 use crate::paths::Paths;
 use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
 use crate::ui_tools::{
-    base64, plate_preview, redact_card_for_ui, scrub_ipv4, status_pill, validate_jpeg_bounded,
+    MAX_RPC_JPEG_BYTES, base64, plate_preview, redact_card_for_ui, scrub_ipv4, status_pill,
+    validate_jpeg_bounded,
 };
 
 /// Returned by live tools for a printer with no registered backend.
@@ -698,7 +699,8 @@ impl PrintService {
                         frame.format
                     ));
                 }
-                validate_jpeg_bounded(&frame.bytes, self.max_snapshot_bytes)?;
+                let rpc_cap = self.max_snapshot_bytes.min(MAX_RPC_JPEG_BYTES);
+                validate_jpeg_bounded(&frame.bytes, rpc_cap)?;
                 let sha256_hex = hex(&Sha256::digest(&frame.bytes));
                 let captured_at_unix_ms = system_unix_ms();
                 Ok(json!({
@@ -727,6 +729,8 @@ impl PrintService {
                 let bytes = self
                     .read_staged_snapshot_jpeg(snap)
                     .map_err(|err| scrub_ipv4(&err))?;
+                let rpc_cap = self.max_snapshot_bytes.min(MAX_RPC_JPEG_BYTES);
+                validate_jpeg_bounded(&bytes, rpc_cap)?;
                 Ok(json!({
                     "approval_id": record.id,
                     "printer_id": record.action.printer_id,
@@ -775,13 +779,13 @@ impl PrintService {
                 let telemetry = self
                     .latest_telemetry(&record.action.printer_id)
                     .or(record.action.current_telemetry);
-                Ok(plate_preview(
+                plate_preview(
                     &upload.target.remote_filename,
                     Some(&upload.sha256_hex),
                     plate_index,
                     &manifest,
                     telemetry.as_ref(),
-                ))
+                )
             }
             (None, Some(raw_path)) => {
                 let path = self.input_file("path", raw_path)?;
@@ -798,13 +802,13 @@ impl PrintService {
                     }
                     None => None,
                 };
-                Ok(plate_preview(
+                plate_preview(
                     &file_name,
                     None,
                     args.plate_index,
                     &manifest,
                     telemetry.as_ref(),
-                ))
+                )
             }
         }
     }
@@ -1109,8 +1113,9 @@ impl PrintService {
                             eprintln!("owo-printd: could not remove refused upload copy: {rm}");
                         }
                         return Err(format!(
-                            "camera unavailable ({err}) and [safety].require_live_bed_frame is \
-                             true; nothing was staged"
+                            "camera unavailable ({}) and [safety].require_live_bed_frame is \
+                             true; nothing was staged",
+                            scrub_ipv4(&err)
                         ));
                     }
                     action.camera_error = Some(scrub_ipv4(&err));

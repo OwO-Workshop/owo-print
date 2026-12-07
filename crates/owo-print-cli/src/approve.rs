@@ -87,7 +87,7 @@ impl PrintService {
             let pending_record = self.approvals.get(&id).map_err(|err| err.to_string())?;
             if let Some(ref record) = pending_record
                 && record.status == ApprovalStatus::Pending
-                && record.action.camera_required
+                && (record.action.camera_required || needs_live_bed_frame(&record.action))
                 && !manual_plate_checked
                 && let Some(snap) = &record.action.camera_snapshot
                 && !self.snapshot_is_valid_jpeg(snap)
@@ -133,7 +133,7 @@ impl PrintService {
         let snapshot = RefCell::new(None);
         let revalidate = |record: &ApprovalRecord| {
             *snapshot.borrow_mut() = self
-                .revalidate(record)
+                .revalidate(record, manual_plate_checked)
                 .map_err(PrintError::SafetyRejected)?;
             Ok(())
         };
@@ -252,7 +252,11 @@ impl PrintService {
     /// [`MAX_TELEMETRY_AGE`], a heater target, nozzle index, G-code payload, light node or AMS
     /// mapping is out of bounds, the card's upload and start don't pair, or the frozen copy
     /// changed.
-    fn revalidate(&self, record: &ApprovalRecord) -> Result<Option<fs::File>, String> {
+    fn revalidate(
+        &self,
+        record: &ApprovalRecord,
+        manual_plate_checked: bool,
+    ) -> Result<Option<fs::File>, String> {
         let action = &record.action;
         let profile = self.printer(action.printer_id.as_str())?;
         if needs_fresh_telemetry(action) {
@@ -380,17 +384,27 @@ impl PrintService {
                 | PrinterCommand::SetSpeedProfile(_) => {}
             }
         }
-        // Read from the commands, not the stored flag, so a tampered card can't skip it.
+        // Read from the commands, not only the stored flag, so a tampered card or TOCTOU
+        // snapshot deletion/corruption cannot bypass the bed-frame check under the lock.
+        let camera_needed = action.camera_required || needs_live_bed_frame(action);
+        let snapshot_missing_or_invalid = action
+            .camera_snapshot
+            .as_ref()
+            .is_none_or(|snap| !self.snapshot_is_valid_jpeg(snap));
         if self.fleet.safety.require_live_bed_frame
             && needs_live_bed_frame(action)
-            && action
-                .camera_snapshot
-                .as_ref()
-                .is_none_or(|snap| !self.snapshot_is_valid_jpeg(snap))
+            && snapshot_missing_or_invalid
         {
             return Err(
                 "no valid live bed frame and [safety].require_live_bed_frame is true; \
                         a manual plate check cannot stand in"
+                    .to_owned(),
+            );
+        }
+        if camera_needed && !manual_plate_checked && snapshot_missing_or_invalid {
+            return Err(
+                "staged bed snapshot is missing or unreadable; physically inspect the build \
+                 plate and confirm with manual_plate_checked: true"
                     .to_owned(),
             );
         }
@@ -524,7 +538,7 @@ impl PrintService {
         }
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(&snap.path)
             .map_err(|err| format!("staged bed snapshot unreadable: {err}"))?;
         let meta = file

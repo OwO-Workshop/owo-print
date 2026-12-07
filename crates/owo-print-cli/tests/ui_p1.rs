@@ -5,19 +5,26 @@
 mod common;
 
 use std::fs;
-use std::io;
+use std::io::{self, Cursor, Write};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use common::{BoxResult, SimBackend, TestDir, TestResult, fleet, h2c_telemetry, sliced_archive};
+use owo_print_cli::ipc::{RpcClient, UnixIpcListener, serve_rpc_connection};
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::PrintService;
 use owo_print_cli::ui_cmd::{self, INSTALL_HINT};
-use owo_print_cli::ui_tools::{base64, scrub_ipv4, status_pill, validate_jpeg};
+use owo_print_cli::ui_tools::{
+    MAX_RPC_JPEG_BYTES, base64, scrub_ipv4, status_pill, validate_jpeg_bounded,
+};
 use owo_print_core::{
     ApprovalDecision, ApprovalId, GcodeState, HmsAlert, HmsSeverity, PrinterBackendKind,
     PrinterCommand, PrinterId, StagedAction,
 };
 use serde_json::{Value, json};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 fn ok_json(result: &owo_print_cli::ipc::ToolCallResult) -> BoxResult<Value> {
     if result.is_error {
@@ -153,8 +160,30 @@ fn get_camera_frame_scrubs_ipv4_from_errors_and_serves_staged_snapshot() -> Test
         scrub_ipv4("connect 192.168.1.50:322 failed (alt 10.0.0.20)"),
         "connect <printer>:322 failed (alt <printer>)"
     );
-    assert!(validate_jpeg(&[0xFF, 0xD8, 0x00, 0xFF, 0xD9]).is_ok());
-    assert!(validate_jpeg(&[0x00, 0x01, 0x02, 0x03]).is_err());
+    assert!(validate_jpeg_bounded(&[0xFF, 0xD8, 0x00, 0xFF, 0xD9], MAX_RPC_JPEG_BYTES).is_ok());
+    assert!(validate_jpeg_bounded(&[0x00, 0x01, 0x02, 0x03], MAX_RPC_JPEG_BYTES).is_err());
+
+    // Oversized JPEG (> MAX_RPC_JPEG_BYTES) returns a clean tool error instead of breaking IPC.
+    let mut big_jpeg = vec![0x00u8; MAX_RPC_JPEG_BYTES + 16];
+    big_jpeg[0] = 0xFF;
+    big_jpeg[1] = 0xD8;
+    let n = big_jpeg.len();
+    big_jpeg[n - 2] = 0xFF;
+    big_jpeg[n - 1] = 0xD9;
+    let big_paths = Paths::rooted_at(dir.path());
+    let mut big_service = PrintService::new(fleet()?, &big_paths);
+    let big_sim = Arc::new(SimBackend::new(Some(h2c_telemetry()), big_jpeg));
+    big_service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, big_sim as _);
+    let big_res = big_service.call(
+        "owo_print_get_camera_frame",
+        json!({ "printer_id": "h2c-desk" }),
+    );
+    assert!(
+        big_res.is_error,
+        "oversized RPC JPEG must return tool error"
+    );
 
     let file = dir.path().join("part.gcode.3mf");
     fs::write(&file, sliced_archive(220)?)?;
@@ -205,6 +234,94 @@ fn get_plate_preview_returns_metadata_warnings_and_enforces_upload_dir() -> Test
         json!({ "path": file, "printer_id": "h2c-desk" }),
     ))?;
     assert_eq!(direct["plate"]["index"], json!(1));
+
+    // Explicit missing plate_index must error rather than silently returning plate 1.
+    let missing_plate = service.call(
+        "owo_print_get_plate_preview",
+        json!({ "path": file, "plate_index": 99 }),
+    );
+    assert!(missing_plate.is_error, "missing plate_index must error");
+
+    // Archive with an unloaded filament (ASA) + 0.8 mm nozzle triggers deduplicated warnings.
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("Metadata/slice_info.config", opts)?;
+        zip.write_all(
+            br##"<config><plate>
+                <metadata key="index" value="1"/>
+                <metadata key="nozzle_diameters" value="0.8"/>
+                <filament id="1" type="ASA" color="#112233" used_g="12.5" used_m="4.1"/>
+                <filament id="2" type="ASA" color="#445566" used_g="5.0" used_m="1.6"/>
+            </plate></config>"##,
+        )?;
+        zip.start_file("Metadata/plate_1.gcode", opts)?;
+        zip.write_all(b"M104 S240\nM140 S90\n")?;
+        zip.finish()?;
+    }
+    let mismatch_file = dir.path().join("asa.gcode.3mf");
+    fs::write(&mismatch_file, buf.into_inner())?;
+    let mismatch = ok_json(&service.call(
+        "owo_print_get_plate_preview",
+        json!({ "path": mismatch_file, "printer_id": "h2c-desk" }),
+    ))?;
+    let warnings: Vec<&str> = mismatch["warnings"]
+        .as_array()
+        .ok_or("warnings not array")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        warnings.iter().filter(|w| w.contains("ASA")).count(),
+        1,
+        "missing material warning must be deduplicated: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("0.8 mm nozzle")),
+        "missing nozzle warning expected: {warnings:?}"
+    );
+
+    // Tampering with upload.local_path on disk to escape upload_dir must be refused.
+    let card_file = Paths::rooted_at(dir.path())
+        .approvals_dir()
+        .join(format!("{id}.json"));
+    let mut card_json: Value = serde_json::from_str(&fs::read_to_string(&card_file)?)?;
+    card_json["action"]["upload"]["local_path"] = json!(file);
+    fs::write(&card_file, serde_json::to_vec(&card_json)?)?;
+    let tampered = service.call("owo_print_get_plate_preview", json!({ "approval_id": id }));
+    assert!(tampered.is_error, "out-of-upload_dir card must be refused");
+    Ok(())
+}
+
+#[test]
+fn get_camera_frame_round_trips_over_real_af_unix_ipc() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, _sim) = service_with_sim(&dir)?;
+    let sock = dir.path().join("control.sock");
+    let listener = UnixIpcListener::bind(&sock)?;
+    let service = Arc::new(service);
+    let server_svc = Arc::clone(&service);
+    let handle = thread::spawn(move || {
+        if let Ok((stream, peer)) = listener.accept_verified() {
+            let _ = serve_rpc_connection(stream, &peer, server_svc.as_ref());
+        }
+    });
+
+    let mut client = RpcClient::connect(&sock, Duration::from_secs(5))?;
+    let res = client.call_tool(
+        "owo_print_get_camera_frame",
+        json!({ "printer_id": "h2c-desk" }),
+    )?;
+    let body = ok_json(&res)?;
+    assert_eq!(body["content_type"], json!("image/jpeg"));
+    assert!(
+        body["data_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,"))
+    );
+    drop(client);
+    handle.join().map_err(|_| "server thread panicked")?;
     Ok(())
 }
 
