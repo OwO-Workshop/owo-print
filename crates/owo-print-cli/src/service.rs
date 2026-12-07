@@ -10,7 +10,7 @@
 //! File arguments are confined: inputs must be regular non-symlink files inside the home
 //! root, slice outputs land only in the private `slices/` dir and never overwrite.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -48,8 +48,8 @@ use crate::ipc::{
 use crate::paths::Paths;
 use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
 use crate::ui_tools::{
-    MAX_RPC_JPEG_BYTES, base64, plate_preview, redact_card_for_ui, scrub_ipv4, status_pill,
-    validate_jpeg_bounded,
+    MAX_RPC_JPEG_BYTES, ThermalSample, alert_banners, base64, plate_preview, push_thermal_sample,
+    redact_card_for_ui, remaining_ttl_secs, scrub_ipv4, status_pill, validate_jpeg_bounded,
 };
 
 /// Returned by live tools for a printer with no registered backend.
@@ -119,6 +119,8 @@ pub struct PrintService {
     pub backends: BTreeMap<PrinterId, Arc<dyn PrinterBackend>>,
     /// Last live call per printer; read by [`Self::disconnect_idle`].
     last_used: Mutex<BTreeMap<PrinterId, Instant>>,
+    /// Bounded thermal history ring buffer per configured printer, exposed by `owo_print_get_status`.
+    thermal_history: Mutex<BTreeMap<PrinterId, VecDeque<ThermalSample>>>,
     /// Where physical tools stage their cards; the only effect a physical tool has.
     pub approvals: Arc<dyn ApprovalQueue>,
     /// Local slicer CLI; `None` disables `slice_model`.
@@ -170,6 +172,7 @@ impl PrintService {
             config_error: None,
             backends: BTreeMap::new(),
             last_used: Mutex::new(BTreeMap::new()),
+            thermal_history: Mutex::new(BTreeMap::new()),
             slicer: None,
             gcode_filter: GcodeFilter::strict(),
             home: paths.home.clone(),
@@ -265,9 +268,19 @@ impl PrintService {
                 let profile = self.printer(&parse::<PrinterArgs>(arguments)?.printer_id)?;
                 let telemetry = self.telemetry(profile)?;
                 self.observe_plate(&profile.id, &telemetry);
+                let history = self.record_thermal_sample(&profile.id, &telemetry);
                 let mut status = to_json(&telemetry)?;
+                if let Some(alerts) = status.get_mut("hms_alerts").and_then(Value::as_array_mut) {
+                    for alert in alerts {
+                        if let Some(msg) = alert.get("message").and_then(Value::as_str) {
+                            alert["message"] = json!(scrub_ipv4(msg));
+                        }
+                    }
+                }
                 status["telemetry_age_ms"] = json!(telemetry_age_ms(Some(&telemetry)));
                 status["status_pill"] = json!(status_pill(Some(&telemetry)));
+                status["alert_banners"] = json!(alert_banners(&telemetry));
+                status["thermal_history"] = json!(history);
                 Ok(status)
             }
             "owo_print_get_ams_vortek" => {
@@ -414,6 +427,22 @@ impl PrintService {
         self.starts_in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Appends a bounded thermal sample for `id` and returns the current sparkline buffer.
+    pub(crate) fn record_thermal_sample(
+        &self,
+        id: &PrinterId,
+        telemetry: &PrinterTelemetry,
+    ) -> Vec<ThermalSample> {
+        let sample = ThermalSample::from_telemetry(telemetry, system_unix_ms());
+        let mut map = self
+            .thermal_history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ring = map.entry(id.clone()).or_default();
+        push_thermal_sample(ring, sample);
+        ring.iter().cloned().collect()
     }
 
     /// Connects the printer if needed and returns its telemetry, waiting for the first report.
@@ -774,6 +803,8 @@ impl PrintService {
             "outcome": record.outcome.as_deref().map(scrub_ipv4),
             "staged_at": utc_rfc3339(record.staged_at_unix_ms),
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
+            "expires_at_secs": record.expires_at_unix_ms / 1000,
+            "remaining_secs": remaining_ttl_secs(&record, system_unix_ms()),
             "can_agent_self_approve": false,
         }))
     }
@@ -1249,6 +1280,7 @@ impl PrintService {
             "camera_status": record.action.camera_status(),
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
             "expires_at_secs": record.expires_at_unix_ms / 1000,
+            "remaining_secs": remaining_ttl_secs(&record, system_unix_ms()),
         }))
     }
 }

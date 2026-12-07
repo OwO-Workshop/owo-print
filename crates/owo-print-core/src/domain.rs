@@ -529,6 +529,12 @@ pub struct PrinterTelemetry {
     pub aux_fan_percent: Option<u8>,
     pub chamber_fan_percent: Option<u8>,
     pub hms_alerts: Vec<HmsAlert>,
+    /// True when the printer reports a filament runout condition (direct flag or HMS alert).
+    #[serde(default)]
+    pub filament_runout: bool,
+    /// True when AI vision reports a spaghetti defect (direct flag or HMS alert).
+    #[serde(default)]
+    pub spaghetti_detected: bool,
     pub wifi_signal_dbm: Option<i32>,
     pub sequence_id: Option<String>,
     /// Monotonic time the last report was merged; `None` until a backend stamps it. Not
@@ -566,6 +572,59 @@ impl PrinterTelemetry {
             Some(now.saturating_sub(Duration::from_millis(self.received_at_unix_ms?)))
         })
     }
+
+    /// True when either the direct `filament_runout` flag or an active HMS alert signals runout.
+    #[must_use]
+    pub fn has_filament_runout(&self) -> bool {
+        self.filament_runout || hms_indicates_filament_runout(&self.hms_alerts)
+    }
+
+    /// True when either the direct `spaghetti_detected` flag or an active HMS alert signals spaghetti.
+    #[must_use]
+    pub fn has_spaghetti_detected(&self) -> bool {
+        self.spaghetti_detected || hms_indicates_spaghetti(&self.hms_alerts)
+    }
+}
+
+/// True when any HMS alert matches a Bambu filament-runout code (`0700/07FF/12FF-8006`,
+/// `0700-2000-0002-0001/0004`) or message text (`runout`, `ran out`, `out of filament`).
+#[must_use]
+pub fn hms_indicates_filament_runout(alerts: &[HmsAlert]) -> bool {
+    alerts.iter().any(is_filament_runout_hms)
+}
+
+/// True when a single HMS alert represents a filament-runout condition.
+#[must_use]
+pub fn is_filament_runout_hms(alert: &HmsAlert) -> bool {
+    let module = (alert.attr >> 16) & 0xFFFF;
+    let err = alert.attr & 0xFFFF;
+    let known_code = (matches!(module, 0x0700 | 0x07FF | 0x12FF) && err == 0x8006)
+        || (alert.attr == 0x0700_2000 && matches!(alert.code, 0x0002_0001 | 0x0002_0004));
+    if known_code {
+        return true;
+    }
+    alert.message.as_deref().is_some_and(|msg| {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("runout") || lower.contains("ran out") || lower.contains("out of filament")
+    })
+}
+
+/// True when any HMS alert matches Bambu's XCam spaghetti detector (`0C00-0300`) or message text.
+#[must_use]
+pub fn hms_indicates_spaghetti(alerts: &[HmsAlert]) -> bool {
+    alerts.iter().any(is_spaghetti_hms)
+}
+
+/// True when a single HMS alert represents an AI spaghetti-detection condition.
+#[must_use]
+pub fn is_spaghetti_hms(alert: &HmsAlert) -> bool {
+    if alert.attr == 0x0C00_0300 {
+        return true;
+    }
+    alert
+        .message
+        .as_deref()
+        .is_some_and(|msg| msg.to_ascii_lowercase().contains("spaghetti"))
 }
 
 /// Explicit `(ams_id, slot_id)` tuple used by Bambu's `ams_mapping2` payload.

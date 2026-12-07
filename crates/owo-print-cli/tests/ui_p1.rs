@@ -689,3 +689,176 @@ fn ui_staged_print_from_slices_dir_previews_and_stages_by_bare_name() -> TestRes
     ));
     Ok(())
 }
+
+#[test]
+fn get_status_tracks_bounded_thermal_history_and_alert_banners() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+
+    // Push 130 distinct thermal snapshots and verify the ring buffer caps at 120 (evicting oldest).
+    for i in 0u32..130 {
+        let mut t = h2c_telemetry();
+        t.received_at_unix_ms = Some(1_700_000_000_000 + u64::from(i) * 1000);
+        t.nozzles[0].temp_c = 100.0 + i as f32;
+        t.bed_temp_c = Some(50.0 + (i as f32) * 0.1);
+        t.chamber_temp_c = Some(30.0);
+        sim.telemetry.send_replace(Some(t));
+        let _ =
+            ok_json(&service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" })))?;
+    }
+
+    // Identical consecutive sample is deduplicated.
+    let status =
+        ok_json(&service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" })))?;
+    let history = status["thermal_history"]
+        .as_array()
+        .ok_or("missing thermal_history array")?;
+    assert_eq!(
+        history.len(),
+        owo_print_cli::ui_tools::MAX_THERMAL_HISTORY_SAMPLES
+    );
+    assert_eq!(history[0]["nozzle_c"], json!(110.0));
+    assert_eq!(history[history.len() - 1]["nozzle_c"], json!(229.0));
+    assert_eq!(status["alert_banners"], json!([]));
+
+    // Runout + spaghetti flags and HMS alerts produce IPv4-scrubbed banners and alert status pill.
+    let mut alerted = h2c_telemetry();
+    alerted.received_at_unix_ms = Some(1_700_000_200_000);
+    alerted.filament_runout = true;
+    alerted.spaghetti_detected = true;
+    alerted.hms_alerts.push(HmsAlert {
+        attr: 0x0C00_0300,
+        code: 0x0003_0008,
+        severity: HmsSeverity::Serious,
+        message: Some("Spaghetti detected on 192.168.1.50 camera".to_owned()),
+    });
+    sim.telemetry.send_replace(Some(alerted));
+
+    let alerted_status =
+        ok_json(&service.call("owo_print_get_status", json!({ "printer_id": "h2c-desk" })))?;
+    assert_eq!(alerted_status["status_pill"], json!("alert"));
+    assert_eq!(alerted_status["filament_runout"], json!(true));
+    assert_eq!(alerted_status["spaghetti_detected"], json!(true));
+    let banners = alerted_status["alert_banners"]
+        .as_array()
+        .ok_or("missing alert_banners")?;
+    assert_eq!(banners.len(), 2);
+    assert!(
+        banners
+            .iter()
+            .any(|b| b["kind"] == json!("spaghetti_detected") && b["severity"] == json!("critical"))
+    );
+    assert!(
+        banners
+            .iter()
+            .any(|b| b["kind"] == json!("filament_runout") && b["severity"] == json!("warning"))
+    );
+    assert!(
+        !alerted_status["alert_banners"]
+            .to_string()
+            .contains("192.168.1.50"),
+        "alert banners must scrub IPv4 literals"
+    );
+    Ok(())
+}
+
+#[test]
+fn approval_cards_include_ams_mapping_diff_and_ttl_remaining_secs() -> TestResult {
+    let dir = TestDir::new()?;
+    let (service, sim) = service_with_sim(&dir)?;
+
+    let mut loaded = h2c_telemetry();
+    loaded.ams_units.push(owo_print_core::AmsUnit {
+        id: 0,
+        humidity_level: Some(2),
+        temp_c: Some(25.0),
+        trays: vec![owo_print_core::FilamentTray {
+            id: 0,
+            material: Some("PLA".to_owned()),
+            color_rgba: Some("FFFFFFFF".to_owned()),
+            remain_percent: Some(80),
+            nozzle_temp_min_c: Some(190),
+            nozzle_temp_max_c: Some(230),
+            bed_temp_c: Some(55),
+            tag_uid: None,
+        }],
+    });
+    sim.telemetry.send_replace(Some(loaded));
+
+    // Build a 2-filament .gcode.3mf: filament 1 = PLA (matches ams0:0), filament 2 = PETG
+    // (mismatches ams0:0 which holds PLA).
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("Metadata/slice_info.config", opts)?;
+        zip.write_all(
+            br##"<config><plate>
+                <metadata key="index" value="1"/>
+                <filament id="1" type="PLA" color="#FFFFFF" used_g="10.0" used_m="3.2"/>
+                <filament id="2" type="PETG" color="#112233" used_g="4.0" used_m="1.3"/>
+            </plate></config>"##,
+        )?;
+        zip.start_file("Metadata/plate_1.gcode", opts)?;
+        zip.write_all(b"M104 S220\nM140 S60\n")?;
+        zip.finish()?;
+    }
+    let file = dir.path().join("dual.gcode.3mf");
+    fs::write(&file, buf.into_inner())?;
+
+    let staged = ok_json(&service.call(
+        "owo_print_upload_and_start_print",
+        json!({
+            "printer_id": "h2c-desk",
+            "file_path": file,
+            "ams_mapping": [
+                { "ams_id": 0, "slot_id": 0 },
+                { "ams_id": 0, "slot_id": 0 }
+            ]
+        }),
+    ))?;
+    let id = staged["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?;
+    assert!(
+        staged["remaining_secs"].as_u64().is_some_and(|s| s > 0),
+        "staged response must include positive remaining_secs"
+    );
+
+    // Delete the staged upload copy on disk to prove card listing uses the cached plate summary
+    // rather than re-running inspect_3mf.
+    for entry in fs::read_dir(Paths::rooted_at(dir.path()).upload_dir())? {
+        let _ = fs::remove_file(entry?.path());
+    }
+
+    let list = ok_json(&service.call("owo_print_list_approvals", json!({})))?;
+    let card = list["approvals"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|c| c["approval_id"] == json!(id)))
+        .ok_or("staged card not found in list")?;
+    assert_eq!(card["has_ams_mismatch"], json!(true));
+    let diff = card["ams_mapping_diff"]
+        .as_array()
+        .ok_or("missing ams_mapping_diff")?;
+    assert_eq!(diff.len(), 2);
+    assert_eq!(diff[0]["filament_index"], json!(1));
+    assert_eq!(diff[0]["target_slot"], json!("ams0:0"));
+    assert_eq!(diff[0]["status"], json!("match"));
+    assert_eq!(diff[1]["filament_index"], json!(2));
+    assert_eq!(diff[1]["expected_material"], json!("PETG"));
+    assert_eq!(diff[1]["loaded_material"], json!("PLA"));
+    assert_eq!(diff[1]["status"], json!("mismatch"));
+    assert!(card["expires_at_secs"].as_u64().is_some());
+    assert!(card["remaining_secs"].as_u64().is_some_and(|s| s > 0));
+
+    // get_approval also surfaces expires_at_secs and remaining_secs.
+    let polled = ok_json(&service.call("owo_print_get_approval", json!({ "approval_id": id })))?;
+    assert_eq!(polled["expires_at_secs"], card["expires_at_secs"]);
+    assert!(polled["remaining_secs"].as_u64().is_some_and(|s| s > 0));
+
+    // Denying the card drops remaining_secs to 0.
+    let denied = service.resolve_approval(id, ApprovalDecision::Deny, false)?;
+    assert_eq!(denied["status"], json!("denied"));
+    assert_eq!(denied["remaining_secs"], json!(0));
+    Ok(())
+}

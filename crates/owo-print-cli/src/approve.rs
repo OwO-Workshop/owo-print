@@ -17,7 +17,7 @@ use std::time::Instant;
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalRecord, ApprovalStatus, CAMERA_UNAVAILABLE_BANNER,
     CameraSnapshotRef, LanGuard, MAX_TELEMETRY_AGE, PrintError, PrinterCommand, PrinterModel,
-    StagedAction, StagedUpload, TempCaps,
+    StagedAction, StagedUpload, TempCaps, system_unix_ms,
 };
 use owo_print_slicer::MAX_ARCHIVE_FILE_BYTES;
 use serde_json::{Value, json};
@@ -29,7 +29,9 @@ use crate::service::{
     BACKEND_NOT_CONNECTED, PrintService, copy_hashed, hex, telemetry_age_ms, unique_stem,
     utc_rfc3339,
 };
-use crate::ui_tools::{scrub_ipv4, validate_jpeg_bounded};
+use crate::ui_tools::{
+    build_ams_mapping_diff, remaining_ttl_secs, scrub_ipv4, validate_jpeg_bounded,
+};
 
 impl PrintService {
     /// Every card, newest first, as `{ "approvals": [card, …] }` for the UI list.
@@ -618,18 +620,28 @@ impl PrintService {
         let action = &record.action;
         let profile = self.printer(action.printer_id.as_str()).ok();
         let caps = profile.map(|p| TempCaps::for_model(&p.model));
+        let cached_plate = action
+            .upload
+            .as_ref()
+            .filter(|u| self.in_upload_dir(u))
+            .and_then(|u| u.plate_summary_json.as_deref())
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
         let upload = action.upload.as_ref().map(|u| {
-            let plate = Some(u)
-                .filter(|u| self.in_upload_dir(u))
-                .and_then(|u| u.plate_summary_json.as_deref())
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
             json!({
                 "file": u.target.remote_filename,
                 "sha256": u.sha256_hex,
                 "size_bytes": u.size_bytes,
-                "plate": plate,
+                "plate": cached_plate,
             })
         });
+        let diff_telemetry = self
+            .latest_telemetry(&action.printer_id)
+            .or_else(|| action.current_telemetry.clone());
+        let (ams_mapping_diff, has_ams_mismatch) = build_ams_mapping_diff(
+            &action.commands,
+            cached_plate.as_ref(),
+            diff_telemetry.as_ref(),
+        );
         let (camera_status, needs_check, camera_error, snapshot_valid) =
             self.effective_camera_state(action);
         let snapshot_json = action
@@ -678,11 +690,14 @@ impl PrintService {
                 "snapshot": snapshot_json,
             },
             "upload": upload,
+            "ams_mapping_diff": ams_mapping_diff,
+            "has_ams_mismatch": has_ams_mismatch,
             "requires_manual_plate_check": needs_check,
             "manual_plate_checked": record.manual_plate_checked,
             "staged_at_secs": record.staged_at_unix_ms / 1000,
             "expires_at_secs": record.expires_at_unix_ms / 1000,
             "expires_at": utc_rfc3339(record.expires_at_unix_ms),
+            "remaining_secs": remaining_ttl_secs(record, system_unix_ms()),
             "resolved_at_secs": record.resolved_at_unix_ms.map(|ms| ms / 1000),
             "outcome": record.outcome.as_deref().map(scrub_ipv4),
             "can_agent_self_approve": false,

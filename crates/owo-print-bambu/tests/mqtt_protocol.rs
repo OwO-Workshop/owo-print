@@ -1179,3 +1179,102 @@ fn review_regression_command_ack_packed_zero_target_is_active_and_f32_overflow()
 
     Ok(())
 }
+
+#[test]
+fn runout_and_spaghetti_parsed_from_direct_fields_and_hms_and_cleared_on_empty_hms()
+-> Result<(), PrintError> {
+    let direct_bytes = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "gcode_state": "PAUSE",
+            "filament_runout": true,
+            "spaghetti_detected": true
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(direct) = apply_report_patch(None, &direct_bytes)? else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert!(direct.filament_runout);
+    assert!(direct.spaghetti_detected);
+
+    // A subsequent sparse delta with `hms: []` must not clobber direct flags.
+    let empty_hms_after_direct = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "hms": []
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(still_direct) =
+        apply_report_patch(Some(direct.as_ref()), &empty_hms_after_direct)?
+    else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert!(still_direct.filament_runout);
+    assert!(still_direct.spaghetti_detected);
+
+    // Explicit false clears direct flags.
+    let cleared_direct = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "filament_runout": false,
+            "spaghetti_detected": false
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(after_clear) =
+        apply_report_patch(Some(direct.as_ref()), &cleared_direct)?
+    else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert!(!after_clear.filament_runout);
+    assert!(!after_clear.spaghetti_detected);
+
+    // Bambu HMS codes trigger runout (0700-8006) and spaghetti (0C00-0300) without direct flags.
+    let hms_bytes = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "hms": [
+                { "attr": 0x0700_8006u64, "code": 0x0002_0001u64, "msg": "AMS filament ran out" },
+                { "attr": 0x0C00_0300u64, "code": 0x0003_0008u64, "msg": "AI spaghetti defect detected" }
+            ]
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(from_hms) =
+        apply_report_patch(Some(after_clear.as_ref()), &hms_bytes)?
+    else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert!(from_hms.filament_runout);
+    assert!(from_hms.spaghetti_detected);
+
+    // Empty `hms: []` clears HMS-derived flags.
+    let empty_hms = serde_json::to_vec(&json!({
+        "print": {
+            "command": "push_status",
+            "hms": []
+        }
+    }))
+    .map_err(|err| PrintError::ProtocolError(err.to_string()))?;
+    let ReportOutcome::TelemetryUpdated(cleared_hms) =
+        apply_report_patch(Some(from_hms.as_ref()), &empty_hms)?
+    else {
+        return Err(PrintError::ProtocolError(
+            "expected TelemetryUpdated".to_owned(),
+        ));
+    };
+    assert!(!cleared_hms.filament_runout);
+    assert!(!cleared_hms.spaghetti_detected);
+
+    Ok(())
+}
