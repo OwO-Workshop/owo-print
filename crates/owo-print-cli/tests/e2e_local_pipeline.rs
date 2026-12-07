@@ -2,7 +2,8 @@
 
 //! PRINT-10 offline end-to-end pipeline: slice (a model, or a build123d `.step` through
 //! `owo_print_cad_to_plate`), stage a Micro-Approval card, approve it as the human, then the real
-//! `BambuLanBackend` uploads over Implicit FTPS and starts over MQTTS.
+//! `BambuLanBackend` uploads over Implicit FTPS, starts over MQTTS, and serves live telemetry,
+//! camera frames, and the `AwaitingPlateClear` queue transition over `control.sock` Service RPC.
 //!
 //! Every hop runs on loopback against the bambu crate's mocks plus a `:6000` JPEG camera, so it
 //! needs no printer, no network, and no slicer binary.
@@ -17,6 +18,7 @@ use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{BoxResult, TestDir, TestResult, fleet, sliced_archive};
@@ -26,8 +28,10 @@ use owo_print_bambu::{
     BambuCameraConfig, BambuFtpsConfig, BambuLanBackend, BambuMqttConfig, LEGACY_AUTH_PACKET_LEN,
     LEGACY_FRAME_HEADER_LEN,
 };
+use owo_print_cli::ipc::{RpcClient, ToolCallResult, UnixIpcListener, serve_rpc_connection};
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::PrintService;
+use owo_print_cli::ui_tools::{MAX_RPC_JPEG_BYTES, base64, validate_jpeg_bounded};
 use owo_print_core::{
     AccessCode, ApprovalDecision, CameraProtocol, CredentialStore, InMemoryCredentialStore,
     LanGuard, LanSocketAddr, PrinterId, PrinterModel,
@@ -41,6 +45,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -48,6 +53,8 @@ use zip::write::SimpleFileOptions;
 const PRINTER: &str = "p1s-shelf";
 /// Serial of `p1s-shelf`; MQTT topics and the access-code lookup key on it.
 const SERIAL: &str = "01P00A123456789";
+/// Configured LAN IP of `p1s-shelf` in `common::FLEET_TOML`; must never leak over UI RPC.
+const PRINTER_LAN_IP: &str = "10.0.0.20";
 /// Bed frame the camera mock serves; SOI and EOI markers around a few body bytes.
 const BED_JPEG: &[u8] = &[0xFF, 0xD8, 0x42, 0x42, 0x42, 0x42, 0xFF, 0xD9];
 /// Bound on waiting for the MQTT start to reach the broker.
@@ -229,11 +236,15 @@ async fn start_camera_mock() -> BoxResult<(LanSocketAddr, String)> {
     Ok((addr, pin))
 }
 
-/// Records every broker event and answers each `pushall` with an idle `push_status` report,
-/// as a real printer does on connect.
-fn answer_pushall(rt: &Runtime, mut broker: MockTlsMqttBroker) -> Arc<Mutex<Vec<BrokerEvent>>> {
+/// Records every broker event, answers each `pushall` with an idle `push_status` report (as a
+/// real printer does on connect), and forwards any synthetic reports sent on the returned channel.
+fn answer_pushall(
+    rt: &Runtime,
+    mut broker: MockTlsMqttBroker,
+) -> (Arc<Mutex<Vec<BrokerEvent>>>, mpsc::UnboundedSender<Value>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
+    let (report_tx, mut report_rx) = mpsc::unbounded_channel::<Value>();
     rt.spawn(async move {
         let report = json!({ "print": {
             "command": "push_status", "sequence_id": "1", "gcode_state": "IDLE",
@@ -242,31 +253,46 @@ fn answer_pushall(rt: &Runtime, mut broker: MockTlsMqttBroker) -> Arc<Mutex<Vec<
             "nozzle_type": "hardened_steel", "nozzle_diameter": "0.4",
             "vt_tray": { "id": "254", "tray_type": "PLA", "tray_color": "FFFFFFFF" },
         }});
+        let topic = format!("device/{SERIAL}/report");
         loop {
-            let event = match broker.next_event().await {
-                Ok(event) => event,
-                // A quiet broker just times out; a closed one never comes back.
-                Err(err) if err.to_string().contains("closed") => return,
-                Err(_) => continue,
-            };
-            let pushall = matches!(&event, BrokerEvent::Publish { payload, .. }
-                if String::from_utf8_lossy(payload).contains("pushall"));
-            if let Ok(mut log) = log.lock() {
-                log.push(event);
-            }
-            if pushall {
-                let topic = format!("device/{SERIAL}/report");
-                if broker
-                    .publish_report(&topic, report.to_string().into_bytes())
-                    .await
-                    .is_err()
-                {
-                    return;
+            tokio::select! {
+                event = broker.next_event() => {
+                    let event = match event {
+                        Ok(event) => event,
+                        // A quiet broker just times out; a closed one never comes back.
+                        Err(err) if err.to_string().contains("closed") => return,
+                        Err(_) => continue,
+                    };
+                    let pushall = matches!(&event, BrokerEvent::Publish { payload, .. }
+                        if String::from_utf8_lossy(payload).contains("pushall"));
+                    if let Ok(mut log) = log.lock() {
+                        log.push(event);
+                    }
+                    if pushall
+                        && broker
+                            .publish_report(&topic, report.to_string().into_bytes())
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+                outbound = report_rx.recv() => {
+                    let Some(status) = outbound else {
+                        return;
+                    };
+                    if broker
+                        .publish_report(&topic, status.to_string().into_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             }
         }
     });
-    seen
+    (seen, report_tx)
 }
 
 /// JSON payloads the client has published so far.
@@ -283,8 +309,7 @@ fn published(seen: &Mutex<Vec<BrokerEvent>>) -> BoxResult<Vec<Value>> {
 }
 
 /// Parses the first content block of a tool result as JSON; fails on a tool error.
-fn ok_json(service: &PrintService, tool: &str, args: Value) -> BoxResult<Value> {
-    let result = service.call(tool, args);
+fn parse_tool_json(tool: &str, result: ToolCallResult) -> BoxResult<Value> {
     let text = &result.content.first().ok_or("empty content")?.text;
     if result.is_error {
         return Err(format!("{tool} failed: {text}").into());
@@ -292,15 +317,37 @@ fn ok_json(service: &PrintService, tool: &str, args: Value) -> BoxResult<Value> 
     Ok(serde_json::from_str(text)?)
 }
 
+/// Calls a tool directly on `service` and parses its JSON payload.
+fn ok_json(service: &PrintService, tool: &str, args: Value) -> BoxResult<Value> {
+    parse_tool_json(tool, service.call(tool, args))
+}
+
+/// Calls a tool over the `AF_UNIX` `control.sock` Service RPC client, checks no access code or
+/// printer LAN IP leaked in the JSON reply, and returns the parsed payload.
+fn rpc_ok_json(client: &mut RpcClient, tool: &str, args: Value) -> BoxResult<Value> {
+    let value = parse_tool_json(tool, client.call_tool(tool, args)?)?;
+    let serialized = value.to_string();
+    assert!(
+        !serialized.contains(TEST_ACCESS_CODE),
+        "{tool} leaked printer access code"
+    );
+    assert!(
+        !serialized.contains(PRINTER_LAN_IP),
+        "{tool} leaked printer LAN IP"
+    );
+    Ok(value)
+}
+
 /// Mocks on their own runtime and a `PrintService` whose `p1s-shelf` is a real
 /// `BambuLanBackend` pointed at them.
 ///
 /// Fields drop in order, so the service goes before the runtime its mocks run on.
 struct Rig {
-    service: PrintService,
+    service: Arc<PrintService>,
     dir: TestDir,
     ftps: MockFtpsServer,
     broker_log: Arc<Mutex<Vec<BrokerEvent>>>,
+    broker_reports: mpsc::UnboundedSender<Value>,
     _rt: Runtime,
 }
 
@@ -317,7 +364,7 @@ impl Rig {
         let broker = rt.block_on(MockTlsMqttBroker::start())?;
         let (camera_addr, camera_pin) = rt.block_on(start_camera_mock())?;
         let (mqtt_addr, mqtt_pin) = (broker.addr, broker.cert_sha256_hex.clone());
-        let broker_log = answer_pushall(&rt, broker);
+        let (broker_log, broker_reports) = answer_pushall(&rt, broker);
 
         let credentials = Arc::new(InMemoryCredentialStore::new());
         credentials.set_access_code(SERIAL, &AccessCode::parse(TEST_ACCESS_CODE)?)?;
@@ -341,12 +388,21 @@ impl Rig {
             .backends
             .insert(PrinterId::parse(PRINTER)?, Arc::new(backend));
         Ok(Self {
-            service,
+            service: Arc::new(service),
             dir,
             ftps,
             broker_log,
+            broker_reports,
             _rt: rt,
         })
+    }
+
+    /// Pushes one synthetic `push_status` report from the mock broker to the connected client.
+    fn push_status(&self, status: Value) -> TestResult {
+        self.broker_reports
+            .send(status)
+            .map_err(|_| "mock broker report channel closed")?;
+        Ok(())
     }
 
     /// Stages `start_args` as a card, checks nothing reached the printer, then approves it.
@@ -520,5 +576,227 @@ fn step_cad_to_plate_stage_approve_uploads_that_plate_then_starts() -> TestResul
     let flat = &plan["plan"]["slot_plan"]["mapping"]["ams_mapping"];
     assert_eq!(*flat, json!([254]));
     assert_eq!(start["ams_mapping"], *flat);
+    Ok(())
+}
+
+/// Polls `owo_print_get_status` over `control.sock` until the mock broker's `push_status` report
+/// with `expected_seq` has been merged into live telemetry.
+fn wait_for_status(client: &mut RpcClient, expected_seq: &str) -> BoxResult<Value> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = rpc_ok_json(
+            client,
+            "owo_print_get_status",
+            json!({ "printer_id": PRINTER }),
+        )?;
+        if status["sequence_id"] == json!(expected_seq) {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for status sequence_id={expected_seq}; last={status}"
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// PRINT-10c: WebView/UI Service RPC leg over real `AF_UNIX` `control.sock` after MQTT start:
+/// synthetic `push_status` frames (`PREPARE` -> `RUNNING` 1/10 -> `RUNNING` 10/10 -> `FINISH`),
+/// live telemetry & `status_pill`, camera JPEG frame, redaction checks, and `AwaitingPlateClear`.
+///
+/// Under P1 (`owo-spec#12`), HTTP CSP headers live in `owo-control`'s WebView proxy while
+/// `owo-printd` serves these Service RPC tools; `SimPrintTerminalBridge` remains tracked by `#41`.
+#[test]
+fn webview_rpc_telemetry_camera_and_plate_clear_queue_leg() -> TestResult {
+    let rig = Rig::start(Arc::new(StepSlicer))?;
+
+    // Serve the real `AF_UNIX` `control.sock` Service RPC endpoint that `owo-control` proxies.
+    let sock = rig.dir.path().join("control.sock");
+    let listener = UnixIpcListener::bind(&sock)?;
+    let server_svc = Arc::clone(&rig.service);
+    let server = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = listener.accept_verified().map_err(|err| err.to_string())?;
+        serve_rpc_connection(stream, &peer, server_svc.as_ref()).map_err(|err| err.to_string())
+    });
+    let mut rpc = RpcClient::connect(&sock, WAIT)?;
+
+    // 1. Slice a cube plate and stage the start Micro-Approval Card.
+    let fixture = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(CUBE_STEP))?;
+    let model = common::write_file(
+        &rig.dir.path().join("models/calibration_cube.step"),
+        &fixture,
+    )?;
+    let plan = rpc_ok_json(
+        &mut rpc,
+        "owo_print_cad_to_plate",
+        json!({ "printer_id": PRINTER, "models": [model], "output_path": "cube.gcode.3mf" }),
+    )?;
+    let staged = rpc_ok_json(
+        &mut rpc,
+        "owo_print_upload_and_start_print",
+        plan["start_print_args"].clone(),
+    )?;
+    assert_eq!(staged["status"], json!("prompt_user_required"));
+    let approval_id = staged["approval_id"]
+        .as_str()
+        .ok_or("no approval_id")?
+        .to_owned();
+
+    // 2. Inspect pending approval card and plate preview over `control.sock` before approving.
+    let listed = rpc_ok_json(&mut rpc, "owo_print_list_approvals", json!({}))?;
+    let approvals = listed["approvals"]
+        .as_array()
+        .ok_or("approvals not array")?;
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0]["approval_id"], json!(approval_id));
+    assert!(approvals[0]["printer"].get("lan_ip").is_none());
+    assert!(approvals[0]["camera"]["snapshot"].get("path").is_none());
+
+    let preview = rpc_ok_json(
+        &mut rpc,
+        "owo_print_get_plate_preview",
+        json!({ "approval_id": approval_id }),
+    )?;
+    assert_eq!(preview["file"], json!("cube.gcode.3mf"));
+    assert_eq!(preview["plate"]["index"], json!(1));
+    assert!(
+        preview["thumbnail"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+    );
+
+    // 3. Human approves -> FTPS upload -> single MQTT `project_file` start.
+    let approved = rig
+        .service
+        .resolve_approval(&approval_id, ApprovalDecision::Approve, false)?;
+    assert_eq!(approved["status"], json!("approved"));
+    rig.assert_one_start("cube.gcode.3mf")?;
+
+    // 4. Push synthetic `push_status` frames: PREPARE -> RUNNING 1/10 -> RUNNING 10/10 -> FINISH.
+    rig.push_status(json!({ "print": {
+        "command": "push_status",
+        "sequence_id": "2",
+        "gcode_state": "PREPARE",
+        "bed_temper": 45.0,
+        "bed_target_temper": 60.0,
+        "nozzle_temper": 140.0,
+        "nozzle_target_temper": 220.0,
+        "layer_num": 0,
+        "total_layer_num": 10,
+        "mc_percent": 0,
+    }}))?;
+    let prepare = wait_for_status(&mut rpc, "2")?;
+    assert_eq!(prepare["gcode_state"], json!("prepare"));
+    assert_eq!(prepare["status_pill"], json!("thinking"));
+    assert_eq!(prepare["bed_temp_c"], json!(45.0));
+    assert_eq!(prepare["bed_target_temp_c"], json!(60.0));
+    assert_eq!(prepare["nozzles"][0]["temp_c"], json!(140.0));
+    assert_eq!(prepare["nozzles"][0]["target_temp_c"], json!(220.0));
+    assert_eq!(prepare["layer_num"], json!(0));
+    assert_eq!(prepare["total_layer_num"], json!(10));
+
+    let mid_queue = rpc_ok_json(
+        &mut rpc,
+        "owo_print_queue_list",
+        json!({ "printer_id": PRINTER }),
+    )?;
+    assert_eq!(mid_queue["plates"][PRINTER]["state"], json!("printing"));
+    assert_eq!(mid_queue["plates"][PRINTER]["started"], json!(true));
+
+    rig.push_status(json!({ "print": {
+        "command": "push_status",
+        "sequence_id": "3",
+        "gcode_state": "RUNNING",
+        "bed_temper": 60.0,
+        "bed_target_temper": 60.0,
+        "nozzle_temper": 220.0,
+        "nozzle_target_temper": 220.0,
+        "layer_num": 1,
+        "total_layer_num": 10,
+        "mc_percent": 10,
+    }}))?;
+    let running_1 = wait_for_status(&mut rpc, "3")?;
+    assert_eq!(running_1["gcode_state"], json!("running"));
+    assert_eq!(running_1["status_pill"], json!("working"));
+    assert_eq!(running_1["bed_temp_c"], json!(60.0));
+    assert_eq!(running_1["nozzles"][0]["temp_c"], json!(220.0));
+    assert_eq!(running_1["layer_num"], json!(1));
+    assert_eq!(running_1["total_layer_num"], json!(10));
+    assert_eq!(running_1["print_percent"], json!(10));
+
+    // 5. Read the live camera frame over `control.sock` and validate JPEG bytes + redaction.
+    let frame = rpc_ok_json(
+        &mut rpc,
+        "owo_print_get_camera_frame",
+        json!({ "printer_id": PRINTER }),
+    )?;
+    assert_eq!(frame["printer_id"], json!(PRINTER));
+    assert_eq!(frame["content_type"], json!("image/jpeg"));
+    assert!(frame.get("path").is_none(), "must not leak local path");
+    validate_jpeg_bounded(BED_JPEG, MAX_RPC_JPEG_BYTES)
+        .map_err(|err| format!("invalid BED_JPEG: {err}"))?;
+    assert_eq!(
+        frame["data_url"],
+        json!(format!("data:image/jpeg;base64,{}", base64(BED_JPEG)))
+    );
+
+    rig.push_status(json!({ "print": {
+        "command": "push_status",
+        "sequence_id": "4",
+        "gcode_state": "RUNNING",
+        "bed_temper": 60.0,
+        "bed_target_temper": 60.0,
+        "nozzle_temper": 220.0,
+        "nozzle_target_temper": 220.0,
+        "layer_num": 10,
+        "total_layer_num": 10,
+        "mc_percent": 100,
+    }}))?;
+    let running_10 = wait_for_status(&mut rpc, "4")?;
+    assert_eq!(running_10["gcode_state"], json!("running"));
+    assert_eq!(running_10["status_pill"], json!("working"));
+    assert_eq!(running_10["layer_num"], json!(10));
+    assert_eq!(running_10["total_layer_num"], json!(10));
+    assert_eq!(running_10["print_percent"], json!(100));
+
+    rig.push_status(json!({ "print": {
+        "command": "push_status",
+        "sequence_id": "5",
+        "gcode_state": "FINISH",
+        "bed_temper": 35.0,
+        "bed_target_temper": 0.0,
+        "nozzle_temper": 40.0,
+        "nozzle_target_temper": 0.0,
+        "layer_num": 10,
+        "total_layer_num": 10,
+        "mc_percent": 100,
+    }}))?;
+    let finished = wait_for_status(&mut rpc, "5")?;
+    assert_eq!(finished["gcode_state"], json!("finish"));
+    assert_eq!(finished["status_pill"], json!("happy"));
+    assert_eq!(finished["bed_temp_c"], json!(35.0));
+    assert_eq!(finished["nozzles"][0]["temp_c"], json!(40.0));
+    assert_eq!(finished["layer_num"], json!(10));
+    assert_eq!(finished["total_layer_num"], json!(10));
+
+    // 6. After FINISH, the print queue plate must transition to AwaitingPlateClear.
+    let done_queue = rpc_ok_json(
+        &mut rpc,
+        "owo_print_queue_list",
+        json!({ "printer_id": PRINTER }),
+    )?;
+    assert_eq!(
+        done_queue["plates"][PRINTER]["state"],
+        json!("awaiting_plate_clear")
+    );
+    assert_eq!(done_queue["plates"][PRINTER]["reason"], json!("finished"));
+
+    drop(rpc);
+    server
+        .join()
+        .map_err(|_| "rpc server thread panicked")?
+        .map_err(|err| format!("rpc server failed: {err}"))?;
     Ok(())
 }
