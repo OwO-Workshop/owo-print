@@ -121,7 +121,7 @@ where
         .printers
         .iter()
         .find(|p| p.id == id)
-        .ok_or_else(|| format!("printer '{id}' not found in print.toml"))?;
+        .ok_or_else(|| "printer not found in print.toml".to_owned())?;
     let account = profile
         .keychain_account
         .as_deref()

@@ -318,10 +318,7 @@ pub fn sliced_archive_for_plate(plate: u32, nozzle_c: u32) -> BoxResult<Vec<u8>>
 
 /// Calls one of the `owo_print_queue_*` tools on `service` using shorthand test args
 /// (`add`, `list`, `reorder`, `remove`, `start`, `confirm-clear`).
-pub fn call_queue(
-    service: &owo_print_cli::service::PrintService,
-    args: &[&str],
-) -> Result<serde_json::Value, String> {
+pub fn call_queue(service: &PrintService, args: &[&str]) -> Result<serde_json::Value, String> {
     let (cmd, rest) = args
         .split_first()
         .ok_or_else(|| "missing queue command".to_owned())?;

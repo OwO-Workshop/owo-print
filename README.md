@@ -61,17 +61,17 @@ Every tool in **[The OwO Line](https://constdecimalserrno.dev/owo/)** works stan
    ams_units = 1
    ```
    *(Never put your Access Code in `print.toml` — `schemas/v1/print.schema.json` rejects secret keys fail-closed. Access Codes live strictly in macOS Keychain with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`.)*
-3. **Pair your printer's Access Code in macOS Keychain** (hidden prompt or stdin; never on argv, in `print.toml`, or over `owod.sock`):
-   ```bash
-   libexec/owo-printd --pair-keychain h2c-desk
-   ```
-4. **Build and verify locally on Apple Silicon:**
+3. **Build and verify locally on Apple Silicon:**
    ```bash
    ./scripts/ci.sh
    cargo build --release --locked --target aarch64-apple-darwin -p owo-print-cli --bin owo-printd
    target/aarch64-apple-darwin/release/owo-printd --version
    ```
-5. **Use OwO Print through the unified `owo` CLI:**
+4. **Pair your printer's Access Code in macOS Keychain** (hidden prompt or stdin; never on argv, in `print.toml`, or over `owod.sock` — use `libexec/owo-printd` on installed builds or `target/aarch64-apple-darwin/release/owo-printd` from a source checkout):
+   ```bash
+   target/aarch64-apple-darwin/release/owo-printd --pair-keychain h2c-desk
+   ```
+5. **Start `owo-printd` (or load its LaunchAgent) and use OwO Print through the unified `owo` CLI:**
    ```bash
    owo print fleet_list
    owo print validate_ip --ip 192.168.1.50
@@ -106,7 +106,7 @@ Sidebar titles and subtitles are sanitized and never include printer LAN IPs, Ac
 2. Serve the webcam with the **same certificate**, because the camera is checked against the same pin: `tls_cert_sha256`, or the TOFU pin taken from Moonraker. On a Mainsail or Fluidd install, add a TLS listener to the nginx server block that proxies `/webcam/`, then `sudo systemctl reload nginx`. The nginx user must be able to read Moonraker's private key.
 
    ```nginx
-   listen 443 ssl default_server;   # owo-print sends no SNI, so this must be the default server
+   listen 443 ssl default_server;   # owo-printd sends no SNI, so this must be the default server
    ssl_certificate     <data_path>/certs/moonraker.cert;
    ssl_certificate_key <data_path>/certs/moonraker.key;
    ```

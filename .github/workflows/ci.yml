@@ -38,7 +38,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --bins
-          BIN="target/release/owo-print"
+          test ! -e target/release/owo-print
+          BIN="target/release/owo-printd"
           file "$BIN"
           file "$BIN" | grep -q "arm64"
           "$BIN" --version
