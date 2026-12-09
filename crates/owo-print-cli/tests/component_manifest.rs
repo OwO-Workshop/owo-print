@@ -152,7 +152,6 @@ fn component_manifest_conforms_to_spec_schema_and_runtime_paths() -> TestResult 
         .as_str()
         .ok_or("config_schema_path must be a string")?;
     assert_eq!(config_schema_path, "share/owo/schemas/print.schema.json");
-    assert!(!config_schema_path.is_empty() && config_schema_path.len() <= 512);
     assert!(!has_parent_traversal(config_schema_path));
 
     // default_policy_tier is fail-closed ("off") and valid per schema enum
@@ -337,8 +336,10 @@ fn workflows_enforce_sha_pinning_ci_gate_and_notarization() -> TestResult {
     assert!(
         release_yml.contains("ditto -c -k")
             && release_yml.contains("xcrun notarytool submit")
-            && release_yml.contains("--wait"),
-        "release.yml must notarize owo-printd via ditto -c -k and xcrun notarytool submit --wait"
+            && release_yml.contains("--output-format json")
+            && release_yml.contains("--wait")
+            && release_yml.contains("!= \"Accepted\""),
+        "release.yml must notarize owo-printd via ditto -c -k and fail closed unless notarytool returns Accepted"
     );
     assert!(
         release_yml.contains("APPLE_NOTARY_KEY_P8_BASE64")

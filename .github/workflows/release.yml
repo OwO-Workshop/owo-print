@@ -118,7 +118,7 @@ jobs:
           P12_PATH="${RUNNER_TEMP}/dev-id.p12"
           NOTARY_KEY_PATH="${RUNNER_TEMP}/notary-api-key.p8"
           NOTARY_ZIP="${RUNNER_TEMP}/owo-printd-notary.zip"
-          trap 'rm -f "$P12_PATH" "$NOTARY_KEY_PATH" "$NOTARY_ZIP"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
+          trap 'rm -f -- "$P12_PATH" "$NOTARY_KEY_PATH" "$NOTARY_ZIP"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT INT TERM
 
           umask 077
           printf '%s' "$CERT_P12_B64" | tr -d '[:space:]' | base64 --decode > "$P12_PATH"
@@ -135,11 +135,25 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$BIN_PATH"
 
           ditto -c -k --keepParent "$BIN_PATH" "$NOTARY_ZIP"
-          xcrun notarytool submit "$NOTARY_ZIP" \
+          NOTARY_OUT="$(xcrun notarytool submit "$NOTARY_ZIP" \
             --key "$NOTARY_KEY_PATH" \
             --key-id "$NOTARY_KEY_ID" \
             --issuer "$NOTARY_ISSUER_ID" \
-            --wait
+            --output-format json \
+            --wait)"
+          NOTARY_STATUS="$(printf '%s' "$NOTARY_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+          NOTARY_ID="$(printf '%s' "$NOTARY_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')"
+          echo "Notarization submission ${NOTARY_ID:-unknown} status: ${NOTARY_STATUS:-unknown}"
+          if [ "$NOTARY_STATUS" != "Accepted" ]; then
+            if [ -n "$NOTARY_ID" ]; then
+              xcrun notarytool log "$NOTARY_ID" \
+                --key "$NOTARY_KEY_PATH" \
+                --key-id "$NOTARY_KEY_ID" \
+                --issuer "$NOTARY_ISSUER_ID" >&2 || true
+            fi
+            echo "ERROR: Apple notarization failed (status=${NOTARY_STATUS:-unknown}, id=${NOTARY_ID:-unknown})." >&2
+            exit 1
+          fi
 
       - name: Package release tarball
         id: package
