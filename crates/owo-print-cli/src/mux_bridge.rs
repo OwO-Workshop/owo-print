@@ -197,23 +197,6 @@ pub fn snapshot_bridge_inputs(service: &PrintService) -> Vec<PrinterBridgeInput>
         .collect()
 }
 
-/// Spawns the `OwO Mux` status bridge worker strictly when `[mux_bridge].enabled == true`.
-///
-/// When `enabled == false` (the fail-closed default), spawns zero threads and performs zero
-/// `AF_UNIX` or CLI probes.
-#[must_use]
-pub fn spawn_mux_bridge_if_enabled(
-    service: Arc<PrintService>,
-    paths: &Paths,
-) -> Option<JoinHandle<()>> {
-    spawn_mux_bridge_loop(
-        move || Arc::clone(&service),
-        paths,
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    )
-}
-
 /// Spawns the `OwO Mux` Pillar 1 standalone fallback bridge worker gated on `owod_connected`.
 ///
 /// While `owod` is connected and receiving `state.publish` updates, direct `control.sock`

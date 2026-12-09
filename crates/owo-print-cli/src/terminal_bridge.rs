@@ -336,23 +336,6 @@ pub fn snapshot_terminal_inputs(service: &PrintService) -> Vec<TerminalPrinterIn
         .collect()
 }
 
-/// Spawns the OwO Terminal AMOLED bridge worker strictly when `[terminal_bridge].enabled == true`.
-///
-/// When `enabled == false` (the fail-closed default), spawns zero threads and performs zero
-/// `AF_UNIX` or USB probes.
-#[must_use]
-pub fn spawn_terminal_bridge_if_enabled(
-    service: Arc<PrintService>,
-    paths: &Paths,
-) -> Option<JoinHandle<()>> {
-    spawn_terminal_bridge_loop(
-        move || Arc::clone(&service),
-        paths,
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    )
-}
-
 /// Spawns the OwO Terminal AMOLED Pillar 1 standalone fallback bridge worker gated on
 /// `owod_connected`.
 ///

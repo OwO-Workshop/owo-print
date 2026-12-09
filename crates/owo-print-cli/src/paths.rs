@@ -79,12 +79,6 @@ impl Paths {
         self.config_dir().join("print.toml")
     }
 
-    /// `~/.config/owo/mcp-policy.toml` (shared OwO MCP policy).
-    #[must_use]
-    pub fn mcp_policy(&self) -> PathBuf {
-        self.config_dir().join("mcp-policy.toml")
-    }
-
     /// `~/Library/Application Support/owo`, shared by every OwO product.
     fn support_dir(&self) -> PathBuf {
         self.home
@@ -167,12 +161,6 @@ impl Paths {
     #[must_use]
     pub fn queue_file(&self) -> PathBuf {
         self.support_dir().join("print").join("queue.json")
-    }
-
-    /// `~/Library/Application Support/owo/mcp/audit.jsonl`, the shared OwO MCP audit log.
-    #[must_use]
-    pub fn audit_log(&self) -> PathBuf {
-        self.support_dir().join("mcp").join("audit.jsonl")
     }
 
     /// Socket path advertised over `owo-ctl/v1` `register.direct_socket_path`: `~/…` for the real
