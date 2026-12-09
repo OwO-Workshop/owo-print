@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! P1 `owo ui print` Service RPC, launcher wrapper, and approval-card safety tests (PRINT-08 #1).
+//! P1 `owo ui print` Service RPC and approval-card safety tests (PRINT-08 #1).
 
 mod common;
 
 use std::fs;
-use std::io::{self, Cursor, Write};
+use std::io::{Cursor, Write};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -14,7 +14,6 @@ use common::{BoxResult, SimBackend, TestDir, TestResult, fleet, h2c_telemetry, s
 use owo_print_cli::ipc::{RpcClient, UnixIpcListener, serve_rpc_connection};
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::PrintService;
-use owo_print_cli::ui_cmd::{self, INSTALL_HINT};
 use owo_print_cli::ui_tools::{
     MAX_RPC_JPEG_BYTES, base64, scrub_ipv4, status_pill, validate_jpeg_bounded,
 };
@@ -55,52 +54,6 @@ fn service_with_sim(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)>
         .backends
         .insert(PrinterId::parse("h2c-desk")?, Arc::clone(&sim) as _);
     Ok((service, sim))
-}
-
-#[test]
-fn ui_cmd_builds_detach_argv_and_validates_printer_id() -> TestResult {
-    let args = ui_cmd::build_owo_ui_args(&[])?;
-    assert_eq!(args, vec!["ui", "print", "--detach"]);
-
-    let args = ui_cmd::build_owo_ui_args(&["h2c-desk".to_owned(), "--browser".to_owned()])?;
-    assert_eq!(args, vec!["ui", "print/h2c-desk", "--detach", "--browser"]);
-
-    let args = ui_cmd::build_owo_ui_args(&[
-        "--json".to_owned(),
-        "--no-open".to_owned(),
-        "--idle-timeout-secs".to_owned(),
-        "120".to_owned(),
-    ])?;
-    assert_eq!(
-        args,
-        vec![
-            "ui",
-            "print",
-            "--detach",
-            "--json",
-            "--no-open",
-            "--idle-timeout-secs",
-            "120",
-        ]
-    );
-
-    assert!(ui_cmd::build_owo_ui_args(&["../bad".to_owned()]).is_err());
-    assert!(ui_cmd::build_owo_ui_args(&["--unknown".to_owned()]).is_err());
-    assert!(
-        ui_cmd::build_owo_ui_args(&["--idle-timeout-secs".to_owned(), "0".to_owned()]).is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn ui_cmd_prints_install_command_when_owo_is_missing() -> TestResult {
-    let err = ui_cmd::run_with_launcher(&[], |_argv| {
-        Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
-    })
-    .err()
-    .ok_or("expected missing-owo error")?;
-    assert!(err.contains(INSTALL_HINT), "missing install hint: {err}");
-    Ok(())
 }
 
 #[test]

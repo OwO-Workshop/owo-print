@@ -6,8 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-description = "Apple Silicon LAN-only 3D printer CLI, owo-printd daemon, and MCP bridge for OwO Print"
-default-run = "owo-print"
+description = "Apple Silicon LAN-only 3D printer daemon (owo-printd) for OwO Print"
 
 [lints]
 workspace = true
@@ -15,10 +14,6 @@ workspace = true
 [lib]
 name = "owo_print_cli"
 path = "src/lib.rs"
-
-[[bin]]
-name = "owo-print"
-path = "src/main.rs"
 
 [[bin]]
 name = "owo-printd"
@@ -35,7 +30,6 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
-toml.workspace = true
 toml_edit.workspace = true
 zeroize.workspace = true
 

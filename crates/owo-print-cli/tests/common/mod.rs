@@ -315,3 +315,59 @@ pub fn sliced_archive_for_plate(plate: u32, nozzle_c: u32) -> BoxResult<Vec<u8>>
     }
     Ok(cursor.into_inner())
 }
+
+/// Calls one of the `owo_print_queue_*` tools on `service` using shorthand test args
+/// (`add`, `list`, `reorder`, `remove`, `start`, `confirm-clear`).
+pub fn call_queue(
+    service: &owo_print_cli::service::PrintService,
+    args: &[&str],
+) -> Result<serde_json::Value, String> {
+    let (cmd, rest) = args
+        .split_first()
+        .ok_or_else(|| "missing queue command".to_owned())?;
+    let mut positional = Vec::new();
+    let mut fields = serde_json::Map::new();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        let key = match *arg {
+            "--printer" => "printer_id",
+            "--title" => "title",
+            "--position" => "position",
+            other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
+            _ => {
+                positional.push(*arg);
+                continue;
+            }
+        };
+        let value = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
+        let value = match key {
+            "position" => serde_json::json!(
+                value
+                    .parse::<u64>()
+                    .map_err(|_| "--position must be a number")?
+            ),
+            _ => serde_json::json!(value),
+        };
+        fields.insert(key.to_owned(), value);
+    }
+    let tool = match (*cmd, positional.as_slice()) {
+        ("add", [file]) => {
+            let absolute = std::path::absolute(file).map_err(|err| format!("{file}: {err}"))?;
+            fields.insert("file_path".to_owned(), serde_json::json!(absolute));
+            "owo_print_queue_add"
+        }
+        ("list", []) => "owo_print_queue_list",
+        ("reorder", [id]) => {
+            fields.insert("job_id".to_owned(), serde_json::json!(id));
+            "owo_print_queue_reorder"
+        }
+        ("remove", [id]) => {
+            fields.insert("job_id".to_owned(), serde_json::json!(id));
+            "owo_print_queue_remove"
+        }
+        ("start", []) => "owo_print_queue_start_next",
+        ("confirm-clear", []) => owo_print_cli::queue_tools::PLATE_CLEAR_TOOL,
+        _ => return Err(format!("unsupported queue test command: {args:?}")),
+    };
+    owo_print_cli::queue_tools::tool_result(service.call(tool, serde_json::Value::Object(fields)))
+}

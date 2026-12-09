@@ -19,7 +19,6 @@ use common::{
     write_file,
 };
 use owo_print_cli::daemon::new_error;
-use owo_print_cli::queue_cmd;
 use owo_print_cli::queue_store::QueueStore;
 use owo_print_cli::queue_tools::tool_result;
 use owo_print_cli::service::PrintService;
@@ -52,13 +51,9 @@ fn setup(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
     Ok((service, sim))
 }
 
-/// Runs `owo-print queue <args>` with `service` standing in for the daemon socket.
+/// Runs a `owo_print_queue_*` tool call against `service`.
 fn queue(service: &PrintService, args: &[&str]) -> Result<Value, String> {
-    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let out = queue_cmd::run(&args, &mut |tool, tool_args| {
-        tool_result(service.call(tool, tool_args))
-    })?;
-    serde_json::from_str(&out).map_err(|err| err.to_string())
+    common::call_queue(service, args)
 }
 
 /// `owo-print queue add <home>/prints/<name>` on the default printer; returns the tool payload.

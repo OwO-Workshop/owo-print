@@ -17,7 +17,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/uninstall.sh [OPTIONS]
 
-Cleanly uninstall OwO Print (owo-print, owo-printd).
+Cleanly uninstall OwO Print (libexec/owo-printd and any legacy $PATH binaries).
 
 Options:
   --purge-data   Tier-2 Crypto-Shred: delete macOS Keychain access codes FIRST,
@@ -259,33 +259,58 @@ if [ "$PURGE_DATA" -eq 1 ]; then
   fi
 fi
 
-# --- Tier-1: Remove installed binaries ---
+# --- Tier-1: Remove installed binaries (libexec/owo-printd + legacy $PATH) ---
+remove_binary_file() {
+  local dir="$1"
+  local bin_name="$2"
+  local bin_path="${dir}/${bin_name}"
+  if [ -e "$bin_path" ] || [ -L "$bin_path" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] rm -f -- %s\n' "$bin_path"
+    elif [ -w "$dir" ]; then
+      rm -f -- "$bin_path"
+      printf 'removed: %s\n' "$bin_path"
+    else
+      printf 'note: skipping non-writable binary %s (remove with Homebrew or sudo)\n' "$bin_path" >&2
+    fi
+  fi
+}
+
 remove_binaries_in_dir() {
   local dir="$1"
   local check_home_rel="${2:-}"
+  local check_subdir="${3:-bin}"
   local bin_name
   local bin_path
   for bin_name in "owo-print" "owo-printd"; do
     bin_path="${dir}/${bin_name}"
     if [ -e "$bin_path" ] || [ -L "$bin_path" ]; then
       if [ -n "$check_home_rel" ]; then
-        assert_no_symlink_components "$HOME_DIR" "$check_home_rel" "bin"
+        assert_no_symlink_components "$HOME_DIR" "$check_home_rel" "$check_subdir"
       fi
-      if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] rm -f -- %s\n' "$bin_path"
-      elif [ -w "$dir" ]; then
-        rm -f -- "$bin_path"
-        printf 'removed: %s\n' "$bin_path"
-      else
-        printf 'note: skipping non-writable binary %s (remove with Homebrew or sudo)\n' "$bin_path" >&2
-      fi
+      remove_binary_file "$dir" "$bin_name"
     fi
   done
 }
 
-remove_binaries_in_dir "${HOME_DIR}/.local/bin" ".local"
-remove_binaries_in_dir "${HOME_DIR}/.cargo/bin" ".cargo"
+remove_libexec_daemon() {
+  local dir="$1"
+  local check_home_rel="${2:-}"
+  local bin_path="${dir}/owo-printd"
+  if [ -e "$bin_path" ] || [ -L "$bin_path" ]; then
+    if [ -n "$check_home_rel" ]; then
+      assert_no_symlink_components "$HOME_DIR" "$check_home_rel" "libexec"
+    fi
+    remove_binary_file "$dir" "owo-printd"
+  fi
+}
+
+remove_libexec_daemon "${HOME_DIR}/.local/libexec" ".local"
+remove_binaries_in_dir "${HOME_DIR}/.local/bin" ".local" "bin"
+remove_binaries_in_dir "${HOME_DIR}/.cargo/bin" ".cargo" "bin"
 if [ "$ISOLATED_HOME" -eq 0 ]; then
+  remove_libexec_daemon "/opt/homebrew/opt/owo-print/libexec"
+  remove_libexec_daemon "/usr/local/opt/owo-print/libexec"
   remove_binaries_in_dir "/opt/homebrew/bin"
   remove_binaries_in_dir "/usr/local/bin"
 fi
