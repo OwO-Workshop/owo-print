@@ -29,6 +29,7 @@ fn uninstall_script() -> Result<PathBuf, Box<dyn std::error::Error>> {
 struct FakeFootprint {
     _root: TestDir,
     home: PathBuf,
+    libexec_printd: PathBuf,
     bin_print: PathBuf,
     bin_printd: PathBuf,
     launch_agent: PathBuf,
@@ -46,6 +47,7 @@ impl FakeFootprint {
     fn new() -> std::io::Result<Self> {
         let root = TestDir::new()?;
         let home = root.path().join("home");
+        let libexec_dir = home.join(".local").join("libexec");
         let bin_dir = home.join(".local").join("bin");
         let launch_agents = home.join("Library").join("LaunchAgents");
         let config_dir = home.join(".config").join("owo");
@@ -63,6 +65,7 @@ impl FakeFootprint {
             .join("mcp");
 
         for dir in [
+            &libexec_dir,
             &bin_dir,
             &launch_agents,
             &services_dir,
@@ -72,6 +75,7 @@ impl FakeFootprint {
             fs::create_dir_all(dir)?;
         }
 
+        let libexec_printd = libexec_dir.join("owo-printd");
         let bin_print = bin_dir.join("owo-print");
         let bin_printd = bin_dir.join("owo-printd");
         let launch_agent = launch_agents.join("dev.constdecimalserrno.owo-printd.plist");
@@ -85,6 +89,7 @@ impl FakeFootprint {
         let shared_audit_log = shared_mcp_dir.join("audit.jsonl");
 
         for file in [
+            &libexec_printd,
             &bin_print,
             &bin_printd,
             &launch_agent,
@@ -103,6 +108,7 @@ impl FakeFootprint {
         Ok(Self {
             _root: root,
             home,
+            libexec_printd,
             bin_print,
             bin_printd,
             launch_agent,
@@ -176,12 +182,17 @@ fn dry_run_leaves_all_files_intact_and_reports_crypto_shred_order() -> TestResul
         String::from_utf8_lossy(&tier1.stderr)
     );
     let tier1_out = String::from_utf8_lossy(&tier1.stdout);
+    assert!(
+        tier1_out.contains("libexec/owo-printd"),
+        "stdout: {tier1_out}"
+    );
     assert!(tier1_out.contains("control.sock"), "stdout: {tier1_out}");
     assert!(tier1_out.contains("print.json"), "stdout: {tier1_out}");
     assert!(
         !tier1_out.contains("delete-generic-password"),
         "tier-1 dry-run must not delete Keychain items: {tier1_out}"
     );
+    assert!(fx.libexec_printd.exists());
     assert!(fx.bin_print.exists());
     assert!(fx.control_sock.exists());
     assert!(fx.service_descriptor.exists());
@@ -226,10 +237,17 @@ fn tier1_removes_runtime_and_binaries_but_keeps_user_data_and_shared_files() -> 
         String::from_utf8_lossy(&out.stderr)
     );
 
-    assert!(!fx.bin_print.exists(), "owo-print binary should be removed");
+    assert!(
+        !fx.libexec_printd.exists(),
+        "libexec/owo-printd binary should be removed"
+    );
+    assert!(
+        !fx.bin_print.exists(),
+        "legacy owo-print binary should be removed"
+    );
     assert!(
         !fx.bin_printd.exists(),
-        "owo-printd binary should be removed"
+        "legacy owo-printd binary should be removed"
     );
     assert!(
         !fx.launch_agent.exists(),
@@ -269,6 +287,7 @@ fn tier2_purge_data_removes_product_data_and_preserves_shared_owo_files() -> Tes
         String::from_utf8_lossy(&out.stderr)
     );
 
+    assert!(!fx.libexec_printd.exists());
     assert!(!fx.bin_print.exists());
     assert!(!fx.bin_printd.exists());
     assert!(!fx.launch_agent.exists());
@@ -414,6 +433,19 @@ fn refuses_path_traversal_multi_slash_and_symlinks_at_sensitive_targets() -> Tes
     assert!(
         victim_file.exists(),
         "symlink target of print.toml must remain untouched"
+    );
+
+    // 5. Symlink at ~/.local/libexec pointing outside must be refused.
+    let home3 = root.path().join("symlink-libexec-home");
+    let local_dir = home3.join(".local");
+    fs::create_dir_all(&local_dir)?;
+    let outside_bin = outside.join("owo-printd");
+    fs::write(&outside_bin, b"keep-me")?;
+    symlink(&outside, local_dir.join("libexec"))?;
+    assert_refused(&["--yes"], &home3, None, "symlink")?;
+    assert!(
+        outside_bin.exists(),
+        "symlink target outside ~/.local/libexec must remain untouched"
     );
 
     Ok(())

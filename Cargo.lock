@@ -532,7 +532,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
- "toml",
  "toml_edit",
  "zeroize",
  "zip",

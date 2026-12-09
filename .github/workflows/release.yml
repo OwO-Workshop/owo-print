@@ -52,19 +52,17 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
-      - name: Build arm64 release binaries
+      - name: Build arm64 release daemon
         env:
           RUSTFLAGS: "-C target-cpu=apple-m1"
           VERSION: ${{ needs.verify-version-sync.outputs.version }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target aarch64-apple-darwin -p owo-print-cli --bin owo-print --bin owo-printd
-          for bin in owo-print owo-printd; do
-            BIN_PATH="target/aarch64-apple-darwin/release/${bin}"
-            file "$BIN_PATH"
-            file "$BIN_PATH" | grep -q "arm64"
-          done
-          VER_OUT="$(target/aarch64-apple-darwin/release/owo-print --version)"
+          cargo build --release --locked --target aarch64-apple-darwin -p owo-print-cli --bin owo-printd
+          BIN_PATH="target/aarch64-apple-darwin/release/owo-printd"
+          file "$BIN_PATH"
+          file "$BIN_PATH" | grep -q "arm64"
+          VER_OUT="$("$BIN_PATH" --version)"
           echo "Built binary version: ${VER_OUT}"
           printf '%s\n' "$VER_OUT" | grep -qF "$VERSION"
 
@@ -98,11 +96,9 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
 
-          for bin in owo-print owo-printd; do
-            BIN_PATH="target/aarch64-apple-darwin/release/${bin}"
-            codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$BIN_PATH"
-            codesign --verify --deep --strict --verbose=2 "$BIN_PATH"
-          done
+          BIN_PATH="target/aarch64-apple-darwin/release/owo-printd"
+          codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$BIN_PATH"
+          codesign --verify --deep --strict --verbose=2 "$BIN_PATH"
 
       - name: Package release tarball
         id: package
@@ -113,9 +109,10 @@ jobs:
           STAGE_NAME="owo-print-${VERSION}-aarch64-apple-darwin"
           TARBALL="${STAGE_NAME}.tar.gz"
           rm -rf dist stage
-          mkdir -p "dist" "stage/${STAGE_NAME}"
-          cp target/aarch64-apple-darwin/release/owo-print "stage/${STAGE_NAME}/owo-print"
-          cp target/aarch64-apple-darwin/release/owo-printd "stage/${STAGE_NAME}/owo-printd"
+          mkdir -p "dist" "stage/${STAGE_NAME}/libexec" "stage/${STAGE_NAME}/launchd"
+          cp target/aarch64-apple-darwin/release/owo-printd "stage/${STAGE_NAME}/libexec/owo-printd"
+          chmod 755 "stage/${STAGE_NAME}/libexec/owo-printd"
+          cp launchd/dev.constdecimalserrno.owo-printd.plist "stage/${STAGE_NAME}/launchd/dev.constdecimalserrno.owo-printd.plist"
           cp scripts/uninstall.sh "stage/${STAGE_NAME}/uninstall.sh"
           chmod 755 "stage/${STAGE_NAME}/uninstall.sh"
           cp LICENSE "stage/${STAGE_NAME}/LICENSE"

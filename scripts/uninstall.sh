@@ -17,7 +17,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/uninstall.sh [OPTIONS]
 
-Cleanly uninstall OwO Print (owo-print, owo-printd).
+Cleanly uninstall OwO Print (libexec/owo-printd and any legacy $PATH binaries).
 
 Options:
   --purge-data   Tier-2 Crypto-Shred: delete macOS Keychain access codes FIRST,
@@ -259,17 +259,19 @@ if [ "$PURGE_DATA" -eq 1 ]; then
   fi
 fi
 
-# --- Tier-1: Remove installed binaries ---
+# --- Tier-1: Remove installed binaries (libexec/owo-printd + legacy $PATH) ---
 remove_binaries_in_dir() {
   local dir="$1"
-  local check_home_rel="${2:-}"
+  local check_home_rel="$2"
+  local check_subdir="$3"
+  shift 3
   local bin_name
   local bin_path
-  for bin_name in "owo-print" "owo-printd"; do
+  for bin_name in "$@"; do
     bin_path="${dir}/${bin_name}"
     if [ -e "$bin_path" ] || [ -L "$bin_path" ]; then
       if [ -n "$check_home_rel" ]; then
-        assert_no_symlink_components "$HOME_DIR" "$check_home_rel" "bin"
+        assert_no_symlink_components "$HOME_DIR" "$check_home_rel" "$check_subdir"
       fi
       if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] rm -f -- %s\n' "$bin_path"
@@ -283,11 +285,14 @@ remove_binaries_in_dir() {
   done
 }
 
-remove_binaries_in_dir "${HOME_DIR}/.local/bin" ".local"
-remove_binaries_in_dir "${HOME_DIR}/.cargo/bin" ".cargo"
+remove_binaries_in_dir "${HOME_DIR}/.local/libexec" ".local" "libexec" "owo-printd"
+remove_binaries_in_dir "${HOME_DIR}/.local/bin" ".local" "bin" "owo-print" "owo-printd"
+remove_binaries_in_dir "${HOME_DIR}/.cargo/bin" ".cargo" "bin" "owo-print" "owo-printd"
 if [ "$ISOLATED_HOME" -eq 0 ]; then
-  remove_binaries_in_dir "/opt/homebrew/bin"
-  remove_binaries_in_dir "/usr/local/bin"
+  remove_binaries_in_dir "/opt/homebrew/opt/owo-print/libexec" "" "" "owo-printd"
+  remove_binaries_in_dir "/usr/local/opt/owo-print/libexec" "" "" "owo-printd"
+  remove_binaries_in_dir "/opt/homebrew/bin" "" "" "owo-print" "owo-printd"
+  remove_binaries_in_dir "/usr/local/bin" "" "" "owo-print" "owo-printd"
 fi
 
 # --- Tier-1: Remove runtime socket & service descriptor (keep user data/config) ---

@@ -19,12 +19,47 @@ use owo_print_cli::daemon::{
     set_current_thread_utility_qos, slicer_from_config,
 };
 use owo_print_cli::descriptor::write_descriptor;
+use owo_print_cli::fleet_cmd;
 use owo_print_cli::ipc::{LAUNCHD_CONTROL_SOCKET_NAME, UnixIpcListener};
 use owo_print_cli::mux_bridge::spawn_mux_bridge_if_enabled;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
 use owo_print_cli::terminal_bridge::spawn_terminal_bridge_if_enabled;
-use owo_print_core::{CredentialStore, MacOsKeychainStore};
+use owo_print_core::{AccessCode, CredentialStore, FleetConfig, MacOsKeychainStore, PrinterId};
+
+/// Crate version, printed by `--version`.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Usage text for `--help` / `-h`.
+const HELP_TEXT: &str = "\
+owo-printd — 100% local, LAN-only 3D printer daemon for Apple Silicon Macs (The OwO Line)
+
+USAGE:
+  owo-printd [OPTIONS]
+
+OPTIONS:
+  --launchd                    Adopt the launchd-activated control.sock file descriptor
+  --pair-keychain <PRINTER_ID> Store a printer's Access Code (or Moonraker API key) directly
+                               in the macOS Keychain via hidden prompt / stdin (never argv/IPC)
+  -V, --version                Show version information
+  -h, --help                   Show this help message
+
+User commands run through the unified `owo` CLI (`owo print <action>`, `owo ui print`,
+`owo mcp --service print`).
+";
+
+/// Parsed `owo-printd` invocation mode.
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonAction {
+    /// Serve the daemon (optionally adopting the `launchd` socket).
+    Serve { launchd: bool },
+    /// Print `--version` output and exit 0.
+    Version,
+    /// Print `--help` output and exit 0.
+    Help,
+    /// Interactively store a printer's Access Code in macOS Keychain and exit 0.
+    PairKeychain(String),
+}
 
 /// Gap between plate-watch sweeps of printers with a `Printing` plate.
 // shortcut: a job that prepares, runs and ends inside one gap is never seen started, so its
@@ -48,20 +83,54 @@ fn main() -> ExitCode {
     }
 }
 
-/// Parses `owo-printd` CLI flags (`--launchd`).
-fn parse_launchd_flag<I: IntoIterator<Item = String>>(args: I) -> Result<bool, String> {
-    let mut launchd = false;
-    for arg in args {
-        match arg.as_str() {
-            "--launchd" => launchd = true,
-            other => {
-                return Err(format!(
-                    "unknown argument '{other}' (usage: owo-printd [--launchd])"
-                ));
-            }
+/// Parses `owo-printd` CLI flags (`--launchd`, `--pair-keychain <PRINTER_ID>`, `-V`/`--version`,
+/// `-h`/`--help`).
+fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<DaemonAction, String> {
+    let collected: Vec<String> = args.into_iter().collect();
+    match collected.as_slice() {
+        [] => Ok(DaemonAction::Serve { launchd: false }),
+        [flag] if flag == "--launchd" => Ok(DaemonAction::Serve { launchd: true }),
+        [flag] if flag == "-V" || flag == "--version" => Ok(DaemonAction::Version),
+        [flag] if flag == "-h" || flag == "--help" => Ok(DaemonAction::Help),
+        [flag, id] if flag == "--pair-keychain" => Ok(DaemonAction::PairKeychain(id.clone())),
+        [flag] if flag == "--pair-keychain" => {
+            Err("--pair-keychain requires <PRINTER_ID>".to_owned())
         }
+        _ => Err(
+            "unrecognized arguments (usage: owo-printd [--launchd | --pair-keychain <PRINTER_ID> | --version | --help])"
+                .to_owned(),
+        ),
     }
-    Ok(launchd)
+}
+
+/// Validates `raw_id` against `fleet`, reads an Access Code via `read_code` (hidden prompt /
+/// stdin), and stores it in `store` under the printer's `keychain_account` (or `serial`) without
+/// logging or echoing the secret.
+fn pair_keychain_with<F>(
+    raw_id: &str,
+    fleet: &FleetConfig,
+    store: &dyn CredentialStore,
+    mut read_code: F,
+) -> Result<String, String>
+where
+    F: FnMut() -> Result<AccessCode, String>,
+{
+    let id = PrinterId::parse(raw_id)
+        .map_err(|_| "<PRINTER_ID> must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_owned())?;
+    let profile = fleet
+        .printers
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "printer not found in print.toml".to_owned())?;
+    let account = profile
+        .keychain_account
+        .as_deref()
+        .unwrap_or(&profile.serial);
+    let code = read_code()?;
+    store
+        .set_access_code(account, &code)
+        .map_err(|err| format!("keychain store failed: {err}"))?;
+    Ok(format!("stored macOS Keychain access code for {id}\n"))
 }
 
 /// Loads the fleet, registers one lazy backend per `bambu-lan` printer, binds (or adopts via
@@ -73,7 +142,28 @@ fn parse_launchd_flag<I: IntoIterator<Item = String>>(args: I) -> Result<bool, S
 /// Fails only when paths resolve badly, the socket cannot bind/adopt, or the descriptor cannot be
 /// written; per-connection errors are logged and the loop keeps going.
 fn run() -> Result<(), String> {
-    let launchd = parse_launchd_flag(std::env::args().skip(1))?;
+    let launchd = match parse_cli_args(std::env::args().skip(1))? {
+        DaemonAction::Version => {
+            println!("owo-printd {VERSION}");
+            return Ok(());
+        }
+        DaemonAction::Help => {
+            print!("{HELP_TEXT}");
+            return Ok(());
+        }
+        DaemonAction::PairKeychain(raw_id) => {
+            let paths = Paths::from_env().map_err(|err| err.to_string())?;
+            let (fleet, config_error) = load_fleet(&paths.print_config());
+            if let Some(err) = config_error {
+                return Err(format!("print.toml invalid: {err}"));
+            }
+            let store = MacOsKeychainStore::new();
+            let msg = pair_keychain_with(&raw_id, &fleet, &store, fleet_cmd::prompt_access_code)?;
+            print!("{msg}");
+            return Ok(());
+        }
+        DaemonAction::Serve { launchd } => launchd,
+    };
     let paths = Paths::from_env().map_err(|err| err.to_string())?;
     let (fleet, config_error) = load_fleet(&paths.print_config());
     // A bad socket_path stops the daemon rather than binding somewhere the user didn't ask.
@@ -202,4 +292,104 @@ fn run() -> Result<(), String> {
     }
     eprintln!("owo-printd: drained cleanly, exiting 0");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owo_print_core::InMemoryCredentialStore;
+
+    fn args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_daemon_cli_flags() {
+        assert_eq!(
+            parse_cli_args(args(&[])),
+            Ok(DaemonAction::Serve { launchd: false })
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--launchd"])),
+            Ok(DaemonAction::Serve { launchd: true })
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--version"])),
+            Ok(DaemonAction::Version)
+        );
+        assert_eq!(parse_cli_args(args(&["-V"])), Ok(DaemonAction::Version));
+        assert_eq!(parse_cli_args(args(&["--help"])), Ok(DaemonAction::Help));
+        assert_eq!(parse_cli_args(args(&["-h"])), Ok(DaemonAction::Help));
+        assert_eq!(
+            parse_cli_args(args(&["--pair-keychain", "h2c-desk"])),
+            Ok(DaemonAction::PairKeychain("h2c-desk".to_owned()))
+        );
+        assert!(parse_cli_args(args(&["--pair-keychain"])).is_err());
+        assert!(parse_cli_args(args(&["--launchd", "--version"])).is_err());
+        assert!(parse_cli_args(args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn pair_keychain_stores_secret_without_echoing_it() -> Result<(), Box<dyn std::error::Error>> {
+        let fleet = FleetConfig::from_toml(
+            r#"
+schema_version = 1
+default_printer = "h2c-desk"
+
+[printers.h2c-desk]
+label = "H2C Desk"
+lan_ip = "192.168.1.50"
+serial = "01P00A450100001"
+model = "bambu-h2c"
+backend = "bambu-lan"
+
+[printers.studio]
+label = "Studio H2C"
+lan_ip = "192.168.1.51"
+serial = "01P00A450100002"
+keychain_account = "studio-h2c"
+model = "bambu-h2c"
+backend = "bambu-lan"
+"#,
+        )?;
+        let store = InMemoryCredentialStore::new();
+        let secret = "12345678";
+        let out = pair_keychain_with("h2c-desk", &fleet, &store, || {
+            AccessCode::new(secret.to_owned()).map_err(|err| err.to_string())
+        })?;
+        assert!(out.contains("h2c-desk"), "output: {out}");
+        assert!(!out.contains(secret), "output must never echo access code");
+        let stored = store
+            .get_access_code("01P00A450100001")?
+            .ok_or("expected stored access code for serial")?;
+        assert_eq!(stored.expose_secret(), secret);
+
+        // When keychain_account is set, pairing stores under keychain_account.
+        pair_keychain_with("studio", &fleet, &store, || {
+            AccessCode::new("87654321".to_owned()).map_err(|err| err.to_string())
+        })?;
+        let studio_stored = store
+            .get_access_code("studio-h2c")?
+            .ok_or("expected stored access code for keychain_account")?;
+        assert_eq!(studio_stored.expose_secret(), "87654321");
+
+        // Unknown printer fails closed without prompting.
+        assert!(
+            pair_keychain_with("missing", &fleet, &store, || {
+                Err("must not prompt for unknown printer".to_owned())
+            })
+            .is_err()
+        );
+
+        let err = pair_keychain_with("../bad-secret", &fleet, &store, || {
+            Err("must not prompt on invalid id".to_owned())
+        })
+        .err()
+        .ok_or("expected invalid id error")?;
+        assert!(
+            !err.contains("../bad-secret"),
+            "error must not quote rejected input: {err}"
+        );
+        Ok(())
+    }
 }

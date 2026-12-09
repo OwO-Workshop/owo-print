@@ -16,9 +16,7 @@ use common::{
 };
 use owo_print_cli::ipc::ToolCallResult;
 use owo_print_cli::paths::Paths;
-use owo_print_cli::queue_cmd;
 use owo_print_cli::queue_store::QueueStore;
-use owo_print_cli::queue_tools::tool_result;
 use owo_print_cli::service::PrintService;
 use owo_print_core::{
     ApprovalDecision, ApprovalId, ApprovalStatus, FleetConfig, GcodeState, PlateReadiness,
@@ -331,13 +329,9 @@ fn klipper_gcode_heater_targets_are_held_to_the_model_caps() -> TestResult {
     Ok(())
 }
 
-/// Runs `owo-print queue <args>` with `service` standing in for the daemon socket.
+/// Runs a `owo_print_queue_*` tool call against `service`.
 fn queue(service: &PrintService, args: &[&str]) -> Result<Value, String> {
-    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let out = queue_cmd::run(&args, &mut |tool, tool_args| {
-        tool_result(service.call(tool, tool_args))
-    })?;
-    serde_json::from_str(&out).map_err(|err| err.to_string())
+    common::call_queue(service, args)
 }
 
 #[test]
