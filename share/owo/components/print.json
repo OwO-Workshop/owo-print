@@ -5,6 +5,7 @@
   "binary_path": "libexec/owo-printd",
   "direct_socket": "~/Library/Application Support/owo/print/control.sock",
   "config_file": "print.toml",
+  "config_schema_path": "share/owo/schemas/print.schema.json",
   "default_policy_tier": "off",
   "purge_metadata": {
     "runtime_dir": "print",

@@ -50,7 +50,17 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          components: rustfmt, clippy
           targets: aarch64-apple-darwin
+
+      - name: Install cargo-deny (Apple Silicon native)
+        uses: taiki-e/install-action@3d36addfaf2da3693f98adde65f3f040f0bcdf73 # cargo-deny
+
+      - name: Run CI checks (License, ADR-0002, fmt, clippy, test, cargo-deny)
+        run: |
+          set -euo pipefail
+          cargo deny --version
+          /bin/bash ./scripts/ci.sh
 
       - name: Build arm64 release daemon
         env:
@@ -66,29 +76,53 @@ jobs:
           echo "Built binary version: ${VER_OUT}"
           printf '%s\n' "$VER_OUT" | grep -qF "$VERSION"
 
-      - name: Sign binaries with Developer ID (when configured)
+      - name: Sign and notarize binary with Developer ID
         env:
+          TAG_NAME: ${{ github.ref_name }}
           CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
-          if [ -z "$CERT_P12_B64" ] && [ -z "$CERT_PASS" ] && [ -z "$SIGN_IDENTITY" ]; then
-            echo "Developer ID signing secrets not configured; keeping ad-hoc signature for pre-1.0 build."
-            exit 0
+          missing=()
+          [ -n "$CERT_P12_B64" ] || missing+=("APPLE_DEVELOPER_ID_CERT_P12")
+          [ -n "$CERT_PASS" ] || missing+=("APPLE_DEVELOPER_ID_CERT_PASSWORD")
+          [ -n "$SIGN_IDENTITY" ] || missing+=("APPLE_DEVELOPER_ID_IDENTITY")
+          [ -n "$NOTARY_KEY_P8_B64" ] || missing+=("APPLE_NOTARY_KEY_P8_BASE64")
+          [ -n "$NOTARY_KEY_ID" ] || missing+=("APPLE_NOTARY_KEY_ID")
+          [ -n "$NOTARY_ISSUER_ID" ] || missing+=("APPLE_NOTARY_ISSUER_ID")
+
+          if [ "${#missing[@]}" -eq 6 ]; then
+            case "$TAG_NAME" in
+              v0.*)
+                echo "Developer ID signing and notarization secrets not configured; keeping ad-hoc signature for pre-1.0 build (${TAG_NAME})."
+                exit 0
+                ;;
+              *)
+                echo "ERROR: v1.0+ release (${TAG_NAME}) requires Apple Developer ID signing and notarization secrets (${missing[*]})." >&2
+                exit 1
+                ;;
+            esac
           fi
-          if [ -z "$CERT_P12_B64" ] || [ -z "$CERT_PASS" ] || [ -z "$SIGN_IDENTITY" ]; then
-            echo "ERROR: Partial Developer ID signing secrets configured; all three (APPLE_DEVELOPER_ID_CERT_P12, APPLE_DEVELOPER_ID_CERT_PASSWORD, APPLE_DEVELOPER_ID_IDENTITY) are required." >&2
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: Partial Apple Developer ID signing/notarization secrets configured; missing: ${missing[*]}" >&2
             exit 1
           fi
 
           KEYCHAIN_PATH="${RUNNER_TEMP}/owo-print-release.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          printf '::add-mask::%s\n' "$KEYCHAIN_PASS"
           P12_PATH="${RUNNER_TEMP}/dev-id.p12"
-          trap 'rm -f "$P12_PATH"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
+          NOTARY_KEY_PATH="${RUNNER_TEMP}/notary-api-key.p8"
+          NOTARY_ZIP="${RUNNER_TEMP}/owo-printd-notary.zip"
+          trap 'rm -f "$P12_PATH" "$NOTARY_KEY_PATH" "$NOTARY_ZIP"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
 
           umask 077
-          printf '%s' "$CERT_P12_B64" | base64 --decode > "$P12_PATH"
+          printf '%s' "$CERT_P12_B64" | tr -d '[:space:]' | base64 --decode > "$P12_PATH"
+          printf '%s' "$NOTARY_KEY_P8_B64" | tr -d '[:space:]' | base64 --decode > "$NOTARY_KEY_PATH"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
@@ -100,6 +134,13 @@ jobs:
           codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$BIN_PATH"
           codesign --verify --deep --strict --verbose=2 "$BIN_PATH"
 
+          ditto -c -k --keepParent "$BIN_PATH" "$NOTARY_ZIP"
+          xcrun notarytool submit "$NOTARY_ZIP" \
+            --key "$NOTARY_KEY_PATH" \
+            --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER_ID" \
+            --wait
+
       - name: Package release tarball
         id: package
         env:
@@ -109,12 +150,14 @@ jobs:
           STAGE_NAME="owo-print-${VERSION}-aarch64-apple-darwin"
           TARBALL="${STAGE_NAME}.tar.gz"
           rm -rf dist stage
-          mkdir -p "dist" "stage/${STAGE_NAME}/libexec" "stage/${STAGE_NAME}/launchd" "stage/${STAGE_NAME}/share/owo/components"
+          mkdir -p "dist" "stage/${STAGE_NAME}/libexec" "stage/${STAGE_NAME}/launchd" "stage/${STAGE_NAME}/share/owo/components" "stage/${STAGE_NAME}/share/owo/schemas"
           cp target/aarch64-apple-darwin/release/owo-printd "stage/${STAGE_NAME}/libexec/owo-printd"
           chmod 755 "stage/${STAGE_NAME}/libexec/owo-printd"
           cp launchd/dev.constdecimalserrno.owo-printd.plist "stage/${STAGE_NAME}/launchd/dev.constdecimalserrno.owo-printd.plist"
           cp share/owo/components/print.json "stage/${STAGE_NAME}/share/owo/components/print.json"
           chmod 644 "stage/${STAGE_NAME}/share/owo/components/print.json"
+          cp .owo-spec/schemas/v1/print.schema.json "stage/${STAGE_NAME}/share/owo/schemas/print.schema.json"
+          chmod 644 "stage/${STAGE_NAME}/share/owo/schemas/print.schema.json"
           cp scripts/uninstall.sh "stage/${STAGE_NAME}/uninstall.sh"
           chmod 755 "stage/${STAGE_NAME}/uninstall.sh"
           cp LICENSE "stage/${STAGE_NAME}/LICENSE"

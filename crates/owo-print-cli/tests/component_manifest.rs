@@ -147,6 +147,14 @@ fn component_manifest_conforms_to_spec_schema_and_runtime_paths() -> TestResult 
     assert_eq!(config_file, expected_config_file);
     assert_eq!(config_file, format!("{service_id}.toml"));
 
+    // config_schema_path points to packaged print.schema.json without traversal
+    let config_schema_path = manifest["config_schema_path"]
+        .as_str()
+        .ok_or("config_schema_path must be a string")?;
+    assert_eq!(config_schema_path, "share/owo/schemas/print.schema.json");
+    assert!(!config_schema_path.is_empty() && config_schema_path.len() <= 512);
+    assert!(!has_parent_traversal(config_schema_path));
+
     // default_policy_tier is fail-closed ("off") and valid per schema enum
     let tier = manifest["default_policy_tier"]
         .as_str()
@@ -258,11 +266,89 @@ fn component_manifest_conforms_to_spec_schema_and_runtime_paths() -> TestResult 
         );
     }
 
-    // Verify release workflow packages share/owo/components/print.json
+    // Verify release workflow packages share/owo/components/print.json and print.schema.json
     let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml"))?;
     assert!(
         release_yml.contains("share/owo/components/print.json"),
         "release.yml must package share/owo/components/print.json"
+    );
+    assert!(
+        release_yml.contains(".owo-spec/schemas/v1/print.schema.json")
+            && release_yml.contains("stage/${STAGE_NAME}/share/owo/schemas/print.schema.json"),
+        "release.yml must stage .owo-spec/schemas/v1/print.schema.json to share/owo/schemas/print.schema.json"
+    );
+
+    Ok(())
+}
+
+fn assert_third_party_actions_sha_pinned(workflow_path: &Path) -> TestResult {
+    let raw = fs::read_to_string(workflow_path)?;
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("- uses:")
+            .or_else(|| trimmed.strip_prefix("uses:"))
+        else {
+            continue;
+        };
+        let target = rest.trim().split('#').next().unwrap_or("").trim();
+        if target.starts_with("OwO-Workshop/") {
+            continue;
+        }
+        let Some((action, rev)) = target.split_once('@') else {
+            return Err(format!(
+                "{}:{}: uses entry missing '@': {target}",
+                workflow_path.display(),
+                idx + 1
+            )
+            .into());
+        };
+        assert!(
+            rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{}:{}: third-party action '{action}' must be pinned to a 40-char commit SHA, got '{rev}'",
+            workflow_path.display(),
+            idx + 1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn workflows_enforce_sha_pinning_ci_gate_and_notarization() -> TestResult {
+    let root = repo_root();
+    let ci_path = root.join(".github/workflows/ci.yml");
+    let release_path = root.join(".github/workflows/release.yml");
+
+    assert_third_party_actions_sha_pinned(&ci_path)?;
+    assert_third_party_actions_sha_pinned(&release_path)?;
+
+    let release_yml = fs::read_to_string(&release_path)?;
+    let ci_pos = release_yml
+        .find("./scripts/ci.sh")
+        .ok_or("release.yml must run ./scripts/ci.sh")?;
+    let pkg_pos = release_yml
+        .find("Package release tarball")
+        .ok_or("release.yml missing Package release tarball step")?;
+    assert!(
+        ci_pos < pkg_pos,
+        "release.yml must run ./scripts/ci.sh before packaging"
+    );
+
+    assert!(
+        release_yml.contains("ditto -c -k")
+            && release_yml.contains("xcrun notarytool submit")
+            && release_yml.contains("--wait"),
+        "release.yml must notarize owo-printd via ditto -c -k and xcrun notarytool submit --wait"
+    );
+    assert!(
+        release_yml.contains("APPLE_NOTARY_KEY_P8_BASE64")
+            && release_yml.contains("APPLE_NOTARY_KEY_ID")
+            && release_yml.contains("APPLE_NOTARY_ISSUER_ID"),
+        "release.yml must wire Apple notarization secrets"
+    );
+    assert!(
+        release_yml.contains("v0.*") && release_yml.contains("v1.0+"),
+        "release.yml must fail closed on v1.*+ tags when signing/notarization secrets are unset"
     );
 
     Ok(())
