@@ -386,7 +386,7 @@ fn descriptor_is_0600_in_0700_dir_and_matches_service_descriptor_shape() -> Test
     );
 
     let user_home = Paths {
-        home: dir.path().to_path_buf(),
+        home: Path::new("/var/empty").to_path_buf(),
         is_user_home: true,
         config_dir_override: None,
         socket_override: None,

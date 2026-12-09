@@ -110,12 +110,17 @@ impl Paths {
     }
 
     /// `[daemon].socket_path`, else `~/Library/Application Support/owo/print/control.sock`
-    /// (Service RPC v1 socket).
+    /// (falling back to `<confstr(_CS_DARWIN_USER_TEMP_DIR)>/owo/print/control.sock` when the
+    /// default path exceeds macOS's 103-byte `sun_path` cap per `SPEC.md` §2.1).
     #[must_use]
     pub fn socket(&self) -> PathBuf {
-        self.socket_override
-            .clone()
-            .unwrap_or_else(|| self.support_dir().join("print").join("control.sock"))
+        let default = self.support_dir().join("print").join("control.sock");
+        crate::ipc::resolve_print_socket_path_with(
+            self.socket_override.as_deref(),
+            &default,
+            crate::ipc::darwin_user_temp_dir().as_deref(),
+        )
+        .unwrap_or_else(|_| self.socket_override.clone().unwrap_or(default))
     }
 
     /// Private dir for bed camera snapshots referenced by approval cards.
@@ -160,14 +165,16 @@ impl Paths {
         self.support_dir().join("mcp").join("audit.jsonl")
     }
 
-    /// Socket path as written into the descriptor: `~/…` for the real home's default socket,
-    /// else absolute.
+    /// Socket path as written into the descriptor: `~/…` for the real home's default socket
+    /// (when not redirected to `_CS_DARWIN_USER_TEMP_DIR`), else absolute.
     #[must_use]
     pub fn socket_display(&self) -> String {
-        if self.is_user_home && self.socket_override.is_none() {
+        let resolved = self.socket();
+        let default = self.support_dir().join("print").join("control.sock");
+        if self.is_user_home && self.socket_override.is_none() && resolved == default {
             DEFAULT_SOCKET_DISPLAY.to_owned()
         } else {
-            self.socket().display().to_string()
+            resolved.display().to_string()
         }
     }
 }

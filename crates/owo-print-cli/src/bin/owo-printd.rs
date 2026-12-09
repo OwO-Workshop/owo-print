@@ -13,7 +13,7 @@ use owo_print_cli::daemon::{
     set_current_thread_utility_qos, slicer_from_config,
 };
 use owo_print_cli::descriptor::write_descriptor;
-use owo_print_cli::ipc::UnixIpcListener;
+use owo_print_cli::ipc::{LAUNCHD_CONTROL_SOCKET_NAME, UnixIpcListener};
 use owo_print_cli::mux_bridge::spawn_mux_bridge_if_enabled;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
@@ -39,14 +39,31 @@ fn main() -> ExitCode {
     }
 }
 
-/// Loads the fleet, registers one lazy backend per `bambu-lan` printer, binds the control
-/// socket, publishes the descriptor, then serves forever.
+/// Parses `owo-printd` CLI flags (`--launchd`).
+fn parse_launchd_flag<I: IntoIterator<Item = String>>(args: I) -> Result<bool, String> {
+    let mut launchd = false;
+    for arg in args {
+        match arg.as_str() {
+            "--launchd" => launchd = true,
+            other => {
+                return Err(format!(
+                    "unknown argument '{other}' (usage: owo-printd [--launchd])"
+                ));
+            }
+        }
+    }
+    Ok(launchd)
+}
+
+/// Loads the fleet, registers one lazy backend per `bambu-lan` printer, binds (or adopts via
+/// `launchd`) the control socket, publishes the descriptor, then serves forever.
 ///
 /// A broken `print.toml`, a printer without a backend, or a missing slicer degrades the service
 /// instead of stopping it.
-/// Fails only when paths resolve badly, the socket cannot bind, or the descriptor cannot be
+/// Fails only when paths resolve badly, the socket cannot bind/adopt, or the descriptor cannot be
 /// written; per-connection errors are logged and the loop keeps going.
 fn run() -> Result<(), String> {
+    let launchd = parse_launchd_flag(std::env::args().skip(1))?;
     let paths = Paths::from_env().map_err(|err| err.to_string())?;
     let (fleet, config_error) = load_fleet(&paths.print_config());
     // A bad socket_path stops the daemon rather than binding somewhere the user didn't ask.
@@ -66,7 +83,12 @@ fn run() -> Result<(), String> {
         Err(err) => eprintln!("owo-printd: slicing disabled: {err}"),
     }
 
-    let listener = UnixIpcListener::bind(&paths.socket()).map_err(|err| err.to_string())?;
+    let listener = if launchd {
+        UnixIpcListener::from_launchd(LAUNCHD_CONTROL_SOCKET_NAME, &paths.socket())
+            .map_err(|err| err.to_string())?
+    } else {
+        UnixIpcListener::bind(&paths.socket()).map_err(|err| err.to_string())?
+    };
     write_descriptor(&paths).map_err(|err| format!("service descriptor: {err}"))?;
     eprintln!("owo-printd: listening on {}", listener.path().display());
 

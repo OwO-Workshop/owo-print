@@ -26,6 +26,7 @@ path = "src/bin/owo-printd.rs"
 
 [dependencies]
 libc.workspace = true
+owo-ctl = { version = "0.1.0", path = "../../.owo-spec/crates/owo-ctl" }
 owo-print-bambu.workspace = true
 owo-print-core.workspace = true
 owo-print-slicer.workspace = true
