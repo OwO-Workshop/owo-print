@@ -29,5 +29,9 @@ An individually selectable hotend/nozzle assembly on a multi-hotend Bambu Lab H2
 _Avoid_: Extruder slot, generic nozzle
 
 **Physical Safety Gate**:
-The mandatory Pillar 5 `prompt-user` barrier covering `start_print`, `set_temps`, `stop_print`, and `send_gcode`. Every physical action stages a 1-click human **Micro-Approval Card** in `owo ui print` showing a fresh bed camera frame, current/target temperatures, and Vortek/AMS filament mapping before transmitting any printer command.
+The mandatory Pillar 5 `prompt-user` barrier (`RiskTier::Physical`, `requires_approval = true`) covering all 10 physical and build-plate gate actions (`upload_and_start_print`, `pause_print`, `resume_print`, `stop_print`, `set_temps`, `set_chamber_light`, `set_speed_profile`, `send_gcode`, `queue_start_next`, `queue_confirm_plate_cleared`). Every action stages a 1-click human **Micro-Approval Card** via `OwodApprovalQueue` in the unified `~/Library/Application Support/owo/approvals/` store (falling back to `~/Library/Application Support/owo/print/approvals/` when `owod` is absent) for `owo ui print`, showing a fresh bed camera frame, current/target temperatures, and Vortek/AMS filament mapping before transmitting any printer command.
 _Avoid_: Confirmation popup, warning dialog, bypass flag
+
+**StateTable**:
+The `owod` control-plane state store (`state.publish`) where `owo-printd` publishes bounded (`<= 4_096` bytes), metadata-only per-printer (`printer.<id>`) and aggregate (`fleet`) snapshots using the canonical 6-state `SummaryState` (`idle | thinking | working | happy | alert | sleeping`). While `owod` is connected, `[mux_bridge]` direct `control.sock` pushes to `OwO Mux` are suppressed to avoid duplicate updates, resuming automatically as a standalone fallback when `owod` is absent.
+_Avoid_: Telemetry dump, binary blob store, duplicate push

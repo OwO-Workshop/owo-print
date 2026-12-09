@@ -135,9 +135,10 @@ where
     Ok(format!("stored macOS Keychain access code for {id}\n"))
 }
 
-/// Loads the fleet, registers one lazy backend per `bambu-lan` printer, binds (or adopts via
-/// `launchd`) the control socket, spawns the optional `owod.sock` client and standalone `kqueue`
-/// config watcher, then serves until `update.drain` exits cleanly.
+/// Loads the fleet, registers one lazy backend per configured printer (`bambu-lan` or
+/// `klipper-moonraker`), binds (or adopts via `launchd`) the control socket, spawns the optional
+/// `owod.sock` client and standalone `kqueue` config watcher, then serves until `update.drain`
+/// exits cleanly.
 ///
 /// A broken `print.toml`, a printer without a backend, or a missing slicer degrades the service
 /// instead of stopping it.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The 27 `owo_print_*` tools advertised over `service/describe` and `owo-print mcp`.
+//! The 27 `owo_print_*` tools advertised over `service/describe` and `owo mcp --service print`.
 //!
 //! Read tools are `read_only: true, destructive: false`. Physical tools are
 //! `read_only: false, destructive: false`: calling one only stages a Micro-Approval Card. The
