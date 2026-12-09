@@ -187,6 +187,12 @@ impl PrintService {
         }
     }
 
+    /// Process uptime in whole seconds since this `PrintService` was constructed.
+    #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
     /// Registers a lazy backend for every printer ([`backend_for_profile`]), reading secrets
     /// from `credentials` only when a connection is made.
     ///
