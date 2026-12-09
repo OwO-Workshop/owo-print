@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use common::{FLEET_TOML, SimBackend, TestDir, TestResult, fleet};
 use owo_ctl::{
     AbilityManifest, BackoffConfig, CommandInvokeParams, CommandInvokeResult, ConfigChangedParams,
-    ConfigFile, CtlServerSession, CtlUnixListener, Envelope, ErrorCode, EventEmitParams,
-    EventTopic, HelloSnapshot, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, PeerAuthPolicy, PeerRole,
-    RegisterParams, RegisterResult, RiskTier, ServerConfig, ThemePreset, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, read_frame, write_frame,
+    CtlServerSession, CtlUnixListener, Envelope, ErrorCode, EventEmitParams, HelloSnapshot,
+    MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, PeerAuthPolicy, PeerRole, RegisterParams,
+    RegisterResult, RiskTier, ServerConfig, ThemePreset, UpdateDrainParams, UpdateDrainResult,
+    UpdatePrepareParams, UpdatePrepareResult, read_frame, write_frame,
 };
 use owo_print_cli::ctl_client::{
     ClientPhase, CtlClientConfig, LiveService, spawn_config_watcher, spawn_ctl_client,
@@ -712,7 +712,7 @@ fn long_running_slice_does_not_block_ping_pong_or_health_report() -> TestResult 
             Envelope::Notify { method, params, .. } if method == "event.emit" => {
                 let ev: EventEmitParams = serde_json::from_value(Value::Object(params))?;
                 ev.validate()?;
-                assert_eq!(ev.topic, EventTopic::PrintJobState);
+                assert_eq!(ev.topic, "print.job.state");
                 assert_eq!(ev.payload.get("job_id"), Some(&json!(job_id)));
                 assert_eq!(ev.payload.get("state"), Some(&json!("completed")));
                 let encoded = serde_json::to_vec(&ev.payload)?;
@@ -865,7 +865,7 @@ lan_ip = "192.168.1.50"
     write_atomic_private(&paths.print_config(), single_toml.as_bytes())?;
     let b3 = "a".repeat(64);
     let ev = ConfigChangedParams {
-        file: ConfigFile::PrintToml,
+        file: "print.toml".to_owned(),
         generation: 1,
         blake3: b3.clone(),
         changed_keys: vec!["printers".to_owned()],

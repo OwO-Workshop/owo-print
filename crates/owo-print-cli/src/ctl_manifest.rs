@@ -9,14 +9,13 @@
 
 use owo_ctl::{
     AbilityManifest, CommandSpec, EventSpec, MAX_SUN_PATH_BYTES, RegisterParams, RiskTier,
-    SurfaceKind, SurfaceSpec,
+    SurfaceSpec,
 };
 use owo_print_core::FleetConfig;
 use serde_json::{Map, Value, json};
 
 use crate::catalog;
-use crate::descriptor::SERVICE_NAME;
-use crate::paths::Paths;
+use crate::paths::{Paths, SERVICE_NAME};
 
 /// Canonical `owo-ctl/v1` event topic emitted for print/slice job state transitions.
 pub const PRINT_JOB_STATE_TOPIC: &str = "print.job.state";
@@ -171,7 +170,7 @@ pub fn build_ability_manifest(fleet: &FleetConfig) -> AbilityManifest {
 
     let mut surfaces = Vec::with_capacity(1 + fleet.printers.len().min(63));
     surfaces.push(SurfaceSpec {
-        surface: SurfaceKind::Print,
+        surface: SERVICE_NAME.to_owned(),
         path: None,
         title: "OwO Print".to_owned(),
         description:
@@ -188,7 +187,7 @@ pub fn build_ability_manifest(fleet: &FleetConfig) -> AbilityManifest {
             64,
         );
         surfaces.push(SurfaceSpec {
-            surface: SurfaceKind::Print,
+            surface: SERVICE_NAME.to_owned(),
             path: Some(printer.id.as_str().to_owned()),
             title,
             description: format!("Live status, camera, and approvals for {}.", printer.id),

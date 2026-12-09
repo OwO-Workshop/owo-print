@@ -109,10 +109,12 @@ jobs:
           STAGE_NAME="owo-print-${VERSION}-aarch64-apple-darwin"
           TARBALL="${STAGE_NAME}.tar.gz"
           rm -rf dist stage
-          mkdir -p "dist" "stage/${STAGE_NAME}/libexec" "stage/${STAGE_NAME}/launchd"
+          mkdir -p "dist" "stage/${STAGE_NAME}/libexec" "stage/${STAGE_NAME}/launchd" "stage/${STAGE_NAME}/share/owo/components"
           cp target/aarch64-apple-darwin/release/owo-printd "stage/${STAGE_NAME}/libexec/owo-printd"
           chmod 755 "stage/${STAGE_NAME}/libexec/owo-printd"
           cp launchd/dev.constdecimalserrno.owo-printd.plist "stage/${STAGE_NAME}/launchd/dev.constdecimalserrno.owo-printd.plist"
+          cp share/owo/components/print.json "stage/${STAGE_NAME}/share/owo/components/print.json"
+          chmod 644 "stage/${STAGE_NAME}/share/owo/components/print.json"
           cp scripts/uninstall.sh "stage/${STAGE_NAME}/uninstall.sh"
           chmod 755 "stage/${STAGE_NAME}/uninstall.sh"
           cp LICENSE "stage/${STAGE_NAME}/LICENSE"

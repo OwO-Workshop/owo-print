@@ -14,15 +14,19 @@ pub const ENV_PRINT_HOME: &str = "OWO_PRINT_HOME";
 /// Replaces `~/.config/owo` (same variable as `owo-control`'s `owo-config`).
 pub const ENV_CONFIG_DIR: &str = "OWO_CONFIG_DIR";
 
-/// Canonical descriptor value for the default socket (`owo-control` expands `~`).
+/// Canonical service identifier for OwO Print (`owo-ctl/v1`, Service RPC v1, and
+/// `share/owo/components/print.json`).
+pub const SERVICE_NAME: &str = "print";
+
+/// Canonical display value for the default direct socket (`owo-control` expands `~`).
 pub const DEFAULT_SOCKET_DISPLAY: &str = "~/Library/Application Support/owo/print/control.sock";
 
-/// All filesystem locations used by `owo-printd` and `owo-print mcp`.
+/// All filesystem locations used by `owo-printd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     /// Validated absolute root (`OWO_PRINT_HOME` or `$HOME`) every path hangs off.
     pub home: PathBuf,
-    /// `true` when `home` is the real `$HOME` (descriptor then uses `~/…`).
+    /// `true` when `home` is the real `$HOME` (direct socket display then uses `~/…`).
     pub is_user_home: bool,
     /// `OWO_CONFIG_DIR` override for [`Paths::config_dir`].
     pub config_dir_override: Option<PathBuf>,
@@ -79,12 +83,6 @@ impl Paths {
     #[must_use]
     pub fn mcp_policy(&self) -> PathBuf {
         self.config_dir().join("mcp-policy.toml")
-    }
-
-    /// `~/.config/owo/services/print.json` (`owo mcp` discovery).
-    #[must_use]
-    pub fn service_descriptor(&self) -> PathBuf {
-        self.config_dir().join("services").join("print.json")
     }
 
     /// `~/Library/Application Support/owo`, shared by every OwO product.
@@ -169,8 +167,8 @@ impl Paths {
         self.support_dir().join("mcp").join("audit.jsonl")
     }
 
-    /// Socket path as written into the descriptor: `~/…` for the real home's default socket
-    /// (when not redirected to `_CS_DARWIN_USER_TEMP_DIR`), else absolute.
+    /// Socket path advertised over `owo-ctl/v1` `register.direct_socket_path`: `~/…` for the real
+    /// home's default socket (when not redirected to `_CS_DARWIN_USER_TEMP_DIR`), else absolute.
     #[must_use]
     pub fn socket_display(&self) -> String {
         let resolved = self.socket();

@@ -17,13 +17,12 @@ use std::time::{Duration, Instant};
 
 use owo_ctl::{
     BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult, ConfigChangedParams,
-    ConfigFile, CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams,
-    EventTopic, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams,
-    MAX_FRAME_BYTES, PING_INTERVAL_MS, PeerAuthPolicy, PeerRole, PollInterest, ReadinessState,
-    ReconnectMachine, ReconnectState, ServiceHealthStatus, SplitStream, SubsystemHealth,
-    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
-    UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready,
-    write_frame,
+    CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams,
+    HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES,
+    PING_INTERVAL_MS, PeerAuthPolicy, PeerRole, PollInterest, ReadinessState, ReconnectMachine,
+    ReconnectState, ServiceHealthStatus, SplitStream, SubsystemHealth, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
+    WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready, write_frame,
 };
 use owo_print_core::{
     CredentialStore, LanIpValidator, MAX_CONFIG_TOML_BYTES, PrinterId, system_unix_ms,
@@ -41,9 +40,8 @@ use crate::ctl_security::{
     validate_event_payload,
 };
 use crate::daemon::{set_current_thread_utility_qos, slicer_from_config};
-use crate::descriptor::SERVICE_NAME;
 use crate::fleet_cmd::{self, FleetEnv};
-use crate::paths::Paths;
+use crate::paths::{Paths, SERVICE_NAME};
 use crate::secure_fs::read_private_file;
 use crate::service::{PrintService, load_fleet};
 
@@ -90,7 +88,7 @@ enum ConfigDigest {
 #[derive(Debug)]
 struct ReloadState {
     last_print_toml: ConfigDigest,
-    last_config_changed: HashMap<ConfigFile, String>,
+    last_config_changed: HashMap<String, String>,
     generation: u64,
 }
 
@@ -213,10 +211,10 @@ impl LiveService {
             }
             state
                 .last_config_changed
-                .insert(params.file, params.blake3.clone());
+                .insert(params.file.clone(), params.blake3.clone());
         }
 
-        if params.file == ConfigFile::PrintToml {
+        if params.file == "print.toml" {
             self.reload_print_toml()
         } else {
             false
@@ -1118,7 +1116,7 @@ fn dispatch_async_job(
 fn emit_print_job_state(tx: &Sender<Envelope>, payload: Map<String, Value>) -> Result<(), String> {
     validate_event_payload(&payload)?;
     let event = EventEmitParams {
-        topic: EventTopic::PrintJobState,
+        topic: PRINT_JOB_STATE_TOPIC.to_owned(),
         source_service: SERVICE_NAME.to_owned(),
         payload,
     };

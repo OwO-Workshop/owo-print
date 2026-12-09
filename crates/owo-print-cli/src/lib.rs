@@ -11,7 +11,6 @@ pub mod ctl_client;
 pub mod ctl_manifest;
 pub mod ctl_security;
 pub mod daemon;
-pub mod descriptor;
 pub mod fleet_cmd;
 pub mod ipc;
 pub mod mux_bridge;
