@@ -37,7 +37,7 @@ klipper-moonraker: the webcam's TLS front, default 443).
 --access-code takes no value: the code (for klipper-moonraker, the Moonraker API key) is
 read from a hidden prompt (or one line of stdin) and stored in the macOS Keychain, never in
 print.toml.
-Restart owo-printd after a change; it reads print.toml only at startup.
+owo-printd hot-reloads print.toml automatically via kqueue and owod config.changed.
 ";
 
 /// Refusal for anything unparsable. Never quotes the argument: it could be a pasted secret.

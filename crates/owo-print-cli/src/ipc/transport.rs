@@ -306,6 +306,12 @@ impl UnixIpcListener {
         &self.path
     }
 
+    /// Returns the raw listener descriptor for readiness polling (`kqueue` / `wait_ready`).
+    #[must_use]
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.listener.as_raw_fd()
+    }
+
     /// Returns `true` when this listener bound the socket itself and may unlink its own `(dev, ino)` on drop.
     #[must_use]
     pub const fn owns_socket_file(&self) -> bool {
