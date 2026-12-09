@@ -111,14 +111,18 @@ impl Paths {
 
     /// `[daemon].socket_path`, else `~/Library/Application Support/owo/print/control.sock`
     /// (falling back to `<confstr(_CS_DARWIN_USER_TEMP_DIR)>/owo/print/control.sock` when the
-    /// default path exceeds macOS's 103-byte `sun_path` cap per `SPEC.md` §2.1).
+    /// real user home's default path exceeds macOS's 103-byte `sun_path` cap per `SPEC.md` §2.1).
     #[must_use]
     pub fn socket(&self) -> PathBuf {
         let default = self.support_dir().join("print").join("control.sock");
+        let darwin_tmp = self
+            .is_user_home
+            .then(crate::ipc::darwin_user_temp_dir)
+            .flatten();
         crate::ipc::resolve_print_socket_path_with(
             self.socket_override.as_deref(),
             &default,
-            crate::ipc::darwin_user_temp_dir().as_deref(),
+            darwin_tmp.as_deref(),
         )
         .unwrap_or_else(|_| self.socket_override.clone().unwrap_or(default))
     }

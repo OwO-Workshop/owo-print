@@ -16,12 +16,14 @@ use std::time::Duration;
 pub use owo_ctl::{MAX_SUN_PATH_BYTES, darwin_user_temp_dir};
 
 use crate::ipc::error::IpcError;
-use crate::ipc::peer::{PeerAuthPolicy, PeerCredentials, verify_peer_with_policy};
+use crate::ipc::peer::{PeerCredentials, verify_peer};
+use crate::secure_fs::try_lock_exclusive;
 
 /// `launchd` plist `Sockets` dictionary key for `owo-printd`'s control socket.
 pub const LAUNCHD_CONTROL_SOCKET_NAME: &str = "OwoPrintControlSocket";
 
-/// Serializes `umask` changes around `bind()`, since the umask is process-wide state.
+/// Serializes `umask` changes across `ensure_socket_dir()` and `bind()`, since the umask is
+/// process-wide state.
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Validates a Unix socket path against traversal (`..`), NUL/control bytes, and macOS `sun_path` cap.
@@ -76,52 +78,6 @@ pub fn resolve_print_socket_path_with(
     })
 }
 
-fn acquire_lock_file(lock_path: &Path) -> Result<File, IpcError> {
-    let c_path =
-        CString::new(lock_path.as_os_str().as_bytes()).map_err(|_| IpcError::InvalidPath {
-            path: lock_path.display().to_string(),
-            reason: "lock path contains NUL byte".into(),
-        })?;
-
-    // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW` refuses symlinks; mode is `0o600`.
-    let raw_fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if raw_fd < 0 {
-        let source = std::io::Error::last_os_error();
-        if source.raw_os_error() == Some(libc::ELOOP) {
-            return Err(IpcError::SymlinkRefused(lock_path.to_path_buf()));
-        }
-        return Err(IpcError::Io {
-            path: lock_path.to_path_buf(),
-            source,
-        });
-    }
-    // SAFETY: `raw_fd` is a newly opened valid file descriptor.
-    let file = unsafe { File::from_raw_fd(raw_fd) };
-
-    // SAFETY: `file` is open; `fchmod` ensures `0600` even if the lock file pre-existed.
-    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-        return Err(IpcError::Io {
-            path: lock_path.to_path_buf(),
-            source: std::io::Error::last_os_error(),
-        });
-    }
-
-    // SAFETY: `LOCK_EX | LOCK_NB` acquires an exclusive non-blocking advisory lock.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(IpcError::InvalidPath {
-            path: lock_path.display().to_string(),
-            reason: "another listener holds the exclusive socket lock".into(),
-        });
-    }
-    Ok(file)
-}
-
 fn lock_path_for(socket_path: &Path, parent: &Path) -> PathBuf {
     let name = socket_path
         .file_name()
@@ -159,67 +115,72 @@ pub struct UnixIpcListener {
     bound_id: Option<(u64, u64)>,
     owns_socket_file: bool,
     _lock_file: Option<File>,
-    policy: PeerAuthPolicy,
 }
 
 impl UnixIpcListener {
-    /// Binds a `0600` `AF_UNIX` socket inside a verified `0700` directory with default peer auth.
-    pub fn bind(path: &Path) -> Result<Self, IpcError> {
-        Self::bind_with_policy(path, PeerAuthPolicy::default())
-    }
-
-    /// Binds a `0600` `AF_UNIX` socket inside a verified `0700` directory under `policy`.
+    /// Binds a `0600` `AF_UNIX` socket inside a verified `0700` directory.
     ///
     /// Enforces `O_DIRECTORY | O_NOFOLLOW` + `fchmod(0o700)` via `owo_ctl::ensure_socket_dir`,
     /// acquires an exclusive `flock(LOCK_EX | LOCK_NB)` lock file, sets `umask(0o077)` around
     /// `bind()`, enforces `0600`, and records `(dev, ino)` so `Drop` only removes its own socket.
-    pub fn bind_with_policy(path: &Path, policy: PeerAuthPolicy) -> Result<Self, IpcError> {
+    pub fn bind(path: &Path) -> Result<Self, IpcError> {
         validate_socket_path(path)?;
         let parent = path.parent().ok_or_else(|| IpcError::InvalidPath {
             path: path.display().to_string(),
             reason: "socket path has no parent directory".into(),
         })?;
 
-        owo_ctl::ensure_socket_dir(parent)?;
-        let lock_file = acquire_lock_file(&lock_path_for(path, parent))?;
+        let (listener, lock_file) = {
+            // Serialize `ensure_socket_dir` and `bind` together so neither can interleave `umask`.
+            let _guard = UMASK_LOCK.lock().map_err(|_| IpcError::LockPoisoned)?;
+            owo_ctl::ensure_socket_dir(parent)?;
 
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(IpcError::SymlinkRefused(path.to_path_buf()));
-                }
-                if !meta.file_type().is_socket() {
-                    return Err(IpcError::InvalidPath {
-                        path: path.display().to_string(),
-                        reason: "refusing to overwrite non-socket file".into(),
-                    });
-                }
-                match UnixStream::connect(path) {
-                    Ok(_) => {
+            let lock_path = lock_path_for(path, parent);
+            let lock_file = try_lock_exclusive(&lock_path)
+                .map_err(|source| IpcError::Io {
+                    path: lock_path.clone(),
+                    source,
+                })?
+                .ok_or_else(|| IpcError::InvalidPath {
+                    path: lock_path.display().to_string(),
+                    reason: "another listener holds the exclusive socket lock".into(),
+                })?;
+
+            match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(IpcError::SymlinkRefused(path.to_path_buf()));
+                    }
+                    if !meta.file_type().is_socket() {
                         return Err(IpcError::InvalidPath {
                             path: path.display().to_string(),
-                            reason: "socket is already in use by an active listener".into(),
+                            reason: "refusing to overwrite non-socket file".into(),
                         });
                     }
-                    Err(_) => {
-                        fs::remove_file(path).map_err(|source| IpcError::Io {
-                            path: path.to_path_buf(),
-                            source,
-                        })?;
+                    match UnixStream::connect(path) {
+                        Ok(_) => {
+                            return Err(IpcError::InvalidPath {
+                                path: path.display().to_string(),
+                                reason: "socket is already in use by an active listener".into(),
+                            });
+                        }
+                        Err(_) => {
+                            fs::remove_file(path).map_err(|source| IpcError::Io {
+                                path: path.to_path_buf(),
+                                source,
+                            })?;
+                        }
                     }
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(IpcError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(IpcError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        }
 
-        let listener = {
-            let _guard = UMASK_LOCK.lock().map_err(|_| IpcError::LockPoisoned)?;
             // SAFETY: `umask()` is protected process-wide by `UMASK_LOCK` and restored immediately.
             let prev_mask = unsafe { libc::umask(0o077) };
             let bound = UnixListener::bind(path);
@@ -227,10 +188,11 @@ impl UnixIpcListener {
             unsafe {
                 libc::umask(prev_mask);
             }
-            bound.map_err(|source| IpcError::Io {
+            let listener = bound.map_err(|source| IpcError::Io {
                 path: path.to_path_buf(),
                 source,
-            })?
+            })?;
+            (listener, lock_file)
         };
 
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
@@ -251,7 +213,6 @@ impl UnixIpcListener {
             bound_id: Some((meta.dev(), meta.ino())),
             owns_socket_file: true,
             _lock_file: Some(lock_file),
-            policy,
         })
     }
 
@@ -275,60 +236,60 @@ impl UnixIpcListener {
         let mut cnt: libc::size_t = 0;
         // SAFETY: `c_name` is a valid NUL-terminated string; `fds_ptr` and `cnt` are valid out-pointers.
         let rc = unsafe { launch_activate_socket(c_name.as_ptr(), &mut fds_ptr, &mut cnt) };
+        let fds = if rc == 0 && !fds_ptr.is_null() && cnt > 0 {
+            // SAFETY: `launch_activate_socket` returned `rc == 0` with `cnt` valid `c_int` fds.
+            unsafe { std::slice::from_raw_parts(fds_ptr, cnt) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        if !fds_ptr.is_null() {
+            // SAFETY: `fds_ptr` was allocated by `launch_activate_socket` and must be freed once.
+            unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
+        }
         if rc != 0 {
-            if !fds_ptr.is_null() {
-                // SAFETY: `fds_ptr` was allocated by `launch_activate_socket` and must be freed via `free`.
-                unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
-            }
             return Err(IpcError::Io {
                 path: path.to_path_buf(),
                 source: std::io::Error::from_raw_os_error(rc),
             });
         }
-
-        let fds = if !fds_ptr.is_null() && cnt > 0 {
-            // SAFETY: `launch_activate_socket` returned `rc == 0` with `cnt` valid `c_int` fds.
-            let slice = unsafe { std::slice::from_raw_parts(fds_ptr, cnt) }.to_vec();
-            // SAFETY: `fds_ptr` is heap-allocated by libSystem and owned by the caller to `free`.
-            unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
-            slice
-        } else {
-            if !fds_ptr.is_null() {
-                // SAFETY: `fds_ptr` is non-null from `launch_activate_socket` and must be freed.
-                unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
-            }
-            Vec::new()
-        };
-
-        if fds.len() != 1 {
+        if fds.len() != 1 || fds[0] < 0 {
             for fd in fds {
-                // SAFETY: closing unexpected inherited fds before returning an error.
-                unsafe { libc::close(fd) };
+                if fd >= 0 {
+                    // SAFETY: closing unexpected inherited fds before returning an error.
+                    unsafe { libc::close(fd) };
+                }
             }
             return Err(IpcError::Protocol(format!(
-                "launch_activate_socket({socket_name}) returned {cnt} descriptors, expected 1"
+                "launch_activate_socket({socket_name}) returned invalid descriptor list (count={cnt})"
             )));
         }
 
-        // SAFETY: `fds[0]` is a single valid listening socket descriptor transferred by `launchd`.
+        // SAFETY: `fds[0]` is a single non-negative listening socket descriptor from `launchd`.
         let listener = unsafe { UnixListener::from_raw_fd(fds[0]) };
         Self::from_inherited(listener, path.to_path_buf())
     }
 
     /// Wraps an inherited listening socket (e.g. from `launchd`) with `owns_socket_file = false`,
-    /// enforcing `FD_CLOEXEC` and full `0700`/`0600` socket verification.
+    /// enforcing `FD_CLOEXEC`, verifying `local_addr()` matches `path`, and running full
+    /// `0700`/`0600` socket verification.
     pub fn from_inherited(listener: UnixListener, path: PathBuf) -> Result<Self, IpcError> {
-        Self::from_inherited_with_policy(listener, path, PeerAuthPolicy::default())
-    }
-
-    /// Wraps an inherited listening socket under an explicit [`PeerAuthPolicy`] with
-    /// `owns_socket_file = false`.
-    pub fn from_inherited_with_policy(
-        listener: UnixListener,
-        path: PathBuf,
-        policy: PeerAuthPolicy,
-    ) -> Result<Self, IpcError> {
         set_cloexec(listener.as_raw_fd(), &path)?;
+        let addr = listener.local_addr().map_err(|source| IpcError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if let Some(bound_path) = addr.as_pathname()
+            && bound_path != path
+        {
+            return Err(IpcError::InvalidPath {
+                path: path.display().to_string(),
+                reason: format!(
+                    "inherited socket is bound to '{}' instead of '{}'",
+                    bound_path.display(),
+                    path.display()
+                ),
+            });
+        }
         verify_socket_file(&path)?;
         Ok(Self {
             listener,
@@ -336,7 +297,6 @@ impl UnixIpcListener {
             bound_id: None,
             owns_socket_file: false,
             _lock_file: None,
-            policy,
         })
     }
 
@@ -359,7 +319,7 @@ impl UnixIpcListener {
             source,
         })?;
         owo_ctl::set_nosigpipe(stream.as_raw_fd())?;
-        let creds = verify_peer_with_policy(stream.as_raw_fd(), &self.policy)?;
+        let creds = verify_peer(stream.as_raw_fd())?;
         Ok((stream, creds))
     }
 }
@@ -387,13 +347,4 @@ pub fn connect_verified(
     timeout: Duration,
 ) -> Result<(UnixStream, PeerCredentials), IpcError> {
     owo_ctl::connect_verified(path, timeout).map_err(Into::into)
-}
-
-/// Connects to a verified `0600` `AF_UNIX` socket under an explicit [`PeerAuthPolicy`].
-pub fn connect_verified_with_policy(
-    path: &Path,
-    timeout: Duration,
-    policy: &PeerAuthPolicy,
-) -> Result<(UnixStream, PeerCredentials), IpcError> {
-    owo_ctl::connect_verified_with_policy(path, timeout, policy).map_err(Into::into)
 }

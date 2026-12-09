@@ -362,6 +362,16 @@ fn launchd_inherited_listener_never_unlinks_socket_on_drop() -> TestResult {
     let raw_listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
 
+    // A mismatched expected path must fail closed rather than advertising the wrong socket.
+    let other_socket = sock_dir.join("other.sock");
+    let raw_other = UnixListener::bind(&other_socket)?;
+    fs::set_permissions(&other_socket, fs::Permissions::from_mode(0o600))?;
+    assert!(matches!(
+        UnixIpcListener::from_inherited(raw_other, socket.clone()),
+        Err(IpcError::InvalidPath { .. })
+    ));
+    fs::remove_file(&other_socket)?;
+
     let inherited = UnixIpcListener::from_inherited(raw_listener, socket.clone())?;
     assert!(!inherited.owns_socket_file());
 

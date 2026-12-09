@@ -16,8 +16,7 @@ mod transport;
 pub use error::IpcError;
 pub use framing::{MAX_FRAME_BYTES, read_frame, read_frame_bytes, write_frame};
 pub use peer::{
-    AuditToken, CallerOrigin, INVALID_AUDIT_TOKEN, PeerAuthPolicy, PeerCredentials,
-    validate_audit_token_fields, verify_peer, verify_peer_with_policy,
+    CallerOrigin, INVALID_AUDIT_TOKEN, PeerCredentials, validate_audit_token_fields, verify_peer,
 };
 pub use rpc::{
     HealthResult, HealthStatus, PingResult, RpcClient, RpcErrorObj, RpcRequest, RpcResponse,
@@ -26,6 +25,6 @@ pub use rpc::{
 };
 pub use transport::{
     LAUNCHD_CONTROL_SOCKET_NAME, MAX_SUN_PATH_BYTES, UnixIpcListener, connect_verified,
-    connect_verified_with_policy, darwin_user_temp_dir, resolve_print_socket_path_with,
-    validate_socket_path, verify_socket_dir, verify_socket_file,
+    darwin_user_temp_dir, resolve_print_socket_path_with, validate_socket_path, verify_socket_dir,
+    verify_socket_file,
 };
