@@ -21,7 +21,7 @@ use common::{
 };
 use owo_print_cli::catalog;
 use owo_print_cli::daemon::slicer_from_config;
-use owo_print_cli::ipc::{PeerCredentials, ServiceHandler, ToolCallResult};
+use owo_print_cli::ipc::{CallerOrigin, PeerCredentials, ServiceHandler, ToolCallResult};
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{BACKEND_NOT_CONNECTED, PrintService, load_fleet};
 use owo_print_core::{
@@ -858,10 +858,13 @@ fn access_code_in_print_toml_never_leaks_into_health_or_tool_output() -> TestRes
     let mut service = PrintService::new(fleet, &Paths::rooted_at(dir.path()));
     service.config_error = config_error.clone();
     let peer = PeerCredentials {
-        uid: 0,
-        gid: 0,
-        pid: None,
-        audit_token: None,
+        euid: 0,
+        egid: 0,
+        pid: 1,
+        pidversion: 1,
+        audit_token: [0, 0, 0, 0, 0, 1, 0, 1],
+        code_signing: None,
+        origin: CallerOrigin::LocalCli,
     };
     let health = serde_json::to_string(&service.health(&peer)?)?;
     assert!(health.contains("degraded"));
