@@ -10,20 +10,22 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::TestDir;
+use owo_print_cli::ctl_client::LiveService;
 use owo_print_cli::ipc::UnixIpcListener;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::PrintService;
 use owo_print_cli::terminal_bridge::{
     UnixHardwareBrokerClient, resolve_broker_socket_path, snapshot_terminal_inputs,
-    spawn_terminal_bridge_if_enabled,
+    spawn_terminal_bridge_with_gate,
 };
 use owo_print_core::{
-    FleetConfig, GcodeState, PlateReadiness, PrinterId, PrinterTelemetry, TerminalBridgeConfig,
-    TerminalBridgeController, TerminalBridgeError, TerminalPrinterInput,
+    FleetConfig, GcodeState, InMemoryCredentialStore, PlateReadiness, PrinterId, PrinterTelemetry,
+    TerminalBridgeConfig, TerminalBridgeController, TerminalBridgeError, TerminalPrinterInput,
 };
 use serde_json::{Value, json};
 
@@ -33,8 +35,21 @@ fn disabled_terminal_bridge_spawns_zero_threads_and_performs_zero_probes() -> Re
     let paths = Paths::rooted_at(dir.path());
     let fleet = FleetConfig::from_toml("schema_version = 1\n").map_err(|e| e.to_string())?;
     let service = Arc::new(PrintService::new(fleet, &paths));
+    let live = Arc::new(LiveService::new(
+        service,
+        paths.clone(),
+        Arc::new(InMemoryCredentialStore::new()),
+    ));
 
-    assert!(spawn_terminal_bridge_if_enabled(service, &paths).is_none());
+    assert!(
+        spawn_terminal_bridge_with_gate(
+            live,
+            &paths,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .is_none()
+    );
     Ok(())
 }
 

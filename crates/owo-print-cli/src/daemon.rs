@@ -13,8 +13,7 @@ use owo_print_core::{SlicerBackendKind, SlicerConfig};
 use owo_print_slicer::{CliSlicerBackend, SlicerError, SlicerKind};
 
 use crate::ipc::{IpcError, UnixIpcListener, serve_rpc_connection};
-use crate::paths::Paths;
-use crate::service::{PrintService, load_fleet};
+use crate::service::PrintService;
 
 /// Concurrent connections served before new ones are refused.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -114,16 +113,6 @@ pub fn slicer_from_config(cfg: &SlicerConfig) -> Result<CliSlicerBackend, Slicer
     };
     Ok(CliSlicerBackend::discover(kind, explicit)?
         .with_default_timeout(Duration::from_secs(cfg.timeout_secs)))
-}
-
-/// Applies `print.toml`'s `[daemon].socket_path` to `paths`, so `owo-print mcp` and
-/// `owo-print queue` dial where `owo-printd` listens. A broken `print.toml` keeps the default
-/// socket, as the daemon does.
-///
-/// Fails as [`Paths::with_socket_path`] does.
-pub fn with_configured_socket(paths: Paths) -> io::Result<Paths> {
-    let (fleet, _) = load_fleet(&paths.print_config());
-    paths.with_socket_path(fleet.daemon.socket_path.as_deref())
 }
 
 /// Returns `err` only when it differs from the last error seen, and remembers it, so a loop
