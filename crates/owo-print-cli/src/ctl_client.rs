@@ -18,22 +18,26 @@ use std::time::{Duration, Instant};
 use owo_ctl::{
     BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult, ConfigChangedParams,
     CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams,
-    HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES,
-    PING_INTERVAL_MS, PeerAuthPolicy, PeerRole, PollInterest, ReadinessState, ReconnectMachine,
-    ReconnectState, ServiceHealthStatus, SplitStream, SubsystemHealth, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
-    WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready, write_frame,
+    EventSubscribeParams, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams,
+    MAX_FRAME_BYTES, PING_INTERVAL_MS, PeerAuthPolicy, PeerRole, PollInterest, ReadinessState,
+    ReconnectMachine, ReconnectState, ServiceHealthStatus, SplitStream, SubsystemHealth,
+    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready,
+    write_frame,
 };
 use owo_print_core::{
-    CredentialStore, LanIpValidator, MAX_CONFIG_TOML_BYTES, PrinterId, system_unix_ms,
+    ApprovalQueue, CredentialStore, LanIpValidator, MAX_CONFIG_TOML_BYTES, PrinterId,
+    system_unix_ms,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::approval_store::{ApprovalSyncEvent, OwodApprovalQueue};
 use crate::ctl_manifest::{
-    PRINT_CAPABILITIES, PRINT_JOB_STATE_TOPIC, build_register_params, command_to_legacy_tool,
-    is_async_job_command, is_physical_or_plate_gate,
+    CONFIG_PRINT_CHANGED_TOPIC, PRINT_APPROVAL_CHANGED_TOPIC, PRINT_CAPABILITIES,
+    PRINT_JOB_STATE_TOPIC, build_register_params, command_to_legacy_tool, is_async_job_command,
+    is_physical_or_plate_gate,
 };
 use crate::ctl_security::{
     ApprovalTokenLedger, check_no_data_plane_blobs, sanitize_ctl_output, scan_json_for_secrets,
@@ -44,6 +48,7 @@ use crate::fleet_cmd::{self, FleetEnv};
 use crate::paths::{Paths, SERVICE_NAME};
 use crate::secure_fs::read_private_file;
 use crate::service::{PrintService, load_fleet};
+use crate::state_publisher::{DEFAULT_STATE_DEBOUNCE, StatePublishTracker};
 
 /// Monotonic counter for async slice/CAD job IDs returned immediately on `owod.sock`.
 static ASYNC_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -95,11 +100,15 @@ struct ReloadState {
 /// Thread-safe hot-reloadable container around [`PrintService`].
 ///
 /// Preserves `PrintService`'s direct fields for all existing standalone tests while allowing
-/// `owo-printd` to atomically swap fleet config on `kqueue` or `config.changed` events.
+/// `owo-printd` to atomically swap fleet config on `kqueue` or `config.print.changed` events
+/// without interrupting active prints.
 pub struct LiveService {
     current: RwLock<Arc<PrintService>>,
     paths: Paths,
     credentials: Arc<dyn CredentialStore>,
+    approvals: Arc<dyn ApprovalQueue>,
+    owod_approvals: Option<Arc<OwodApprovalQueue>>,
+    owod_connected: Arc<AtomicBool>,
     /// Serializes the full check -> load -> swap sequence so concurrent triggers never reorder.
     reload_lock: Mutex<()>,
     reload_state: Mutex<ReloadState>,
@@ -114,11 +123,15 @@ impl LiveService {
         paths: Paths,
         credentials: Arc<dyn CredentialStore>,
     ) -> Self {
+        let approvals = Arc::clone(&service.approvals);
         let initial_digest = digest_print_toml(&paths.print_config());
         Self {
             current: RwLock::new(service),
             paths,
             credentials,
+            approvals,
+            owod_approvals: None,
+            owod_connected: Arc::new(AtomicBool::new(false)),
             reload_lock: Mutex::new(()),
             reload_state: Mutex::new(ReloadState {
                 last_print_toml: initial_digest,
@@ -126,6 +139,43 @@ impl LiveService {
                 generation: 1,
             }),
         }
+    }
+
+    /// Creates a `LiveService` wired to a unified [`OwodApprovalQueue`] and shared
+    /// `owod_connected` flag so hot reloads preserve the unified store and `owod.sock`
+    /// sessions automatically attach metadata-only approval hooks.
+    #[must_use]
+    pub fn new_with_owod(
+        service: Arc<PrintService>,
+        paths: Paths,
+        credentials: Arc<dyn CredentialStore>,
+        owod_approvals: Arc<OwodApprovalQueue>,
+        owod_connected: Arc<AtomicBool>,
+    ) -> Self {
+        let approvals: Arc<dyn ApprovalQueue> =
+            Arc::clone(&owod_approvals) as Arc<dyn ApprovalQueue>;
+        let initial_digest = digest_print_toml(&paths.print_config());
+        Self {
+            current: RwLock::new(service),
+            paths,
+            credentials,
+            approvals,
+            owod_approvals: Some(owod_approvals),
+            owod_connected,
+            reload_lock: Mutex::new(()),
+            reload_state: Mutex::new(ReloadState {
+                last_print_toml: initial_digest,
+                last_config_changed: HashMap::new(),
+                generation: 1,
+            }),
+        }
+    }
+
+    /// Shared flag indicating whether `owod.sock` is currently connected and publishing live
+    /// `StateTable` state.
+    #[must_use]
+    pub fn owod_connected(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.owod_connected)
     }
 
     /// Returns the latest [`PrintService`] snapshot.
@@ -150,6 +200,13 @@ impl LiveService {
     }
 
     /// Reloads `~/.config/owo/print.toml` if its content digest changed since the last load.
+    ///
+    /// Preserves live backends, in-flight starts, and thermal history for unchanged printers
+    /// so active prints are never interrupted. If the new file fails `FleetConfig` or
+    /// `LanGuard::strict()` validation while a print is active, the last-known-good fleet and
+    /// live backends are kept intact while `config_error` reports degraded health without
+    /// echoing raw TOML lines.
+    ///
     /// Returns `true` when `PrintService` was atomically swapped.
     pub fn reload_print_toml(&self) -> bool {
         let _guard = match self.reload_lock.lock() {
@@ -168,18 +225,47 @@ impl LiveService {
             }
         }
 
+        let prev = self.snapshot();
         let (fleet, config_error) = load_fleet(&self.paths.print_config());
-        if let Some(ref err) = config_error {
+        let mut next = if let Some(err) = config_error {
             eprintln!("owo-printd: hot reload: {err}");
-        }
-        let mut next = PrintService::new(fleet, &self.paths);
-        next.config_error = config_error;
-        for skipped in next.register_backends(Arc::clone(&self.credentials)) {
-            eprintln!("owo-printd: hot reload: {skipped}");
-        }
-        match slicer_from_config(&next.fleet.slicer) {
-            Ok(slicer) => next.slicer = Some(Arc::new(slicer)),
-            Err(err) => eprintln!("owo-printd: hot reload: slicing disabled: {err}"),
+            if prev.has_active_print() {
+                // Fail closed on invalid reload without disrupting active prints.
+                let mut preserved = PrintService::new_with_approvals(
+                    prev.fleet.clone(),
+                    &self.paths,
+                    Arc::clone(&self.approvals),
+                );
+                preserved.carry_over_live_state_from(&prev);
+                preserved.slicer = prev.slicer.clone();
+                preserved.config_error = Some(err);
+                preserved
+            } else {
+                let mut degraded = PrintService::new_with_approvals(
+                    fleet,
+                    &self.paths,
+                    Arc::clone(&self.approvals),
+                );
+                degraded.config_error = Some(err);
+                degraded
+            }
+        } else {
+            if let Some(ref owod_approvals) = self.owod_approvals {
+                owod_approvals.set_ttl_secs(fleet.safety.approval_ttl_secs);
+            }
+            let mut reloaded =
+                PrintService::new_with_approvals(fleet, &self.paths, Arc::clone(&self.approvals));
+            reloaded.carry_over_live_state_from(&prev);
+            for skipped in reloaded.register_backends(Arc::clone(&self.credentials)) {
+                eprintln!("owo-printd: hot reload: {skipped}");
+            }
+            reloaded
+        };
+        if next.slicer.is_none() {
+            match slicer_from_config(&next.fleet.slicer) {
+                Ok(slicer) => next.slicer = Some(Arc::new(slicer)),
+                Err(err) => eprintln!("owo-printd: hot reload: slicing disabled: {err}"),
+            }
         }
 
         match self.current.write() {
@@ -289,6 +375,10 @@ pub struct CtlClientConfig {
     pub backoff: BackoffConfig,
     /// Peer-auth policy applied when connecting to `owod.sock`.
     pub peer_auth_policy: PeerAuthPolicy,
+    /// Debounce window for steady-state `state.publish` telemetry updates (`2 s` default).
+    pub state_debounce: Duration,
+    /// Poll interval for checking live telemetry / approval changes to publish (`500 ms` default).
+    pub state_poll_interval: Duration,
 }
 
 impl CtlClientConfig {
@@ -299,6 +389,8 @@ impl CtlClientConfig {
             heartbeat_interval: Duration::from_millis(PING_INTERVAL_MS),
             backoff: BackoffConfig::default(),
             peer_auth_policy: PeerAuthPolicy::default(),
+            state_debounce: DEFAULT_STATE_DEBOUNCE,
+            state_poll_interval: Duration::from_millis(500),
         })
     }
 }
@@ -537,6 +629,20 @@ enum SessionOutcome {
     Disconnected(Option<CtlError>),
 }
 
+struct ConnectedSessionGuard<'a> {
+    owod_connected: &'a AtomicBool,
+    owod_approvals: Option<&'a Arc<OwodApprovalQueue>>,
+}
+
+impl Drop for ConnectedSessionGuard<'_> {
+    fn drop(&mut self) {
+        self.owod_connected.store(false, Ordering::Release);
+        if let Some(approvals) = self.owod_approvals {
+            approvals.set_change_hook(None);
+        }
+    }
+}
+
 fn run_connected_session(
     mut client: CtlClient<UnixStream>,
     live: &Arc<LiveService>,
@@ -580,7 +686,6 @@ fn run_connected_session(
     }
 
     reconnect.on_handshake_complete();
-    set_phase(phase, ClientPhase::Connected);
     let max_frame_bytes = client.max_frame_bytes();
 
     // Move to full-duplex split stream so outbound responses/heartbeats/events never stall on
@@ -608,10 +713,55 @@ fn run_connected_session(
         }
     });
 
+    let mut next_req_id: u64 = 5;
+
+    // Subscribe to `config.print.changed` over `owod.sock` so owod's EVFILT_VNODE config broker
+    // drives hot-reloads with blake3 deduplication.
+    let sub = EventSubscribeParams {
+        topics: vec![CONFIG_PRINT_CHANGED_TOPIC.to_owned()],
+    };
+    if sub.validate().is_ok()
+        && let Ok(params) = to_map(&sub)
+    {
+        let id = next_req_id;
+        next_req_id = next_req_id.saturating_add(2);
+        let _ = tx.send(Envelope::Req {
+            id,
+            method: "event.subscribe".to_owned(),
+            params,
+        });
+    }
+
+    // Wire metadata-only approval lifecycle notifications before advertising `owod_connected`
+    // so callers observing `Connected` never miss `print.approval.changed`.
+    let state_dirty = Arc::new(AtomicBool::new(false));
+    if let Some(ref owod_approvals) = live.owod_approvals {
+        let tx_hook = tx.clone();
+        let dirty_hook = Arc::clone(&state_dirty);
+        owod_approvals.set_change_hook(Some(Arc::new(move |ev: ApprovalSyncEvent| {
+            dirty_hook.store(true, Ordering::Release);
+            if let Err(err) = emit_print_approval_changed(&tx_hook, &ev) {
+                eprintln!("owo-printd: dropped invalid print.approval.changed event: {err}");
+            }
+        })));
+    }
+
+    live.owod_connected.store(true, Ordering::Release);
+    set_phase(phase, ClientPhase::Connected);
+    let _connected_guard = ConnectedSessionGuard {
+        owod_connected: &live.owod_connected,
+        owod_approvals: live.owod_approvals.as_ref(),
+    };
+
     let mut last_health_status = publish_health_and_readiness(&tx, &initial_service);
+    let mut state_tracker = StatePublishTracker::new(config.state_debounce);
+    for frame in state_tracker.collect_updates(&initial_service, Instant::now(), true) {
+        let _ = tx.send(frame);
+    }
+
     let mut last_heartbeat = Instant::now();
     let mut last_state_check = Instant::now();
-    let mut next_req_id: u64 = 5;
+    let mut last_state_publish_poll = Instant::now();
 
     let outcome = loop {
         if shutdown.load(Ordering::Acquire) {
@@ -639,8 +789,13 @@ fn run_connected_session(
                 });
             }
             last_health_status = publish_health_and_readiness(&tx, &svc);
+            for frame in state_tracker.collect_updates(&svc, Instant::now(), true) {
+                let _ = tx.send(frame);
+            }
+            state_dirty.store(false, Ordering::Release);
             last_heartbeat = Instant::now();
             last_state_check = Instant::now();
+            last_state_publish_poll = Instant::now();
         } else if last_heartbeat.elapsed() >= config.heartbeat_interval {
             let svc = live.snapshot();
             last_health_status = publish_health_and_readiness(&tx, &svc);
@@ -654,6 +809,15 @@ fn run_connected_session(
                 last_heartbeat = Instant::now();
             }
             last_state_check = Instant::now();
+        }
+
+        let dirty = state_dirty.swap(false, Ordering::AcqRel);
+        if dirty || last_state_publish_poll.elapsed() >= config.state_poll_interval {
+            let svc = live.snapshot();
+            for frame in state_tracker.collect_updates(&svc, Instant::now(), false) {
+                let _ = tx.send(frame);
+            }
+            last_state_publish_poll = Instant::now();
         }
 
         let ready = match wait_ready(
@@ -719,7 +883,18 @@ fn run_connected_session(
                         && parsed.validate().is_ok()
                         && live.handle_config_changed(&parsed)
                     {
-                        eprintln!("owo-printd: reloaded print.toml via config.changed");
+                        eprintln!("owo-printd: reloaded print.toml via {method}");
+                    }
+                }
+                "event.emit" => {
+                    if let Ok(ev) = serde_json::from_value::<EventEmitParams>(Value::Object(params))
+                        && ev.topic == CONFIG_PRINT_CHANGED_TOPIC
+                        && let Ok(parsed) =
+                            serde_json::from_value::<ConfigChangedParams>(Value::Object(ev.payload))
+                        && parsed.validate().is_ok()
+                        && live.handle_config_changed(&parsed)
+                    {
+                        eprintln!("owo-printd: reloaded print.toml via config.print.changed");
                     }
                 }
                 "hub.draining" => {
@@ -750,6 +925,7 @@ fn run_connected_session(
         }
     };
 
+    drop(_connected_guard);
     drop(tx);
     let _ = writer_handle.join();
     outcome
@@ -1111,11 +1287,15 @@ fn dispatch_async_job(
     });
 }
 
-/// Validates and emits a metadata-only `print.job.state` event (`<= 4_096` B, `RULE-036`-scanned).
-fn emit_print_job_state(tx: &Sender<Envelope>, payload: Map<String, Value>) -> Result<(), String> {
+/// Validates and emits a metadata-only `owo-ctl/v1` `event.emit` (`<= 4_096` B, `RULE-036`-scanned).
+fn emit_event(
+    tx: &Sender<Envelope>,
+    topic: &str,
+    payload: Map<String, Value>,
+) -> Result<(), String> {
     validate_event_payload(&payload)?;
     let event = EventEmitParams {
-        topic: PRINT_JOB_STATE_TOPIC.to_owned(),
+        topic: topic.to_owned(),
         source_service: SERVICE_NAME.to_owned(),
         payload,
     };
@@ -1128,6 +1308,17 @@ fn emit_print_job_state(tx: &Sender<Envelope>, payload: Map<String, Value>) -> R
         params,
     })
     .map_err(|err| format!("send event.emit: {err}"))
+}
+
+fn emit_print_job_state(tx: &Sender<Envelope>, payload: Map<String, Value>) -> Result<(), String> {
+    emit_event(tx, PRINT_JOB_STATE_TOPIC, payload)
+}
+
+fn emit_print_approval_changed(
+    tx: &Sender<Envelope>,
+    ev: &ApprovalSyncEvent,
+) -> Result<(), String> {
+    emit_event(tx, PRINT_APPROVAL_CHANGED_TOPIC, ev.to_payload_map())
 }
 
 fn handle_physical_command(

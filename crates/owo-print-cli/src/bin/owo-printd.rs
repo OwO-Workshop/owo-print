@@ -11,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use owo_ctl::{PollInterest, wait_ready};
+use owo_print_cli::approval_store::OwodApprovalQueue;
 use owo_print_cli::ctl_client::{
     CtlClientConfig, LiveService, spawn_config_watcher, spawn_ctl_client,
 };
@@ -20,11 +21,13 @@ use owo_print_cli::daemon::{
 };
 use owo_print_cli::fleet_cmd;
 use owo_print_cli::ipc::{LAUNCHD_CONTROL_SOCKET_NAME, UnixIpcListener};
-use owo_print_cli::mux_bridge::spawn_mux_bridge_if_enabled;
+use owo_print_cli::mux_bridge::spawn_mux_bridge_with_gate;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
-use owo_print_cli::terminal_bridge::spawn_terminal_bridge_if_enabled;
-use owo_print_core::{AccessCode, CredentialStore, FleetConfig, MacOsKeychainStore, PrinterId};
+use owo_print_cli::terminal_bridge::spawn_terminal_bridge_with_gate;
+use owo_print_core::{
+    AccessCode, ApprovalQueue, CredentialStore, FleetConfig, MacOsKeychainStore, PrinterId,
+};
 
 /// Crate version, printed by `--version`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -173,7 +176,18 @@ fn run() -> Result<(), String> {
         eprintln!("owo-printd: {err}");
     }
     let credentials: Arc<dyn CredentialStore> = Arc::new(MacOsKeychainStore::new());
-    let mut service = PrintService::new(fleet, &paths);
+    let owod_connected = Arc::new(AtomicBool::new(false));
+    let owod_approvals = Arc::new(OwodApprovalQueue::new(
+        paths.unified_approvals_dir(),
+        paths.approvals_dir(),
+        fleet.safety.approval_ttl_secs,
+        Arc::clone(&owod_connected),
+    ));
+    let mut service = PrintService::new_with_approvals(
+        fleet,
+        &paths,
+        Arc::clone(&owod_approvals) as Arc<dyn ApprovalQueue>,
+    );
     service.config_error = config_error;
     for skipped in service.register_backends(Arc::clone(&credentials)) {
         eprintln!("owo-printd: {skipped}");
@@ -192,10 +206,12 @@ fn run() -> Result<(), String> {
     eprintln!("owo-printd: listening on {}", listener.path().display());
 
     let service = Arc::new(service);
-    let live = Arc::new(LiveService::new(
+    let live = Arc::new(LiveService::new_with_owod(
         Arc::clone(&service),
         paths.clone(),
         credentials,
+        owod_approvals,
+        Arc::clone(&owod_connected),
     ));
     let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -262,8 +278,18 @@ fn run() -> Result<(), String> {
         }
     };
 
-    let _mux_bridge = spawn_mux_bridge_if_enabled(Arc::clone(&service), &paths);
-    let _terminal_bridge = spawn_terminal_bridge_if_enabled(Arc::clone(&service), &paths);
+    let _mux_bridge = spawn_mux_bridge_with_gate(
+        Arc::clone(&live),
+        &paths,
+        Arc::clone(&owod_connected),
+        Arc::clone(&shutdown),
+    );
+    let _terminal_bridge = spawn_terminal_bridge_with_gate(
+        Arc::clone(&live),
+        &paths,
+        owod_connected,
+        Arc::clone(&shutdown),
+    );
     let gate = ConnectionGate::new(MAX_CONNECTIONS);
     while !shutdown.load(Ordering::Acquire) {
         match wait_ready(

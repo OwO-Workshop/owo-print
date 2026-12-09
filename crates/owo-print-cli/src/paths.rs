@@ -137,10 +137,18 @@ impl Paths {
         self.support_dir().join("print").join("slices")
     }
 
-    /// Private `0700` dir of `0600` Micro-Approval Cards (`apr_*.json`).
+    /// Private `0700` dir of `0600` Micro-Approval Cards (`apr_*.json`) for Pillar 1 standalone
+    /// fallback when `owod` is absent.
     #[must_use]
     pub fn approvals_dir(&self) -> PathBuf {
         self.support_dir().join("print").join("approvals")
+    }
+
+    /// Unified hub-owned `0700` dir of `0600` Micro-Approval Cards (`apr_*.json`) shared with
+    /// `owod` (`~/Library/Application Support/owo/approvals`).
+    #[must_use]
+    pub fn unified_approvals_dir(&self) -> PathBuf {
+        self.support_dir().join("approvals")
     }
 
     /// Private dir of per-run `--build-script` output dirs (removed after each run).

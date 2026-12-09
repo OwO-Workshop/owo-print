@@ -20,12 +20,20 @@ use crate::paths::{Paths, SERVICE_NAME};
 /// Canonical `owo-ctl/v1` event topic emitted for print/slice job state transitions.
 pub const PRINT_JOB_STATE_TOPIC: &str = "print.job.state";
 
+/// Canonical `owo-ctl/v1` event topic emitted for metadata-only Pillar 5 approval lifecycle changes.
+pub const PRINT_APPROVAL_CHANGED_TOPIC: &str = "print.approval.changed";
+
+/// Canonical `owod` config change topic for `print.toml`.
+pub const CONFIG_PRINT_CHANGED_TOPIC: &str = "config.print.changed";
+
 /// Capabilities advertised by `owo-printd` in `hello` and `register`.
 pub const PRINT_CAPABILITIES: &[&str] = &[
     "abilities.register",
     "command.invoke",
     "health.report",
+    "state.publish",
     "event.emit",
+    "event.subscribe",
     "config.changed",
     "theme.set",
     "update.lifecycle",
@@ -148,25 +156,49 @@ pub fn build_ability_manifest(fleet: &FleetConfig) -> AbilityManifest {
 
     commands.extend(lifecycle_and_fleet_commands());
 
-    let events = vec![EventSpec {
-        topic: PRINT_JOB_STATE_TOPIC.to_owned(),
-        description: "Metadata-only print and slice job state transitions (<= 4 KiB; zero camera JPEGs, G-code, or secrets).".to_owned(),
-        payload_schema: Some(value_to_object(json!({
-            "type": "object",
-            "properties": {
-                "job_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-                "command": { "type": "string", "minLength": 1, "maxLength": 96 },
-                "printer_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
-                "state": { "type": "string", "enum": ["queued", "running", "printing", "completed", "failed"] },
-                "progress_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "output_path": { "type": "string", "maxLength": 1024 },
-                "error": { "type": "string", "maxLength": 512 },
-                "ts_unix_ms": { "type": "integer", "minimum": 0 }
-            },
-            "required": ["state"],
-            "additionalProperties": true
-        }))),
-    }];
+    let events = vec![
+        EventSpec {
+            topic: PRINT_JOB_STATE_TOPIC.to_owned(),
+            description: "Metadata-only print and slice job state transitions (<= 4 KiB; zero camera JPEGs, G-code, or secrets).".to_owned(),
+            payload_schema: Some(value_to_object(json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "command": { "type": "string", "minLength": 1, "maxLength": 96 },
+                    "printer_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
+                    "state": { "type": "string", "enum": ["queued", "running", "printing", "completed", "failed"] },
+                    "progress_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "output_path": { "type": "string", "maxLength": 1024 },
+                    "error": { "type": "string", "maxLength": 512 },
+                    "ts_unix_ms": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["state"],
+                "additionalProperties": true
+            }))),
+        },
+        EventSpec {
+            topic: PRINT_APPROVAL_CHANGED_TOPIC.to_owned(),
+            description: "Metadata-only Pillar 5 approval card lifecycle updates (opaque ids and SHA-256 digests only; zero JPEG/3MF blobs or secrets).".to_owned(),
+            payload_schema: Some(value_to_object(json!({
+                "type": "object",
+                "properties": {
+                    "approval_id": { "type": "string", "pattern": "^apr_[0-9a-f]{32}$" },
+                    "printer_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
+                    "tool": { "type": "string", "minLength": 1, "maxLength": 96 },
+                    "status": { "type": "string", "enum": ["pending", "approved", "denied", "expired"] },
+                    "danger": { "type": "boolean" },
+                    "can_agent_self_approve": { "type": "boolean", "const": false },
+                    "camera_status": { "type": "string", "enum": ["fresh", "unavailable", "not_required"] },
+                    "camera_snapshot_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                    "upload_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                    "expires_at_unix_ms": { "type": "integer", "minimum": 0 },
+                    "resolved_at_unix_ms": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["approval_id", "printer_id", "tool", "status", "can_agent_self_approve"],
+                "additionalProperties": false
+            }))),
+        },
+    ];
 
     let mut surfaces = Vec::with_capacity(1 + fleet.printers.len().min(63));
     surfaces.push(SurfaceSpec {

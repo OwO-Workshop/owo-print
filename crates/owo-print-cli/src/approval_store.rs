@@ -4,18 +4,22 @@
 //! every operation under `flock(LOCK_EX)` on `.approvals.lock`, so cards survive a daemon
 //! restart and every process on the same home sees one queue.
 //!
-//! Same layout and limits as `owo-control`'s `owo ui approve` store, in a separate dir: its
-//! cards use a closed action enum that print cards don't fit.
+//! Shares the `.approvals.lock` layout with `owod`'s unified `~/Library/Application Support/owo/approvals`
+//! store when connected (via [`OwodApprovalQueue`]), falling back to the standalone
+//! `~/Library/Application Support/owo/print/approvals` directory when `owod` is absent.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use owo_print_core::{
     APPROVAL_ID_PREFIX, ApprovalDecision, ApprovalId, ApprovalQueue, ApprovalRecord,
     ApprovalStatus, MAX_APPROVAL_RECORDS, MAX_APPROVAL_TTL_SECS, MIN_APPROVAL_TTL_SECS, PrintError,
     Revalidate, StagedAction, UnixMsClock, ensure_pending_capacity, system_unix_ms,
 };
+use serde_json::{Map, Value, json};
 
 use crate::secure_fs::{denied, lock_exclusive, read_private_file, write_atomic_private};
 
@@ -33,7 +37,7 @@ pub struct FileApprovalQueue {
     /// `0700` card dir, e.g. `~/Library/Application Support/owo/print/approvals`.
     dir: PathBuf,
     /// Card lifetime, already clamped to `30..=600`.
-    ttl_secs: u64,
+    ttl_secs: AtomicU64,
     /// Time source for staging, expiry, and retention.
     clock: UnixMsClock,
 }
@@ -42,7 +46,7 @@ impl std::fmt::Debug for FileApprovalQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileApprovalQueue")
             .field("dir", &self.dir)
-            .field("ttl_secs", &self.ttl_secs)
+            .field("ttl_secs", &self.ttl_secs.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
@@ -66,9 +70,17 @@ impl FileApprovalQueue {
     pub fn with_clock(dir: PathBuf, ttl_secs: u64, clock: UnixMsClock) -> Self {
         Self {
             dir,
-            ttl_secs: ttl_secs.clamp(MIN_APPROVAL_TTL_SECS, MAX_APPROVAL_TTL_SECS),
+            ttl_secs: AtomicU64::new(ttl_secs.clamp(MIN_APPROVAL_TTL_SECS, MAX_APPROVAL_TTL_SECS)),
             clock,
         }
+    }
+
+    /// Updates the card lifetime (`30..=600` seconds) for future staged cards.
+    pub fn set_ttl_secs(&self, ttl_secs: u64) {
+        self.ttl_secs.store(
+            ttl_secs.clamp(MIN_APPROVAL_TTL_SECS, MAX_APPROVAL_TTL_SECS),
+            Ordering::Release,
+        );
     }
 
     /// Requires a private `0700` dir, takes `LOCK_EX` on a `0600` non-symlink lock file, then
@@ -114,15 +126,34 @@ impl FileApprovalQueue {
 
     /// Reads one card (`0600`, no symlink, size-capped); its stored id must match `id`.
     ///
-    /// Returns `Ok(None)` when no card file exists; fails with [`PrintError::Io`] on a refused,
-    /// unparsable, or mismatched card.
-    fn read(&self, id: &ApprovalId) -> Result<Option<ApprovalRecord>, PrintError> {
+    /// When `skip_non_print` is `true` (directory scans), silently returns `Ok(None)` for valid
+    /// non-print JSON cards from `owod` or other OwO products sharing the unified `approvals/`
+    /// directory (whose `"action"` object has no `"printer_id"`).
+    fn read_card(
+        &self,
+        id: &ApprovalId,
+        skip_non_print: bool,
+    ) -> Result<Option<ApprovalRecord>, PrintError> {
         let path = self.card_path(id);
         let Some(raw) = read_private_file(&path, MAX_CARD_BYTES)? else {
             return Ok(None);
         };
-        let record: ApprovalRecord = serde_json::from_str(&raw)
-            .map_err(|err| refused(&path, &format!("unreadable approval card: {err}")))?;
+        let record: ApprovalRecord = if skip_non_print {
+            let value: Value = serde_json::from_str(&raw)
+                .map_err(|err| refused(&path, &format!("unreadable approval card: {err}")))?;
+            if value.as_object().is_some_and(|obj| {
+                obj.get("action")
+                    .and_then(Value::as_object)
+                    .is_none_or(|a| !a.contains_key("printer_id"))
+            }) {
+                return Ok(None);
+            }
+            serde_json::from_value(value)
+                .map_err(|err| refused(&path, &format!("unreadable approval card: {err}")))?
+        } else {
+            serde_json::from_str(&raw)
+                .map_err(|err| refused(&path, &format!("unreadable approval card: {err}")))?
+        };
         if record.id != *id {
             return Err(refused(
                 &path,
@@ -130,6 +161,10 @@ impl FileApprovalQueue {
             ));
         }
         Ok(Some(record))
+    }
+
+    fn read(&self, id: &ApprovalId) -> Result<Option<ApprovalRecord>, PrintError> {
+        self.read_card(id, false)
     }
 
     /// Atomically writes `record` (`0600` temp file, `fsync`, `rename`).
@@ -157,7 +192,7 @@ impl FileApprovalQueue {
             else {
                 continue;
             };
-            match ApprovalId::parse(stem).and_then(|id| self.read(&id)) {
+            match ApprovalId::parse(stem).and_then(|id| self.read_card(&id, true)) {
                 Ok(Some(mut record)) => {
                     record.expire(now);
                     records.push(record);
@@ -236,7 +271,7 @@ impl ApprovalQueue for FileApprovalQueue {
                 "too many approval records (max {MAX_APPROVAL_RECORDS})"
             )));
         }
-        let record = ApprovalRecord::pending(action, now, self.ttl_secs)?;
+        let record = ApprovalRecord::pending(action, now, self.ttl_secs.load(Ordering::Acquire))?;
         self.write(&record)?;
         Ok(record)
     }
@@ -287,5 +322,252 @@ impl ApprovalQueue for FileApprovalQueue {
         })?;
         record.set_outcome(outcome)?;
         self.write(&record)
+    }
+}
+
+/// Metadata-only approval lifecycle event emitted over `owod.sock` (`print.approval.changed`).
+///
+/// Enforces Control-Plane vs Data-Plane separation (`SPEC.md` §7): carries only opaque IDs,
+/// status, and SHA-256 digests — never raw camera JPEG bytes, `.3mf` upload blobs, filesystem
+/// paths, LAN IPv4 addresses, or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalSyncEvent {
+    pub approval_id: String,
+    pub printer_id: String,
+    pub tool: String,
+    pub status: ApprovalStatus,
+    pub danger: bool,
+    pub camera_status: &'static str,
+    pub camera_snapshot_sha256: Option<String>,
+    pub upload_sha256: Option<String>,
+    pub expires_at_unix_ms: u64,
+    pub resolved_at_unix_ms: Option<u64>,
+}
+
+impl ApprovalSyncEvent {
+    /// Extracts bounded, metadata-only fields from an [`ApprovalRecord`].
+    #[must_use]
+    pub fn from_record(record: &ApprovalRecord) -> Self {
+        Self {
+            approval_id: record.id.as_str().to_owned(),
+            printer_id: record.action.printer_id.as_str().to_owned(),
+            tool: record.action.tool.clone(),
+            status: record.status,
+            danger: record.action.danger,
+            camera_status: record.action.camera_status(),
+            camera_snapshot_sha256: record
+                .action
+                .camera_snapshot
+                .as_ref()
+                .map(|s| s.sha256_hex.clone()),
+            upload_sha256: record.action.upload.as_ref().map(|u| u.sha256_hex.clone()),
+            expires_at_unix_ms: record.expires_at_unix_ms,
+            resolved_at_unix_ms: record.resolved_at_unix_ms,
+        }
+    }
+
+    /// Converts into a schema-validated `print.approval.changed` JSON payload object.
+    #[must_use]
+    pub fn to_payload_map(&self) -> Map<String, Value> {
+        let status_str = match self.status {
+            ApprovalStatus::Pending => "pending",
+            ApprovalStatus::Approved => "approved",
+            ApprovalStatus::Denied => "denied",
+            ApprovalStatus::Expired => "expired",
+        };
+        let mut map = Map::new();
+        map.insert("approval_id".to_owned(), json!(self.approval_id));
+        map.insert("printer_id".to_owned(), json!(self.printer_id));
+        map.insert("tool".to_owned(), json!(self.tool));
+        map.insert("status".to_owned(), json!(status_str));
+        map.insert("danger".to_owned(), json!(self.danger));
+        map.insert("can_agent_self_approve".to_owned(), json!(false));
+        map.insert("camera_status".to_owned(), json!(self.camera_status));
+        if let Some(ref sha) = self.camera_snapshot_sha256 {
+            map.insert("camera_snapshot_sha256".to_owned(), json!(sha));
+        }
+        if let Some(ref sha) = self.upload_sha256 {
+            map.insert("upload_sha256".to_owned(), json!(sha));
+        }
+        map.insert(
+            "expires_at_unix_ms".to_owned(),
+            json!(self.expires_at_unix_ms),
+        );
+        if let Some(resolved_at) = self.resolved_at_unix_ms {
+            map.insert("resolved_at_unix_ms".to_owned(), json!(resolved_at));
+        }
+        map
+    }
+}
+
+/// Callback invoked whenever a print approval changes while connected to `owod`.
+pub type ApprovalChangeHook = Arc<dyn Fn(ApprovalSyncEvent) + Send + Sync>;
+
+/// Unified `owod`-backed [`ApprovalQueue`] with automatic Pillar 1 [`FileApprovalQueue`] fallback.
+///
+/// - When `owod_connected` is `true`, cards are staged into the hub-owned
+///   `~/Library/Application Support/owo/approvals/` store and metadata-only lifecycle events are
+///   emitted via `on_change` (zero JPEG bytes, zero `.3mf` blobs, zero secrets).
+/// - When `owod` is absent (`owod_connected == false`), cards are staged into the standalone
+///   `~/Library/Application Support/owo/print/approvals/` store without touching `owod`'s dir.
+/// - Every physical safety invariant in `approve.rs` (human-only resolution, single-use
+///   persistence before hardware dispatch, re-validation under `flock`) is preserved identically
+///   in both modes.
+pub struct OwodApprovalQueue {
+    unified: FileApprovalQueue,
+    fallback: FileApprovalQueue,
+    owod_connected: Arc<AtomicBool>,
+    on_change: RwLock<Option<ApprovalChangeHook>>,
+}
+
+impl std::fmt::Debug for OwodApprovalQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwodApprovalQueue")
+            .field("unified_dir", &self.unified.dir)
+            .field("fallback_dir", &self.fallback.dir)
+            .field("owod_connected", &self.is_owod_connected())
+            .finish_non_exhaustive()
+    }
+}
+
+impl OwodApprovalQueue {
+    /// Creates a unified queue on the system clock.
+    #[must_use]
+    pub fn new(
+        unified_dir: PathBuf,
+        fallback_dir: PathBuf,
+        ttl_secs: u64,
+        owod_connected: Arc<AtomicBool>,
+    ) -> Self {
+        let clock: UnixMsClock = Arc::new(system_unix_ms);
+        Self {
+            unified: FileApprovalQueue::with_clock(unified_dir, ttl_secs, Arc::clone(&clock)),
+            fallback: FileApprovalQueue::with_clock(fallback_dir, ttl_secs, clock),
+            owod_connected,
+            on_change: RwLock::new(None),
+        }
+    }
+
+    /// Updates the approval TTL on both unified and fallback stores after a config hot reload.
+    pub fn set_ttl_secs(&self, ttl_secs: u64) {
+        self.unified.set_ttl_secs(ttl_secs);
+        self.fallback.set_ttl_secs(ttl_secs);
+    }
+
+    /// Returns `true` when `owod` is currently connected and the unified store is active.
+    #[must_use]
+    pub fn is_owod_connected(&self) -> bool {
+        self.owod_connected.load(Ordering::Acquire)
+    }
+
+    /// Installs or clears the metadata-only change hook wired to the active `owod.sock` session.
+    pub fn set_change_hook(&self, hook: Option<ApprovalChangeHook>) {
+        match self.on_change.write() {
+            Ok(mut guard) => *guard = hook,
+            Err(poisoned) => *poisoned.into_inner() = hook,
+        }
+    }
+
+    fn notify(&self, record: &ApprovalRecord) {
+        if !self.is_owod_connected() {
+            return;
+        }
+        let hook = match self.on_change.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(cb) = hook {
+            cb(ApprovalSyncEvent::from_record(record));
+        }
+    }
+
+    fn store_has_card(store: &FileApprovalQueue, id: &ApprovalId) -> bool {
+        store.dir.is_dir() && store.card_path(id).exists()
+    }
+
+    fn target_for_id(&self, id: &ApprovalId) -> &FileApprovalQueue {
+        let use_unified = if self.is_owod_connected() {
+            Self::store_has_card(&self.unified, id) || !Self::store_has_card(&self.fallback, id)
+        } else {
+            !Self::store_has_card(&self.fallback, id) && Self::store_has_card(&self.unified, id)
+        };
+        if use_unified {
+            &self.unified
+        } else {
+            &self.fallback
+        }
+    }
+}
+
+impl ApprovalQueue for OwodApprovalQueue {
+    fn stage(&self, action: StagedAction) -> Result<ApprovalRecord, PrintError> {
+        let record = if self.is_owod_connected() {
+            self.unified.stage(action)?
+        } else {
+            self.fallback.stage(action)?
+        };
+        self.notify(&record);
+        Ok(record)
+    }
+
+    fn get(&self, id: &ApprovalId) -> Result<Option<ApprovalRecord>, PrintError> {
+        let (primary, secondary) = if self.is_owod_connected() {
+            (&self.unified, &self.fallback)
+        } else {
+            (&self.fallback, &self.unified)
+        };
+        if let Some(rec) = primary.get(id)? {
+            return Ok(Some(rec));
+        }
+        if secondary.dir.is_dir() {
+            return secondary.get(id);
+        }
+        Ok(None)
+    }
+
+    fn list(&self) -> Result<Vec<ApprovalRecord>, PrintError> {
+        let mut by_id: BTreeMap<ApprovalId, ApprovalRecord> = BTreeMap::new();
+        if self.fallback.dir.is_dir() {
+            for rec in self.fallback.list()? {
+                by_id.insert(rec.id.clone(), rec);
+            }
+        }
+        if self.is_owod_connected() || self.unified.dir.is_dir() {
+            for rec in self.unified.list()? {
+                by_id.insert(rec.id.clone(), rec);
+            }
+        }
+        let mut all: Vec<ApprovalRecord> = by_id.into_values().collect();
+        all.sort_by_key(|r| std::cmp::Reverse(r.staged_at_unix_ms));
+        Ok(all)
+    }
+
+    fn resolve(
+        &self,
+        id: &ApprovalId,
+        decision: ApprovalDecision,
+        manual_plate_checked: bool,
+        revalidate: Revalidate<'_>,
+    ) -> Result<ApprovalRecord, PrintError> {
+        let target = self.target_for_id(id);
+        let before_status = target.get(id).ok().flatten().map(|r| r.status);
+        let result = target.resolve(id, decision, manual_plate_checked, revalidate);
+        if let Ok(ref record) = result {
+            self.notify(record);
+        } else if let Ok(Some(record)) = target.get(id)
+            && Some(record.status) != before_status
+        {
+            self.notify(&record);
+        }
+        result
+    }
+
+    fn record_outcome(&self, id: &ApprovalId, outcome: String) -> Result<(), PrintError> {
+        let target = self.target_for_id(id);
+        target.record_outcome(id, outcome)?;
+        if let Ok(Some(record)) = target.get(id) {
+            self.notify(&record);
+        }
+        Ok(())
     }
 }

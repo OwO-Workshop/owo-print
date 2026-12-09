@@ -196,6 +196,8 @@ fn ctl_config_for(sock_path: PathBuf) -> CtlClientConfig {
             jitter_pct: 10,
         },
         peer_auth_policy: PeerAuthPolicy::default(),
+        state_debounce: Duration::from_millis(200),
+        state_poll_interval: Duration::from_millis(50),
     }
 }
 
