@@ -197,6 +197,9 @@ impl LiveService {
     /// Handles an inbound `owod` `config.changed` notification, deduplicating by `(file, blake3)`
     /// to suppress echo reloads. Returns `true` if `print.toml` was actually reloaded.
     pub fn handle_config_changed(&self, params: &ConfigChangedParams) -> bool {
+        if params.file != "print.toml" {
+            return false;
+        }
         {
             let mut state = match self.reload_state.lock() {
                 Ok(g) => g,
@@ -214,11 +217,7 @@ impl LiveService {
                 .insert(params.file.clone(), params.blake3.clone());
         }
 
-        if params.file == "print.toml" {
-            self.reload_print_toml()
-        } else {
-            false
-        }
+        self.reload_print_toml()
     }
 }
 

@@ -147,6 +147,7 @@ if [ "$CONFIG_DIR_OVERRIDE" -eq 0 ]; then
   assert_no_symlink_components "$HOME_DIR" ".config" "owo"
 fi
 assert_no_symlink_components "$CONFIG_DIR" "services" "print.json"
+assert_no_symlink_components "$HOME_DIR" ".local" "share" "owo" "components" "print.json"
 if [ "$PURGE_DATA" -eq 1 ]; then
   assert_no_symlink_components "$CONFIG_DIR" "print.toml"
   assert_no_symlink_components "$CONFIG_DIR" "print.toml.lock"
@@ -288,9 +289,12 @@ remove_binaries_in_dir() {
 remove_binaries_in_dir "${HOME_DIR}/.local/libexec" ".local" "libexec" "owo-printd"
 remove_binaries_in_dir "${HOME_DIR}/.local/bin" ".local" "bin" "owo-print" "owo-printd"
 remove_binaries_in_dir "${HOME_DIR}/.cargo/bin" ".cargo" "bin" "owo-print" "owo-printd"
+remove_binaries_in_dir "${HOME_DIR}/.local/share/owo/components" "" "" "print.json"
 if [ "$ISOLATED_HOME" -eq 0 ]; then
   remove_binaries_in_dir "/opt/homebrew/opt/owo-print/libexec" "" "" "owo-printd"
   remove_binaries_in_dir "/usr/local/opt/owo-print/libexec" "" "" "owo-printd"
+  remove_binaries_in_dir "/opt/homebrew/share/owo/components" "" "" "print.json"
+  remove_binaries_in_dir "/usr/local/share/owo/components" "" "" "print.json"
   remove_binaries_in_dir "/opt/homebrew/bin" "" "" "owo-print" "owo-printd"
   remove_binaries_in_dir "/usr/local/bin" "" "" "owo-print" "owo-printd"
 fi

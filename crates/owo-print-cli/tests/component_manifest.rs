@@ -298,10 +298,13 @@ fn owo_printd_serves_control_sock_without_writing_legacy_service_descriptor() ->
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let _guard = ChildGuard(child);
+    let mut guard = ChildGuard(child);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while !control_sock.exists() {
+        if let Some(status) = guard.0.try_wait()? {
+            return Err(format!("owo-printd exited early with status {status}").into());
+        }
         if Instant::now() >= deadline {
             return Err(format!(
                 "timed out waiting for owo-printd to bind {}",

@@ -44,8 +44,7 @@ use crate::ipc::{
     HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
     ServiceDescribeResult, ServiceHandler, ToolCallParams, ToolCallResult, ToolContent,
 };
-use crate::paths::Paths;
-use crate::paths::SERVICE_NAME;
+use crate::paths::{Paths, SERVICE_NAME};
 use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
 use crate::ui_tools::{
     MAX_RPC_JPEG_BYTES, ThermalSample, alert_banners, base64, plate_preview, push_thermal_sample,
