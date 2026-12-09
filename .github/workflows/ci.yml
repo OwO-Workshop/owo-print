@@ -22,13 +22,13 @@ jobs:
     name: Verify (Apple Silicon macOS)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
       - name: Install cargo-deny (Apple Silicon native)
-        uses: taiki-e/install-action@cargo-deny
+        uses: taiki-e/install-action@3d36addfaf2da3693f98adde65f3f040f0bcdf73 # cargo-deny
       - name: Run CI checks (License, ADR-0002, fmt, clippy, test, cargo-deny)
         run: |
           set -euo pipefail
