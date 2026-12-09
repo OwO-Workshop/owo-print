@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `owo-printd`: serves Service RPC v1 on the `0600` control socket, publishes the
-//! `services/print.json` descriptor for `owo mcp` discovery, and optionally connects
+//! `owo-printd`: serves Service RPC v1 on the `0600` control socket and optionally connects
 //! outbound to `owod.sock` (`owo-ctl/v1`) to register its `AbilityManifest`.
+//! Open-world discovery is declared statically in `share/owo/components/print.json`.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -18,7 +18,6 @@ use owo_print_cli::daemon::{
     CONNECTION_IO_TIMEOUT, ConnectionGate, MAX_CONNECTIONS, new_error, serve_next,
     set_current_thread_utility_qos, slicer_from_config,
 };
-use owo_print_cli::descriptor::write_descriptor;
 use owo_print_cli::fleet_cmd;
 use owo_print_cli::ipc::{LAUNCHD_CONTROL_SOCKET_NAME, UnixIpcListener};
 use owo_print_cli::mux_bridge::spawn_mux_bridge_if_enabled;
@@ -134,13 +133,13 @@ where
 }
 
 /// Loads the fleet, registers one lazy backend per `bambu-lan` printer, binds (or adopts via
-/// `launchd`) the control socket, publishes the descriptor, spawns the optional `owod.sock`
-/// client and standalone `kqueue` config watcher, then serves until `update.drain` exits cleanly.
+/// `launchd`) the control socket, spawns the optional `owod.sock` client and standalone `kqueue`
+/// config watcher, then serves until `update.drain` exits cleanly.
 ///
 /// A broken `print.toml`, a printer without a backend, or a missing slicer degrades the service
 /// instead of stopping it.
-/// Fails only when paths resolve badly, the socket cannot bind/adopt, or the descriptor cannot be
-/// written; per-connection errors are logged and the loop keeps going.
+/// Fails only when paths resolve badly or the socket cannot bind/adopt; per-connection errors are
+/// logged and the loop keeps going.
 fn run() -> Result<(), String> {
     let launchd = match parse_cli_args(std::env::args().skip(1))? {
         DaemonAction::Version => {
@@ -190,7 +189,6 @@ fn run() -> Result<(), String> {
     } else {
         UnixIpcListener::bind(&paths.socket()).map_err(|err| err.to_string())?
     };
-    write_descriptor(&paths).map_err(|err| format!("service descriptor: {err}"))?;
     eprintln!("owo-printd: listening on {}", listener.path().display());
 
     let service = Arc::new(service);

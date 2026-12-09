@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "service_id": "print",
+  "display_name": "OwO Print",
+  "binary_path": "libexec/owo-printd",
+  "direct_socket": "~/Library/Application Support/owo/print/control.sock",
+  "config_file": "print.toml",
+  "default_policy_tier": "off",
+  "purge_metadata": {
+    "runtime_dir": "print",
+    "bundle_id": "dev.constdecimalserrno.owo-print",
+    "keychain_service": "dev.constdecimalserrno.owo-print",
+    "tcc_reset": false
+  },
+  "cold_start": {
+    "kind": "launchd",
+    "label": "dev.constdecimalserrno.owo-printd"
+  }
+}

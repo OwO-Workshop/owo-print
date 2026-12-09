@@ -34,6 +34,7 @@ struct FakeFootprint {
     bin_printd: PathBuf,
     launch_agent: PathBuf,
     control_sock: PathBuf,
+    component_manifest: PathBuf,
     service_descriptor: PathBuf,
     print_toml: PathBuf,
     print_toml_lock: PathBuf,
@@ -49,6 +50,11 @@ impl FakeFootprint {
         let home = root.path().join("home");
         let libexec_dir = home.join(".local").join("libexec");
         let bin_dir = home.join(".local").join("bin");
+        let components_dir = home
+            .join(".local")
+            .join("share")
+            .join("owo")
+            .join("components");
         let launch_agents = home.join("Library").join("LaunchAgents");
         let config_dir = home.join(".config").join("owo");
         let services_dir = config_dir.join("services");
@@ -67,6 +73,7 @@ impl FakeFootprint {
         for dir in [
             &libexec_dir,
             &bin_dir,
+            &components_dir,
             &launch_agents,
             &services_dir,
             &approvals_dir,
@@ -80,6 +87,7 @@ impl FakeFootprint {
         let bin_printd = bin_dir.join("owo-printd");
         let launch_agent = launch_agents.join("dev.constdecimalserrno.owo-printd.plist");
         let control_sock = support_print.join("control.sock");
+        let component_manifest = components_dir.join("print.json");
         let service_descriptor = services_dir.join("print.json");
         let print_toml = config_dir.join("print.toml");
         let print_toml_lock = config_dir.join("print.toml.lock");
@@ -94,6 +102,7 @@ impl FakeFootprint {
             &bin_printd,
             &launch_agent,
             &control_sock,
+            &component_manifest,
             &service_descriptor,
             &print_toml,
             &print_toml_lock,
@@ -113,6 +122,7 @@ impl FakeFootprint {
             bin_printd,
             launch_agent,
             control_sock,
+            component_manifest,
             service_descriptor,
             print_toml,
             print_toml_lock,
@@ -255,6 +265,10 @@ fn tier1_removes_runtime_and_binaries_but_keeps_user_data_and_shared_files() -> 
     );
     assert!(!fx.control_sock.exists(), "control.sock should be removed");
     assert!(
+        !fx.component_manifest.exists(),
+        "share/owo/components/print.json should be removed"
+    );
+    assert!(
         !fx.service_descriptor.exists(),
         "services/print.json should be removed"
     );
@@ -292,6 +306,7 @@ fn tier2_purge_data_removes_product_data_and_preserves_shared_owo_files() -> Tes
     assert!(!fx.bin_printd.exists());
     assert!(!fx.launch_agent.exists());
     assert!(!fx.control_sock.exists());
+    assert!(!fx.component_manifest.exists());
     assert!(!fx.service_descriptor.exists());
     assert!(!fx.print_toml.exists(), "Tier-2 must remove print.toml");
     assert!(
