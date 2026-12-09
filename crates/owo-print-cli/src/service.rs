@@ -22,10 +22,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use owo_print_bambu::{BambuLanBackend, MoonrakerBackend};
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
-    CredentialStore, FleetConfig, GcodeFilter, LightMode, MAX_APPROVAL_TTL_SECS,
-    MAX_CONFIG_TOML_BYTES, PrintError, PrintQueue, PrinterBackend, PrinterBackendKind,
-    PrinterCommand, PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest,
-    SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget, system_unix_ms,
+    CredentialStore, FleetConfig, GcodeFilter, GcodeState, LanGuard, LightMode,
+    MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrintError, PrintQueue, PrinterBackend,
+    PrinterBackendKind, PrinterCommand, PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry,
+    ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget,
+    system_unix_ms,
 };
 use owo_print_slicer::{
     MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, check_presets,
@@ -84,8 +85,9 @@ static UNIQUE: AtomicU64 = AtomicU64::new(0);
 /// A tool's JSON payload, or the message `call` returns as an `isError` result.
 type ToolResult = Result<Value, String>;
 
-/// Loads `print.toml` as a [`FleetConfig`]. Missing means no printers; any other failure
-/// also yields no printers plus a degraded-health reason.
+/// Loads `print.toml` as a [`FleetConfig`] and re-validates every printer IP through
+/// [`LanGuard::strict`]. Missing means no printers; any other failure also yields no printers
+/// plus a degraded-health reason.
 ///
 /// The reason is generic on purpose: TOML errors quote source lines, which could echo a
 /// secret someone wrongly put in the file.
@@ -94,7 +96,24 @@ pub fn load_fleet(path: &Path) -> (FleetConfig, Option<String>) {
     match read_private_file(path, MAX_CONFIG_TOML_BYTES as u64) {
         Ok(None) => (FleetConfig::default(), None),
         Ok(Some(raw)) => match FleetConfig::from_toml(&raw) {
-            Ok(fleet) => (fleet, None),
+            Ok(fleet) => {
+                let guard = LanGuard::strict();
+                for profile in &fleet.printers {
+                    if guard
+                        .validate_ip(std::net::IpAddr::V4(profile.lan_ip.addr()))
+                        .is_err()
+                    {
+                        return (
+                            FleetConfig::default(),
+                            Some(
+                                "print.toml failed LanGuard strict IP validation; no printers loaded"
+                                    .to_owned(),
+                            ),
+                        );
+                    }
+                }
+                (fleet, None)
+            }
             Err(_) => (
                 FleetConfig::default(),
                 Some("print.toml failed FleetConfig validation; no printers loaded".to_owned()),
@@ -159,11 +178,22 @@ impl PrintService {
     /// `approvals_dir` card store, and the approval TTL and snapshot cap from `fleet`.
     #[must_use]
     pub fn new(fleet: FleetConfig, paths: &Paths) -> Self {
+        let approvals: Arc<dyn ApprovalQueue> = Arc::new(FileApprovalQueue::new(
+            paths.approvals_dir(),
+            fleet.safety.approval_ttl_secs,
+        ));
+        Self::new_with_approvals(fleet, paths, approvals)
+    }
+
+    /// Service wired to an explicit [`ApprovalQueue`] (e.g. [`crate::approval_store::OwodApprovalQueue`]).
+    #[must_use]
+    pub fn new_with_approvals(
+        fleet: FleetConfig,
+        paths: &Paths,
+        approvals: Arc<dyn ApprovalQueue>,
+    ) -> Self {
         Self {
-            approvals: Arc::new(FileApprovalQueue::new(
-                paths.approvals_dir(),
-                fleet.safety.approval_ttl_secs,
-            )),
+            approvals,
             max_snapshot_bytes: usize::try_from(fleet.daemon.camera_frame_max_bytes)
                 .unwrap_or(usize::MAX),
             cameras: CameraWorkers::default(),
@@ -186,19 +216,89 @@ impl PrintService {
         }
     }
 
+    /// Returns `true` when any printer has a `Printing` plate or active telemetry
+    /// (`Running`, `Prepare`, `Pause`).
+    #[must_use]
+    pub fn has_active_print(&self) -> bool {
+        if self
+            .printing_plates()
+            .is_ok_and(|plates| !plates.is_empty())
+        {
+            return true;
+        }
+        self.backends.values().any(|backend| {
+            backend
+                .telemetry_receiver()
+                .borrow()
+                .as_ref()
+                .is_some_and(|t| {
+                    matches!(
+                        t.gcode_state,
+                        GcodeState::Running | GcodeState::Prepare | GcodeState::Pause
+                    )
+                })
+        })
+    }
+
+    /// Carries over live backends (for printers whose connection parameters did not change),
+    /// in-flight starts, and thermal history from `prev` so hot-reloading `print.toml` never
+    /// disrupts active prints.
+    pub(crate) fn carry_over_live_state_from(&mut self, prev: &Self) {
+        self.started = prev.started;
+        for next_profile in &self.fleet.printers {
+            let unchanged = prev.fleet.printers.iter().find(|p| {
+                p.id == next_profile.id
+                    && p.lan_ip == next_profile.lan_ip
+                    && p.serial == next_profile.serial
+                    && p.keychain_account == next_profile.keychain_account
+                    && p.backend == next_profile.backend
+                    && p.model == next_profile.model
+                    && p.tls_cert_sha256 == next_profile.tls_cert_sha256
+            });
+            if unchanged.is_some()
+                && let Some(backend) = prev.backends.get(&next_profile.id)
+            {
+                self.backends
+                    .insert(next_profile.id.clone(), Arc::clone(backend));
+            }
+        }
+        if let (Ok(prev_in_flight), Ok(mut next_in_flight)) =
+            (prev.starts_in_flight.lock(), self.starts_in_flight.lock())
+        {
+            for (id, at) in prev_in_flight.iter() {
+                if self.fleet.printers.iter().any(|p| &p.id == id) {
+                    next_in_flight.insert(id.clone(), *at);
+                }
+            }
+        }
+        if let (Ok(prev_hist), Ok(mut next_hist)) =
+            (prev.thermal_history.lock(), self.thermal_history.lock())
+        {
+            for (id, samples) in prev_hist.iter() {
+                if self.fleet.printers.iter().any(|p| &p.id == id) {
+                    next_hist.insert(id.clone(), samples.clone());
+                }
+            }
+        }
+    }
+
     /// Process uptime in whole seconds since this `PrintService` was constructed.
     #[must_use]
     pub fn uptime_secs(&self) -> u64 {
         self.started.elapsed().as_secs()
     }
 
-    /// Registers a lazy backend for every printer ([`backend_for_profile`]), reading secrets
-    /// from `credentials` only when a connection is made.
+    /// Registers a lazy backend for every printer ([`backend_for_profile`]) that does not
+    /// already have a preserved backend, reading secrets from `credentials` only when a
+    /// connection is made.
     ///
     /// Returns one message per printer left without a backend; messages never carry secrets.
     pub fn register_backends(&mut self, credentials: Arc<dyn CredentialStore>) -> Vec<String> {
         let mut skipped = Vec::new();
         for profile in &self.fleet.printers {
+            if self.backends.contains_key(&profile.id) {
+                continue;
+            }
             match backend_for_profile(profile, Arc::clone(&credentials)) {
                 Ok(backend) => {
                     self.backends.insert(profile.id.clone(), backend);

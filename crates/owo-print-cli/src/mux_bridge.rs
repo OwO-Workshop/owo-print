@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use owo_print_core::{
 };
 use serde_json::{Value, json};
 
+use crate::ctl_client::LiveService;
 use crate::daemon::{new_error, set_current_thread_utility_qos};
 use crate::ipc::{IpcError, RpcClient};
 use crate::paths::{Paths, find_symlink_ancestor, resolve_private_socket_path};
@@ -204,10 +206,43 @@ pub fn spawn_mux_bridge_if_enabled(
     service: Arc<PrintService>,
     paths: &Paths,
 ) -> Option<JoinHandle<()>> {
-    if !service.fleet.mux_bridge.enabled {
+    spawn_mux_bridge_loop(
+        move || Arc::clone(&service),
+        paths,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Spawns the `OwO Mux` Pillar 1 standalone fallback bridge worker gated on `owod_connected`.
+///
+/// While `owod` is connected and receiving `state.publish` updates, direct `control.sock`
+/// pushes to OwO Mux are suppressed so OwO Mux does not receive duplicate updates. When `owod`
+/// is absent or disconnects, direct pushing resumes automatically.
+#[must_use]
+pub fn spawn_mux_bridge_with_gate(
+    live: Arc<LiveService>,
+    paths: &Paths,
+    owod_connected: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    spawn_mux_bridge_loop(move || live.snapshot(), paths, owod_connected, shutdown)
+}
+
+fn spawn_mux_bridge_loop<F>(
+    snapshot_service: F,
+    paths: &Paths,
+    owod_connected: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>>
+where
+    F: Fn() -> Arc<PrintService> + Send + 'static,
+{
+    let initial = snapshot_service();
+    if !initial.fleet.mux_bridge.enabled {
         return None;
     }
-    let config = service.fleet.mux_bridge.clone();
+    let config = initial.fleet.mux_bridge.clone();
     let client = match UnixMuxControlClient::from_config(paths, &config) {
         Ok(client) => client,
         Err(err) => {
@@ -222,12 +257,17 @@ pub fn spawn_mux_bridge_if_enabled(
             eprintln!("owo-printd: mux_bridge qos: {err}");
         }
         let mut last_err = None;
-        loop {
-            let now = Instant::now();
-            if let Some(wait) = controller.retry_delay(now) {
-                thread::sleep(wait);
+        while !shutdown.load(Ordering::Acquire) {
+            if owod_connected.load(Ordering::Acquire) {
+                thread::sleep(poll_interval);
                 continue;
             }
+            let now = Instant::now();
+            if let Some(wait) = controller.retry_delay(now) {
+                thread::sleep(wait.min(poll_interval));
+                continue;
+            }
+            let service = snapshot_service();
             let inputs = snapshot_bridge_inputs(&service);
             let err = controller.sync(&inputs, now);
             if let Some(msg) = new_error(&mut last_err, err) {
