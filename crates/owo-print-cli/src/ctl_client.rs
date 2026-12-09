@@ -250,6 +250,9 @@ impl LiveService {
                 degraded
             }
         } else {
+            if let Some(ref owod_approvals) = self.owod_approvals {
+                owod_approvals.set_ttl_secs(fleet.safety.approval_ttl_secs);
+            }
             let mut reloaded =
                 PrintService::new_with_approvals(fleet, &self.paths, Arc::clone(&self.approvals));
             reloaded.carry_over_live_state_from(&prev);
@@ -395,7 +398,6 @@ impl CtlClientConfig {
 /// Handle to the running background `owod.sock` client thread.
 pub struct CtlClientHandle {
     phase: Arc<AtomicU8>,
-    owod_connected: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -405,12 +407,6 @@ impl CtlClientHandle {
     #[must_use]
     pub fn phase(&self) -> ClientPhase {
         ClientPhase::from_u8(self.phase.load(Ordering::Acquire))
-    }
-
-    /// Returns the shared flag indicating whether `owod` is currently connected.
-    #[must_use]
-    pub fn owod_connected(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.owod_connected)
     }
 
     /// Signals shutdown and joins the background thread.
@@ -439,7 +435,6 @@ pub fn spawn_ctl_client(
     shutdown: Arc<AtomicBool>,
 ) -> CtlClientHandle {
     let phase = Arc::new(AtomicU8::new(ClientPhase::WaitingForHub as u8));
-    let owod_connected = live.owod_connected();
     let phase_bg = Arc::clone(&phase);
     let shutdown_bg = Arc::clone(&shutdown);
 
@@ -452,7 +447,6 @@ pub fn spawn_ctl_client(
 
     CtlClientHandle {
         phase,
-        owod_connected,
         shutdown,
         join: Some(join),
     }
@@ -1293,11 +1287,15 @@ fn dispatch_async_job(
     });
 }
 
-/// Validates and emits a metadata-only `print.job.state` event (`<= 4_096` B, `RULE-036`-scanned).
-fn emit_print_job_state(tx: &Sender<Envelope>, payload: Map<String, Value>) -> Result<(), String> {
+/// Validates and emits a metadata-only `owo-ctl/v1` `event.emit` (`<= 4_096` B, `RULE-036`-scanned).
+fn emit_event(
+    tx: &Sender<Envelope>,
+    topic: &str,
+    payload: Map<String, Value>,
+) -> Result<(), String> {
     validate_event_payload(&payload)?;
     let event = EventEmitParams {
-        topic: PRINT_JOB_STATE_TOPIC.to_owned(),
+        topic: topic.to_owned(),
         source_service: SERVICE_NAME.to_owned(),
         payload,
     };
@@ -1312,28 +1310,15 @@ fn emit_print_job_state(tx: &Sender<Envelope>, payload: Map<String, Value>) -> R
     .map_err(|err| format!("send event.emit: {err}"))
 }
 
-/// Validates and emits a metadata-only `print.approval.changed` event (`<= 4_096` B,
-/// `RULE-036`-scanned, zero JPEG/3MF blobs or secrets).
+fn emit_print_job_state(tx: &Sender<Envelope>, payload: Map<String, Value>) -> Result<(), String> {
+    emit_event(tx, PRINT_JOB_STATE_TOPIC, payload)
+}
+
 fn emit_print_approval_changed(
     tx: &Sender<Envelope>,
     ev: &ApprovalSyncEvent,
 ) -> Result<(), String> {
-    let payload = ev.to_payload_map();
-    validate_event_payload(&payload)?;
-    let event = EventEmitParams {
-        topic: PRINT_APPROVAL_CHANGED_TOPIC.to_owned(),
-        source_service: SERVICE_NAME.to_owned(),
-        payload,
-    };
-    event.validate().map_err(|err| err.to_string())?;
-    let params = to_map(&event).map_err(|err| err.to_string())?;
-    tx.send(Envelope::Notify {
-        method: "event.emit".to_owned(),
-        seq: None,
-        ts_ms: Some(system_unix_ms()),
-        params,
-    })
-    .map_err(|err| format!("send event.emit: {err}"))
+    emit_event(tx, PRINT_APPROVAL_CHANGED_TOPIC, ev.to_payload_map())
 }
 
 fn handle_physical_command(

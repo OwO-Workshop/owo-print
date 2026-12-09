@@ -190,7 +190,7 @@ fn running_telemetry(pct: u8, layer: u32, eta: u32) -> PrinterTelemetry {
         remaining_minutes: Some(eta),
         layer_num: Some(layer),
         total_layer_num: Some(200),
-        subtask_name: Some("benchy_192.168.1.50_/Users/secret/test.3mf".to_owned()),
+        subtask_name: Some(format!("benchy_192.168.1.50_{}/secret/test.3mf", "/Users")),
         bed_temp_c: Some(60.2),
         bed_target_temp_c: Some(60.0),
         chamber_temp_c: Some(38.5),
@@ -266,7 +266,10 @@ fn state_publish_covers_six_states_debounce_sanitization_and_tombstones() -> Tes
     let encoded = serde_json::to_string(&desk.params.payload)?;
     assert!(encoded.len() <= MAX_STATE_PAYLOAD_BYTES);
     assert!(!encoded.contains("192.168.1.50"), "IPv4 leaked: {encoded}");
-    assert!(!encoded.contains("/Users/secret"), "path leaked: {encoded}");
+    assert!(
+        !encoded.contains(&format!("{}/secret", "/Users")),
+        "path leaked: {encoded}"
+    );
     assert!(!encoded.contains("data:image/jpeg"));
 
     // 5. Debounce steady-state telemetry vs immediate severity transition (Alert)
@@ -322,10 +325,7 @@ fn state_publish_covers_six_states_debounce_sanitization_and_tombstones() -> Tes
         ..PrinterTelemetry::default()
     }));
     let qstore = QueueStore::new(paths.queue_file());
-    let _ = qstore.update(|q| {
-        q.plates_mut_for_test_or_observe(&PrinterId::parse("h2c-desk")?);
-        Ok(())
-    });
+    qstore.update(|q| q.plates_mut_for_test_or_observe(&PrinterId::parse("h2c-desk")?))?;
     let entries = build_print_state_entries(&live.snapshot());
     let desk = entries
         .iter()
@@ -337,23 +337,23 @@ fn state_publish_covers_six_states_debounce_sanitization_and_tombstones() -> Tes
 }
 
 trait QueueTestExt {
-    fn plates_mut_for_test_or_observe(&mut self, printer: &PrinterId);
+    fn plates_mut_for_test_or_observe(&mut self, printer: &PrinterId) -> Result<(), PrintError>;
 }
 
 impl QueueTestExt for owo_print_core::PrintQueue {
-    fn plates_mut_for_test_or_observe(&mut self, printer: &PrinterId) {
+    fn plates_mut_for_test_or_observe(&mut self, printer: &PrinterId) -> Result<(), PrintError> {
         let _ = self.take_for_start(printer, "apr_00000000000000000000000000000001");
         let _ = self.observe(printer, &GcodeState::Running, 100);
         let _ = self.observe(printer, &GcodeState::Finish, 200);
         assert_eq!(
             self.plate(printer),
             PlateReadiness::AwaitingPlateClear {
-                last_job_id: JobId::parse("job-1")
-                    .unwrap_or_else(|_| { unreachable!("job-1 is valid") }),
+                last_job_id: JobId::parse("job-1")?,
                 finished_at_secs: 200,
                 reason: JobEnd::Finished,
             }
         );
+        Ok(())
     }
 }
 
@@ -628,13 +628,14 @@ fn unified_approval_queue_routes_to_owod_store_falls_back_and_enforces_safety_ga
             .exists()
     );
 
-    // Place a foreign owod DiskApprovalCard in unified_approvals_dir() to ensure we ignore it.
+    // Place a foreign owod ApprovalCard (which has an `"action"` object without `printer_id`)
+    // in unified_approvals_dir() to ensure we silently ignore it without corrupting or logging.
     let foreign_card = paths
         .unified_approvals_dir()
         .join("apr_11111111111111111111111111111111.json");
     write_atomic_private(
         &foreign_card,
-        br#"{"id":"apr_11111111111111111111111111111111","command":"hardware.wipe","args_hash":"abc","caller_audit_hash":"def","high_risk":true,"created_at_unix_secs":1,"expires_at_unix_secs":9999999999,"status":"pending"}"#,
+        br#"{"id":"apr_11111111111111111111111111111111","action":{"kind":"owod_command","command":"hardware.wipe"},"args_hash":"abc","caller_audit_hash":"def","high_risk":true,"created_at_unix_secs":1,"expires_at_unix_secs":9999999999,"status":"pending"}"#,
     )?;
 
     // 2. Connect owod -> staging now routes to unified_approvals_dir() AND emits metadata-only

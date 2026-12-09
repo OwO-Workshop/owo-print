@@ -18,7 +18,7 @@ use owo_print_core::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::ctl_security::{check_no_data_plane_blobs, scan_json_for_secrets};
+use crate::ctl_security::validate_event_payload;
 use crate::paths::SERVICE_NAME;
 use crate::queue_store::QueueStore;
 use crate::service::PrintService;
@@ -90,11 +90,19 @@ impl StatePublishTracker {
         let built = build_print_state_entries(service);
         let ts_ms = Some(system_unix_ms());
         let mut frames = Vec::new();
-        let mut active_keys = BTreeSet::new();
+        // Track all configured keys independently of validation so a transient validation
+        // failure on a configured printer never emits a false removal tombstone.
+        let mut configured_keys: BTreeSet<String> = service
+            .fleet
+            .printers
+            .iter()
+            .map(|p| format!("printer.{}", p.id.as_str()))
+            .collect();
+        configured_keys.insert("fleet".to_owned());
 
         for entry in built {
             let key = entry.params.key.clone();
-            active_keys.insert(key.clone());
+            configured_keys.insert(key.clone());
 
             let should_emit = if force {
                 true
@@ -134,7 +142,7 @@ impl StatePublishTracker {
         let removed_keys: Vec<String> = self
             .last_published
             .keys()
-            .filter(|k| !active_keys.contains(*k))
+            .filter(|k| !configured_keys.contains(*k))
             .cloned()
             .collect();
         for key in removed_keys {
@@ -395,22 +403,10 @@ pub fn build_print_state_entries(service: &PrintService) -> Vec<BuiltStateEntry>
 /// secret scanning, and Control-Plane vs Data-Plane rules.
 pub fn validate_state_publish(params: &StatePublishParams) -> Result<(), String> {
     params.validate().map_err(|err| err.to_string())?;
-    let val = Value::Object(params.payload.clone());
-    scan_json_for_secrets(&val).map_err(|err| err.to_owned())?;
-    check_no_data_plane_blobs(&val)?;
-    if params.payload.contains_key("gcode")
-        || params.payload.contains_key("gcode_lines")
-        || params.payload.contains_key("jpeg")
-    {
-        return Err("state.publish payload must not carry raw G-code or JPEG bytes".to_owned());
-    }
-    Ok(())
+    validate_event_payload(&params.payload)
 }
 
 fn encode_state_publish(params: &StatePublishParams, ts_ms: Option<u64>) -> Option<Envelope> {
-    if validate_state_publish(params).is_err() {
-        return None;
-    }
     let Value::Object(map) = serde_json::to_value(params).ok()? else {
         return None;
     };

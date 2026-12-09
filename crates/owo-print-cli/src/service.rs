@@ -22,11 +22,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use owo_print_bambu::{BambuLanBackend, MoonrakerBackend};
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
-    CredentialStore, FleetConfig, GcodeFilter, GcodeState, LanGuard, LightMode,
-    MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrintError, PrintQueue, PrinterBackend,
-    PrinterBackendKind, PrinterCommand, PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry,
-    ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget,
-    system_unix_ms,
+    CredentialStore, FleetConfig, GcodeFilter, GcodeState, LightMode, MAX_APPROVAL_TTL_SECS,
+    MAX_CONFIG_TOML_BYTES, PrintError, PrintQueue, PrinterBackend, PrinterBackendKind,
+    PrinterCommand, PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest,
+    SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget, system_unix_ms,
 };
 use owo_print_slicer::{
     MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, check_presets,
@@ -96,24 +95,7 @@ pub fn load_fleet(path: &Path) -> (FleetConfig, Option<String>) {
     match read_private_file(path, MAX_CONFIG_TOML_BYTES as u64) {
         Ok(None) => (FleetConfig::default(), None),
         Ok(Some(raw)) => match FleetConfig::from_toml(&raw) {
-            Ok(fleet) => {
-                let guard = LanGuard::strict();
-                for profile in &fleet.printers {
-                    if guard
-                        .validate_ip(std::net::IpAddr::V4(profile.lan_ip.addr()))
-                        .is_err()
-                    {
-                        return (
-                            FleetConfig::default(),
-                            Some(
-                                "print.toml failed LanGuard strict IP validation; no printers loaded"
-                                    .to_owned(),
-                            ),
-                        );
-                    }
-                }
-                (fleet, None)
-            }
+            Ok(fleet) => (fleet, None),
             Err(_) => (
                 FleetConfig::default(),
                 Some("print.toml failed FleetConfig validation; no printers loaded".to_owned()),
@@ -249,6 +231,8 @@ impl PrintService {
             let unchanged = prev.fleet.printers.iter().find(|p| {
                 p.id == next_profile.id
                     && p.lan_ip == next_profile.lan_ip
+                    && p.mqtt_port == next_profile.mqtt_port
+                    && p.ftps_port == next_profile.ftps_port
                     && p.serial == next_profile.serial
                     && p.keychain_account == next_profile.keychain_account
                     && p.backend == next_profile.backend
