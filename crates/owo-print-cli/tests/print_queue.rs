@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The local print queue: `queue.json` persistence (`0600`, `flock`, restart-safe plate gate),
-//! the `owo_print_queue_*` tools, the human-only plate-clear card, the `owo-print queue` CLI
-//! mapping, the daemon-side plate watch, and the plate lock on ad-hoc starts and resumes.
+//! the `owo_print_queue_*` tools, the human-only plate-clear card, the daemon-side plate watch,
+//! and the plate lock on ad-hoc starts and resumes.
 
 mod common;
 
@@ -56,7 +56,7 @@ fn queue(service: &PrintService, args: &[&str]) -> Result<Value, String> {
     common::call_queue(service, args)
 }
 
-/// `owo-print queue add <home>/prints/<name>` on the default printer; returns the tool payload.
+/// Calls `owo_print_queue_add` for `<home>/prints/<name>` on the default printer; returns the tool payload.
 fn add(service: &PrintService, dir: &TestDir, name: &str) -> Result<Value, String> {
     let file = dir.path().join("prints").join(name);
     queue(service, &["add", &file.display().to_string()])
