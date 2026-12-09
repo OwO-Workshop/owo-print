@@ -396,10 +396,7 @@ fn add(args: AddArgs, env: FleetEnv<'_>) -> Result<String, String> {
         }
         return Err(format!("print.toml: {err}"));
     }
-    Ok(format!(
-        "OK: added printer '{}'{note}; restart owo-printd to load it\n",
-        args.id
-    ))
+    Ok(format!("OK: added printer '{}'{note}\n", args.id))
 }
 
 /// Points `default_printer` at an existing printer, under the lock.
@@ -412,9 +409,7 @@ fn set_default(config: &Path, id: &str) -> Result<String, String> {
     doc["default_printer"] = value(id.as_str());
     write_atomic_private(config, render(&doc)?.as_bytes())
         .map_err(|err| format!("print.toml: {err}"))?;
-    Ok(format!(
-        "OK: default printer is '{id}'; restart owo-printd to load it\n"
-    ))
+    Ok(format!("OK: default printer is '{id}'\n"))
 }
 
 /// Connects to one printer through its backend (strict `LanGuard` inside) and waits for the

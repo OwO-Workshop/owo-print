@@ -57,7 +57,7 @@ const WRITE_COMMANDS: &[&str] = &[
 
 /// Long-running commands offloaded to a background worker thread on `owod.sock` so
 /// heartbeats and control frames are never head-of-line blocked.
-pub const ASYNC_JOB_COMMANDS: &[&str] = &["print.slice_model", "print.cad_to_plate"];
+const ASYNC_JOB_COMMANDS: &[&str] = &["print.slice_model", "print.cad_to_plate"];
 
 /// Returns `true` if `command` is one of the 10 Pillar 5 physical/plate-gate commands.
 #[must_use]
@@ -84,7 +84,7 @@ pub fn command_to_legacy_tool(command: &str) -> Option<String> {
 
 /// Returns `true` if `action` is one of the 7 lifecycle/fleet actions not in `catalog::tools()`.
 #[must_use]
-pub fn is_lifecycle_or_fleet_action(action: &str) -> bool {
+fn is_lifecycle_or_fleet_action(action: &str) -> bool {
     matches!(
         action,
         "version"
@@ -101,13 +101,9 @@ pub fn is_lifecycle_or_fleet_action(action: &str) -> bool {
 #[must_use]
 pub fn build_register_params(fleet: &FleetConfig, paths: &Paths) -> RegisterParams {
     let direct_socket = paths.socket_display();
-    let direct_socket_path =
-        if !direct_socket.is_empty() && direct_socket.len() <= MAX_SUN_PATH_BYTES {
-            Some(direct_socket)
-        } else {
-            let resolved = paths.socket().display().to_string();
-            (!resolved.is_empty() && resolved.len() <= MAX_SUN_PATH_BYTES).then_some(resolved)
-        };
+    let direct_socket_path = (!direct_socket.is_empty()
+        && direct_socket.len() <= MAX_SUN_PATH_BYTES)
+        .then_some(direct_socket);
 
     RegisterParams {
         service_id: SERVICE_NAME.to_owned(),

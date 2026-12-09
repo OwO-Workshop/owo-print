@@ -8,12 +8,13 @@ use std::sync::Mutex;
 
 use owo_ctl::{ErrorCode, ErrorObject, MAX_EVENT_PAYLOAD_BYTES, is_valid_approval_id};
 use owo_print_core::{
-    ApprovalId, ApprovalStatus, LightMode, PrinterCommand, SpeedProfile, StagedAction,
+    ApprovalId, ApprovalRecord, ApprovalStatus, LightMode, PrinterCommand, SpeedProfile,
+    StagedAction,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::service::PrintService;
+use crate::service::{PrintService, hex};
 
 /// Secret key names forbidden in `owo-ctl/v1` payloads (`RULE-036`).
 const FORBIDDEN_SECRET_KEYS: &[&str] = &[
@@ -62,7 +63,7 @@ pub fn scan_json_for_secrets(value: &Value) -> Result<(), &'static str> {
 }
 
 /// Scans a single string for known secret prefixes or PEM private key headers (`RULE-036`).
-pub fn scan_str_for_secrets(s: &str) -> Result<(), &'static str> {
+fn scan_str_for_secrets(s: &str) -> Result<(), &'static str> {
     // Prefix patterns built without embedding literal secret-like substrings that would trip
     // static privacy scanners.
     let prefixes = [
@@ -74,7 +75,7 @@ pub fn scan_str_for_secrets(s: &str) -> Result<(), &'static str> {
         concat!("AKIA", ""),
     ];
     for prefix in prefixes {
-        if let Some(idx) = s.find(prefix) {
+        for (idx, _) in s.match_indices(prefix) {
             let tail = &s[idx + prefix.len()..];
             let token_len = tail
                 .bytes()
@@ -115,7 +116,7 @@ pub fn validate_event_payload(payload: &Map<String, Value>) -> Result<(), String
 }
 
 /// Rejects inline base64 image/binary data URLs from crossing `owod.sock`.
-pub fn check_no_data_plane_blobs(value: &Value) -> Result<(), String> {
+pub(crate) fn check_no_data_plane_blobs(value: &Value) -> Result<(), String> {
     match value {
         Value::String(s) => {
             if FORBIDDEN_DATA_PLANE_PREFIXES
@@ -153,10 +154,13 @@ pub fn sanitize_ctl_output(command: &str, mut output: Map<String, Value>) -> Map
         output.insert("data_plane_omitted".to_owned(), json!(had_frame));
         output.insert(
             "notice".to_owned(),
-            json!("Camera JPEG bytes are never sent over owod.sock; fetch via direct control.sock or owo ui print."),
+            json!(
+                "Camera JPEG bytes are never sent over owod.sock; fetch via direct control.sock or owo ui print."
+            ),
         );
     } else if command == "print.get_plate_preview" {
-        let had_thumb = output.remove("thumbnail_data_url").is_some();
+        let had_thumb =
+            output.remove("thumbnail").is_some() || output.remove("thumbnail_data_url").is_some();
         output.insert("thumbnail_omitted".to_owned(), json!(had_thumb));
     }
     output
@@ -164,41 +168,17 @@ pub fn sanitize_ctl_output(command: &str, mut output: Map<String, Value>) -> Map
 
 /// Computes a deterministic canonical JSON SHA-256 digest (hex) for `command` + `arguments`.
 ///
-/// Object keys are sorted recursively so semantically identical JSON objects hash identically.
+/// `serde_json::Map` is backed by `BTreeMap` (without `preserve_order`), so keys are sorted
+/// deterministically across nested objects.
 #[must_use]
 pub fn canonical_command_hash(command: &str, arguments: &Map<String, Value>) -> String {
-    let canonical = canonicalize_value(&Value::Object(arguments.clone()));
     let mut hasher = Sha256::new();
     hasher.update(command.as_bytes());
     hasher.update([0u8]);
-    if let Ok(bytes) = serde_json::to_vec(&canonical) {
+    if let Ok(bytes) = serde_json::to_vec(arguments) {
         hasher.update(bytes);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
-}
-
-fn canonicalize_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let sorted: BTreeMap<&String, Value> = map
-                .iter()
-                .map(|(k, v)| (k, canonicalize_value(v)))
-                .collect();
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k.clone(), v);
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_value).collect()),
-        other => other.clone(),
-    }
+    hex(&hasher.finalize())
 }
 
 /// Tracks staged `approval_id` -> `(command, canonical_args_hash)` bindings and single-use
@@ -236,19 +216,21 @@ impl ApprovalTokenLedger {
         }
     }
 
-    /// Validates and atomically consumes a single-use `approval_token` for `command` + `arguments`
-    /// against both the replay ledger and `service.approvals` (`FileApprovalQueue`).
+    /// Validates and atomically consumes a single-use `approval_token` for a human-approved
+    /// Micro-Approval Card in `service.approvals`.
     ///
     /// Fails closed with `ErrorCode::Unauthorized` on any malformed token, replay, unknown/expired
-    /// card, non-pending status, or command/argument mismatch — before any printer command runs.
-    pub fn verify_and_consume(
+    /// card, still-`Pending` or `Denied` card (zero self-approval bypass), or command/argument
+    /// mismatch — ensuring no hardware mutation ever runs without human confirmation in
+    /// `owo ui print` (`approve.rs`).
+    pub fn verify_and_consume_approved(
         &self,
         service: &PrintService,
         token: &str,
         command: &str,
         expected_tool: &str,
         arguments: &Map<String, Value>,
-    ) -> Result<(), ErrorObject> {
+    ) -> Result<ApprovalRecord, ErrorObject> {
         if !is_valid_approval_id(token) {
             return Err(ErrorObject::new(
                 ErrorCode::Unauthorized,
@@ -287,15 +269,15 @@ impl ApprovalTokenLedger {
             .ok_or_else(|| {
                 ErrorObject::new(
                     ErrorCode::Unauthorized,
-                    "unknown approval_token (no staged Micro-Approval Card found)",
+                    "unknown approval_token (no human-approved Micro-Approval Card found)",
                 )
             })?;
 
-        if record.status != ApprovalStatus::Pending {
+        if record.status != ApprovalStatus::Approved {
             return Err(ErrorObject::new(
                 ErrorCode::Unauthorized,
                 format!(
-                    "approval_token is no longer pending (status: {:?})",
+                    "approval_token has not been human-approved in owo ui print (status: {:?})",
                     record.status
                 ),
             ));
@@ -310,12 +292,12 @@ impl ApprovalTokenLedger {
 
         state.consumed.insert(token.to_owned());
         state.staged_bindings.remove(token);
-        Ok(())
+        Ok(record)
     }
 }
 
 /// Checks that a staged card's `StagedAction` matches the invoked tool name, `printer_id`,
-/// and command-specific parameters.
+/// and command-specific parameters. Fails closed on any unrecognized tool or malformed argument.
 fn staged_action_matches(
     action: &StagedAction,
     expected_tool: &str,
@@ -332,6 +314,11 @@ fn staged_action_matches(
     }
 
     match expected_tool {
+        "owo_print_pause_print"
+        | "owo_print_resume_print"
+        | "owo_print_stop_print"
+        | "owo_print_queue_start_next"
+        | "owo_print_queue_confirm_plate_cleared" => arguments.len() == 1,
         "owo_print_set_chamber_light" => {
             let Some(mode_str) = arguments.get("mode").and_then(Value::as_str) else {
                 return false;
@@ -378,23 +365,36 @@ fn staged_action_matches(
             req_lines.is_some_and(|req| req == staged_lines)
         }
         "owo_print_set_temps" => {
-            let mut expected_nozzle: Option<(u8, u16)> = None;
-            let mut expected_bed: Option<u16> = None;
-            let mut expected_chamber: Option<u16> = None;
-            if let Some(n) = arguments.get("nozzle_c").and_then(Value::as_f64) {
-                let idx = arguments
-                    .get("nozzle_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u8::try_from(v).ok())
-                    .unwrap_or(0);
-                expected_nozzle = Some((idx, n.round() as u16));
-            }
-            if let Some(b) = arguments.get("bed_c").and_then(Value::as_f64) {
-                expected_bed = Some(b.round() as u16);
-            }
-            if let Some(c) = arguments.get("chamber_c").and_then(Value::as_f64) {
-                expected_chamber = Some(c.round() as u16);
-            }
+            let expected_nozzle = match arguments.get("nozzle_c") {
+                None => None,
+                Some(v) => {
+                    let Some(temp) = parse_exact_temp_u16(v) else {
+                        return false;
+                    };
+                    let idx = match arguments.get("nozzle_index") {
+                        None => 0u8,
+                        Some(iv) => match iv.as_u64().and_then(|n| u8::try_from(n).ok()) {
+                            Some(idx) if idx <= 1 => idx,
+                            _ => return false,
+                        },
+                    };
+                    Some((idx, temp))
+                }
+            };
+            let expected_bed = match arguments.get("bed_c") {
+                None => None,
+                Some(v) => match parse_exact_temp_u16(v) {
+                    Some(t) => Some(t),
+                    None => return false,
+                },
+            };
+            let expected_chamber = match arguments.get("chamber_c") {
+                None => None,
+                Some(v) => match parse_exact_temp_u16(v) {
+                    Some(t) => Some(t),
+                    None => return false,
+                },
+            };
             let mut actual_nozzle = None;
             let mut actual_bed = None;
             let mut actual_chamber = None;
@@ -413,6 +413,33 @@ fn staged_action_matches(
                 && actual_bed == expected_bed
                 && actual_chamber == expected_chamber
         }
-        _ => true,
+        "owo_print_upload_and_start_print" => {
+            let Some(upload) = &action.upload else {
+                return false;
+            };
+            let arg_name = arguments
+                .get("slice_name")
+                .or_else(|| arguments.get("file_path"))
+                .and_then(Value::as_str);
+            let Some(arg_name) = arg_name else {
+                return false;
+            };
+            let expected_file = std::path::Path::new(arg_name)
+                .file_name()
+                .and_then(|n| n.to_str());
+            expected_file.is_some_and(|name| name == upload.target.remote_filename)
+        }
+        _ => false,
     }
+}
+
+fn parse_exact_temp_u16(v: &Value) -> Option<u16> {
+    if let Some(u) = v.as_u64() {
+        return u16::try_from(u).ok();
+    }
+    let f = v.as_f64()?;
+    if !f.is_finite() || f < 0.0 || f > f64::from(u16::MAX) || f.fract() != 0.0 {
+        return None;
+    }
+    Some(f as u16)
 }

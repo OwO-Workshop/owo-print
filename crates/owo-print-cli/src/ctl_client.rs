@@ -20,14 +20,13 @@ use owo_ctl::{
     ConfigFile, CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams,
     EventTopic, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams,
     MAX_FRAME_BYTES, PING_INTERVAL_MS, PeerAuthPolicy, PeerRole, PollInterest, ReadinessState,
-    ReconnectMachine, ServiceHealthStatus, SplitStream, SubsystemHealth, ThemeSetParams,
+    ReconnectMachine, ReconnectState, ServiceHealthStatus, SplitStream, SubsystemHealth,
     UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
     UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready,
     write_frame,
 };
 use owo_print_core::{
-    ApprovalDecision, CredentialStore, LanIpValidator, MAX_CONFIG_TOML_BYTES, PrinterId,
-    system_unix_ms,
+    CredentialStore, LanIpValidator, MAX_CONFIG_TOML_BYTES, PrinterId, system_unix_ms,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -38,7 +37,8 @@ use crate::ctl_manifest::{
     is_async_job_command, is_physical_or_plate_gate,
 };
 use crate::ctl_security::{
-    ApprovalTokenLedger, sanitize_ctl_output, scan_json_for_secrets, validate_event_payload,
+    ApprovalTokenLedger, check_no_data_plane_blobs, sanitize_ctl_output, scan_json_for_secrets,
+    validate_event_payload,
 };
 use crate::daemon::{set_current_thread_utility_qos, slicer_from_config};
 use crate::descriptor::SERVICE_NAME;
@@ -78,18 +78,18 @@ impl ClientPhase {
     }
 }
 
-/// Outcome of attempting to reload `print.toml` from disk.
+/// Content state of `print.toml`, distinguishing missing from unreadable so transitions
+/// to/from bad permissions always trigger a reload and health update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReloadOutcome {
-    /// File bytes matched the last loaded SHA-256; skipped reload.
-    Unchanged,
-    /// Config changed and `PrintService` was atomically swapped.
-    Reloaded,
+enum ConfigDigest {
+    Missing,
+    Unreadable,
+    Hash([u8; 32]),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ReloadState {
-    last_print_toml_sha256: Option<[u8; 32]>,
+    last_print_toml: ConfigDigest,
     last_config_changed: HashMap<ConfigFile, String>,
     generation: u64,
 }
@@ -102,25 +102,28 @@ pub struct LiveService {
     current: RwLock<Arc<PrintService>>,
     paths: Paths,
     credentials: Arc<dyn CredentialStore>,
+    /// Serializes the full check -> load -> swap sequence so concurrent triggers never reorder.
+    reload_lock: Mutex<()>,
     reload_state: Mutex<ReloadState>,
 }
 
 impl LiveService {
     /// Creates a new `LiveService` wrapping the initial `service`, recording the current
-    /// `print.toml` content hash so initial watcher events do not trigger a redundant reload.
+    /// `print.toml` content digest so initial watcher events do not trigger a redundant reload.
     #[must_use]
     pub fn new(
         service: Arc<PrintService>,
         paths: Paths,
         credentials: Arc<dyn CredentialStore>,
     ) -> Self {
-        let initial_hash = hash_print_toml(&paths.print_config());
+        let initial_digest = digest_print_toml(&paths.print_config());
         Self {
             current: RwLock::new(service),
             paths,
             credentials,
+            reload_lock: Mutex::new(()),
             reload_state: Mutex::new(ReloadState {
-                last_print_toml_sha256: initial_hash,
+                last_print_toml: initial_digest,
                 last_config_changed: HashMap::new(),
                 generation: 1,
             }),
@@ -148,16 +151,22 @@ impl LiveService {
         &self.paths
     }
 
-    /// Reloads `~/.config/owo/print.toml` if its content SHA-256 changed since the last load.
-    pub fn reload_print_toml(&self) -> ReloadOutcome {
-        let current_hash = hash_print_toml(&self.paths.print_config());
+    /// Reloads `~/.config/owo/print.toml` if its content digest changed since the last load.
+    /// Returns `true` when `PrintService` was atomically swapped.
+    pub fn reload_print_toml(&self) -> bool {
+        let _guard = match self.reload_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let current_digest = digest_print_toml(&self.paths.print_config());
         {
             let state = match self.reload_state.lock() {
                 Ok(g) => g,
-                Err(_) => return ReloadOutcome::Unchanged,
+                Err(_) => return false,
             };
-            if state.last_print_toml_sha256 == current_hash {
-                return ReloadOutcome::Unchanged;
+            if state.last_print_toml == current_digest {
+                return false;
             }
         }
 
@@ -181,10 +190,10 @@ impl LiveService {
         }
 
         if let Ok(mut state) = self.reload_state.lock() {
-            state.last_print_toml_sha256 = current_hash;
+            state.last_print_toml = current_digest;
             state.generation = state.generation.saturating_add(1);
         }
-        ReloadOutcome::Reloaded
+        true
     }
 
     /// Handles an inbound `owod` `config.changed` notification, deduplicating by `(file, blake3)`
@@ -208,19 +217,24 @@ impl LiveService {
         }
 
         if params.file == ConfigFile::PrintToml {
-            self.reload_print_toml() == ReloadOutcome::Reloaded
+            self.reload_print_toml()
         } else {
             false
         }
     }
 }
 
-fn hash_print_toml(path: &Path) -> Option<[u8; 32]> {
-    let raw = read_private_file(path, MAX_CONFIG_TOML_BYTES as u64).ok()??;
-    let digest = Sha256::digest(raw.as_bytes());
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    Some(out)
+fn digest_print_toml(path: &Path) -> ConfigDigest {
+    match read_private_file(path, MAX_CONFIG_TOML_BYTES as u64) {
+        Ok(None) => ConfigDigest::Missing,
+        Ok(Some(raw)) => {
+            let digest = Sha256::digest(raw.as_bytes());
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&digest);
+            ConfigDigest::Hash(out)
+        }
+        Err(_) => ConfigDigest::Unreadable,
+    }
 }
 
 /// Spawns a standalone `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher on
@@ -252,7 +266,7 @@ pub fn spawn_config_watcher(live: Arc<LiveService>, shutdown: Arc<AtomicBool>) -
             if let Some(ref mut w) = watcher {
                 match w.wait_change(Duration::from_millis(500)) {
                     Ok(true) => {
-                        if live.reload_print_toml() == ReloadOutcome::Reloaded {
+                        if live.reload_print_toml() {
                             eprintln!("owo-printd: reloaded print.toml via kqueue");
                         }
                     }
@@ -307,11 +321,8 @@ impl CtlClientHandle {
     }
 
     /// Signals shutdown and joins the background thread.
-    pub fn stop(mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
-        }
+    pub fn stop(self) {
+        drop(self);
     }
 }
 
@@ -376,10 +387,7 @@ fn run_client_loop(
     let seed = u64::from(std::process::id()) ^ system_unix_ms();
     let mut reconnect = ReconnectMachine::new(config.backoff, seed);
     let ledger = Arc::new(ApprovalTokenLedger::new());
-    let mut dir_watcher = config
-        .owod_socket_path
-        .parent()
-        .and_then(|dir| DirWatcher::new(dir).ok());
+    let mut dir_watcher: Option<DirWatcher> = None;
     let mut fast_reconnect_ms: Option<u64> = None;
 
     while !shutdown.load(Ordering::Acquire) {
@@ -484,13 +492,32 @@ fn wait_for_socket_dir_or_shutdown(mut watcher: Option<&mut DirWatcher>, shutdow
 
 fn wait_backoff_interruptible(
     reconnect: &mut ReconnectMachine,
-    watcher: Option<&mut DirWatcher>,
+    mut watcher: Option<&mut DirWatcher>,
     shutdown: &AtomicBool,
 ) {
-    if shutdown.load(Ordering::Acquire) {
-        return;
+    let delay = match reconnect.state() {
+        ReconnectState::WaitingBackoff { delay, .. } => delay,
+        _ => return,
+    };
+    let deadline = Instant::now() + delay;
+    while !shutdown.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(100));
+        if let Some(ref mut w) = watcher {
+            if matches!(w.wait_change(slice), Ok(true)) {
+                reconnect.on_dir_event();
+                return;
+            }
+        } else {
+            thread::sleep(slice);
+        }
     }
-    let _ = reconnect.wait_or_dir_event(watcher);
+    reconnect.on_dir_event();
 }
 
 fn sleep_interruptible(total: Duration, shutdown: &AtomicBool) {
@@ -586,6 +613,7 @@ fn run_connected_session(
 
     let mut last_health_status = publish_health_and_readiness(&tx, &initial_service);
     let mut last_heartbeat = Instant::now();
+    let mut last_state_check = Instant::now();
     let mut next_req_id: u64 = 5;
 
     let outcome = loop {
@@ -615,15 +643,20 @@ fn run_connected_session(
             }
             last_health_status = publish_health_and_readiness(&tx, &svc);
             last_heartbeat = Instant::now();
-        } else {
+            last_state_check = Instant::now();
+        } else if last_heartbeat.elapsed() >= config.heartbeat_interval {
+            let svc = live.snapshot();
+            last_health_status = publish_health_and_readiness(&tx, &svc);
+            last_heartbeat = Instant::now();
+            last_state_check = Instant::now();
+        } else if last_state_check.elapsed() >= Duration::from_secs(1) {
             let svc = live.snapshot();
             let cur_state = compute_health_readiness_key(&svc);
-            if cur_state != last_health_status
-                || last_heartbeat.elapsed() >= config.heartbeat_interval
-            {
+            if cur_state != last_health_status {
                 last_health_status = publish_health_and_readiness(&tx, &svc);
                 last_heartbeat = Instant::now();
             }
+            last_state_check = Instant::now();
         }
 
         let ready = match wait_ready(
@@ -663,39 +696,33 @@ fn run_connected_session(
                         send_result(&tx, id, res);
                     }
                     "update.drain" => {
-                        let res = handle_update_drain(params, &tx, phase, shutdown);
-                        let draining = res.is_ok();
+                        let (res, exiting) =
+                            handle_update_drain(params, &svc, &tx, phase, shutdown);
                         send_result(&tx, id, res);
-                        if draining {
+                        if exiting {
                             break SessionOutcome::Shutdown;
                         }
                     }
                     _ => {
-                        let _ = tx.send(Envelope::ResErr {
+                        send_err(
+                            &tx,
                             id,
-                            error: ErrorObject::new(
+                            make_error(
                                 ErrorCode::MethodNotFound,
                                 format!("unsupported method '{method}'"),
                             ),
-                        });
+                        );
                     }
                 }
             }
             Envelope::Notify { method, params, .. } => match method.as_str() {
-                "config.changed" => {
+                "config.changed" | "config.print.changed" => {
                     if let Ok(parsed) =
                         serde_json::from_value::<ConfigChangedParams>(Value::Object(params))
                         && parsed.validate().is_ok()
                         && live.handle_config_changed(&parsed)
                     {
                         eprintln!("owo-printd: reloaded print.toml via config.changed");
-                    }
-                }
-                "theme.set" => {
-                    if let Ok(parsed) =
-                        serde_json::from_value::<ThemeSetParams>(Value::Object(params))
-                    {
-                        let _ = parsed.validate();
                     }
                 }
                 "hub.draining" => {
@@ -819,15 +846,13 @@ fn handle_update_prepare(
     raw_params: Map<String, Value>,
     service: &PrintService,
 ) -> Result<Map<String, Value>, ErrorObject> {
-    let params: UpdatePrepareParams =
-        serde_json::from_value(Value::Object(raw_params)).map_err(|err| {
-            ErrorObject::new(ErrorCode::InvalidParams, format!("update.prepare: {err}"))
-        })?;
+    let params: UpdatePrepareParams = serde_json::from_value(Value::Object(raw_params))
+        .map_err(|err| make_error(ErrorCode::InvalidParams, format!("update.prepare: {err}")))?;
     params.validate().map_err(|err| err.to_error_object())?;
 
     let printing = service
         .printing_plates()
-        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err))?;
+        .map_err(|err| make_error(ErrorCode::InternalError, err))?;
     let force = params.force.unwrap_or(false);
     let result = if !printing.is_empty() && !force {
         UpdatePrepareResult {
@@ -848,15 +873,41 @@ fn handle_update_prepare(
 
 fn handle_update_drain(
     raw_params: Map<String, Value>,
+    service: &PrintService,
     tx: &Sender<Envelope>,
     phase: &Arc<AtomicU8>,
     shutdown: &Arc<AtomicBool>,
-) -> Result<Map<String, Value>, ErrorObject> {
-    let params: UpdateDrainParams =
-        serde_json::from_value(Value::Object(raw_params)).map_err(|err| {
-            ErrorObject::new(ErrorCode::InvalidParams, format!("update.drain: {err}"))
-        })?;
-    params.validate().map_err(|err| err.to_error_object())?;
+) -> (Result<Map<String, Value>, ErrorObject>, bool) {
+    let params: UpdateDrainParams = match serde_json::from_value(Value::Object(raw_params)) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                Err(make_error(
+                    ErrorCode::InvalidParams,
+                    format!("update.drain: {err}"),
+                )),
+                false,
+            );
+        }
+    };
+    if let Err(err) = params.validate() {
+        return (Err(err.to_error_object()), false);
+    }
+
+    let force = params.force.unwrap_or(false);
+    if !force
+        && service
+            .printing_plates()
+            .is_ok_and(|plates| !plates.is_empty())
+    {
+        let busy = UpdateDrainResult {
+            ready: false,
+            flushed: Some(false),
+            exiting: Some(false),
+            busy_reason: Some("active_print_job".to_owned()),
+        };
+        return (to_map(&busy).map_err(|err| err.to_error_object()), false);
+    }
 
     set_phase(phase, ClientPhase::Draining);
     let readiness = UpdateReadinessParams {
@@ -879,9 +930,11 @@ fn handle_update_drain(
         exiting: Some(true),
         busy_reason: None,
     };
-    result.validate().map_err(|err| err.to_error_object())?;
+    if let Err(err) = result.validate() {
+        return (Err(err.to_error_object()), false);
+    }
     shutdown.store(true, Ordering::Release);
-    to_map(&result).map_err(|err| err.to_error_object())
+    (to_map(&result).map_err(|err| err.to_error_object()), true)
 }
 
 fn handle_command_invoke(
@@ -899,7 +952,7 @@ fn handle_command_invoke(
             send_err(
                 tx,
                 id,
-                ErrorObject::new(ErrorCode::InvalidParams, format!("command.invoke: {err}")),
+                make_error(ErrorCode::InvalidParams, format!("command.invoke: {err}")),
             );
             return;
         }
@@ -911,7 +964,7 @@ fn handle_command_invoke(
 
     // RULE-036: scan inbound command arguments for secrets before any dispatch.
     if let Err(reason) = scan_json_for_secrets(&Value::Object(params.arguments.clone())) {
-        send_err(tx, id, ErrorObject::new(ErrorCode::SecretRejected, reason));
+        send_err(tx, id, make_error(ErrorCode::SecretRejected, reason));
         return;
     }
 
@@ -919,7 +972,7 @@ fn handle_command_invoke(
         send_err(
             tx,
             id,
-            ErrorObject::new(
+            make_error(
                 ErrorCode::MethodNotFound,
                 format!("unknown command '{}'", params.command),
             ),
@@ -953,7 +1006,7 @@ fn handle_command_invoke(
         send_err(
             tx,
             id,
-            ErrorObject::new(
+            make_error(
                 ErrorCode::MethodNotFound,
                 format!("unknown command '{}'", params.command),
             ),
@@ -981,7 +1034,7 @@ fn dispatch_async_job(
         send_err(
             &tx,
             id,
-            ErrorObject::new(
+            make_error(
                 ErrorCode::MethodNotFound,
                 format!("unknown async command '{}'", params.command),
             ),
@@ -1032,19 +1085,24 @@ fn dispatch_async_job(
                 .map(|c| c.text.as_str())
                 .unwrap_or("job failed");
             payload.insert("state".to_owned(), json!("failed"));
-            payload.insert("error".to_owned(), json!(truncate_for_event(err_msg, 512)));
+            payload.insert("error".to_owned(), json!(truncate_utf8(err_msg, 512)));
         } else {
             payload.insert("state".to_owned(), json!("completed"));
             if let Some(text) = tool_res.content.first().map(|c| c.text.as_str())
-                && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text)
+                && let Ok(val) = serde_json::from_str::<Value>(text)
             {
-                if let Some(out) = obj.get("output_path").and_then(Value::as_str) {
-                    payload.insert(
-                        "output_path".to_owned(),
-                        json!(truncate_for_event(out, 1024)),
-                    );
+                if let Some(out) = val
+                    .get("output_path")
+                    .or_else(|| val.pointer("/plan/output_path"))
+                    .and_then(Value::as_str)
+                {
+                    payload.insert("output_path".to_owned(), json!(truncate_utf8(out, 1024)));
                 }
-                if let Some(plates) = obj.get("plates").and_then(Value::as_array) {
+                if let Some(plates) = val
+                    .pointer("/manifest/plates")
+                    .or_else(|| val.get("plates"))
+                    .and_then(Value::as_array)
+                {
                     payload.insert("plate_count".to_owned(), json!(plates.len()));
                 }
             }
@@ -1057,10 +1115,7 @@ fn dispatch_async_job(
 }
 
 /// Validates and emits a metadata-only `print.job.state` event (`<= 4_096` B, `RULE-036`-scanned).
-pub fn emit_print_job_state(
-    tx: &Sender<Envelope>,
-    payload: Map<String, Value>,
-) -> Result<(), String> {
+fn emit_print_job_state(tx: &Sender<Envelope>, payload: Map<String, Value>) -> Result<(), String> {
     validate_event_payload(&payload)?;
     let event = EventEmitParams {
         topic: EventTopic::PrintJobState,
@@ -1085,7 +1140,7 @@ fn handle_physical_command(
     started: Instant,
 ) -> Result<Map<String, Value>, ErrorObject> {
     let Some(expected_tool) = command_to_legacy_tool(&params.command) else {
-        return Err(ErrorObject::new(
+        return Err(make_error(
             ErrorCode::MethodNotFound,
             format!("unknown physical command '{}'", params.command),
         ));
@@ -1101,10 +1156,10 @@ fn handle_physical_command(
                 .map(|c| c.text.as_str())
                 .unwrap_or("staging failed");
             if staged.is_error {
-                return Err(ErrorObject::new(ErrorCode::InvalidParams, raw_text));
+                return Err(make_error(ErrorCode::InvalidParams, raw_text));
             }
             let parsed: Value = serde_json::from_str(raw_text).map_err(|err| {
-                ErrorObject::new(
+                make_error(
                     ErrorCode::InternalError,
                     format!("invalid staged approval json: {err}"),
                 )
@@ -1113,7 +1168,7 @@ fn handle_physical_command(
                 .get("approval_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    ErrorObject::new(
+                    make_error(
                         ErrorCode::InternalError,
                         "staged physical tool did not return approval_id",
                     )
@@ -1124,7 +1179,7 @@ fn handle_physical_command(
             let mut data = Map::new();
             data.insert("ui_surface".to_owned(), json!("print"));
             data.insert("command".to_owned(), json!(params.command));
-            Err(ErrorObject::new(
+            Err(make_error(
                 ErrorCode::ApprovalRequired,
                 "Physical printer action requires human Pillar 5 Micro-Approval Card confirmation",
             )
@@ -1132,8 +1187,10 @@ fn handle_physical_command(
             .with_data(data))
         }
         Some(token) => {
-            // Verify single-use token, command binding, canonical args binding, and live card state.
-            ledger.verify_and_consume(
+            // Pillar 5 fail-closed check: only a card already human-approved in `owo ui print`
+            // (`approve.rs`) matching this exact command + canonical arguments may be redeemed,
+            // and strictly once. Pending/unapproved cards fail closed with UNAUTHORIZED.
+            let record = ledger.verify_and_consume_approved(
                 service,
                 token,
                 &params.command,
@@ -1141,25 +1198,13 @@ fn handle_physical_command(
                 &params.arguments,
             )?;
 
-            let manual_plate_checked = params
-                .arguments
-                .get("manual_plate_checked")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let resolved = service
-                .resolve_approval(token, ApprovalDecision::Approve, manual_plate_checked)
-                .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err))?;
-            let output = value_to_output_map(resolved);
-            if let Err(reason) = scan_json_for_secrets(&Value::Object(output.clone())) {
-                return Err(ErrorObject::new(ErrorCode::SecretRejected, reason));
-            }
-            let result = CommandInvokeResult {
-                command: params.command,
-                service_id: SERVICE_NAME.to_owned(),
-                duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-                output,
-            };
-            to_map(&result).map_err(|err| err.to_error_object())
+            let output = value_to_output_map(json!({
+                "approval_id": record.id.as_str(),
+                "status": "approved",
+                "printer_id": record.action.printer_id.as_str(),
+                "outcome": record.outcome,
+            }));
+            finish_invoke_result(&params.command, output, started)
         }
     }
 }
@@ -1194,113 +1239,68 @@ fn handle_lifecycle_or_fleet(
                 "config_error": service.config_error,
             })))
         }
-        "fleet_list" => {
-            let mut no_prompt =
-                || Err("access code prompt not available over owod.sock".to_owned());
-            let env = FleetEnv {
-                config: live.paths().print_config(),
-                credentials: Arc::clone(&live.credentials),
-                read_access_code: &mut no_prompt,
-            };
-            match fleet_cmd::run(&["list".to_owned()], env) {
-                Ok(text) => Ok(value_to_output_map(json!({ "output": text }))),
-                Err(err) => Err(ErrorObject::new(ErrorCode::InternalError, err)),
-            }
-        }
-        "fleet_set_default" => {
-            let Some(printer_id) = params.arguments.get("printer_id").and_then(Value::as_str)
-            else {
-                return Some(Err(ErrorObject::new(
-                    ErrorCode::InvalidParams,
-                    "missing required string argument 'printer_id'",
-                )));
-            };
-            let mut no_prompt =
-                || Err("access code prompt not available over owod.sock".to_owned());
-            let env = FleetEnv {
-                config: live.paths().print_config(),
-                credentials: Arc::clone(&live.credentials),
-                read_access_code: &mut no_prompt,
-            };
-            match fleet_cmd::run(&["set-default".to_owned(), printer_id.to_owned()], env) {
-                Ok(text) => {
-                    let _ = live.reload_print_toml();
-                    Ok(value_to_output_map(json!({ "output": text })))
-                }
-                Err(err) => Err(ErrorObject::new(ErrorCode::InvalidParams, err)),
-            }
-        }
-        "fleet_test" => {
-            let Some(printer_id) = params.arguments.get("printer_id").and_then(Value::as_str)
-            else {
-                return Some(Err(ErrorObject::new(
-                    ErrorCode::InvalidParams,
-                    "missing required string argument 'printer_id'",
-                )));
-            };
-            let mut no_prompt =
-                || Err("access code prompt not available over owod.sock".to_owned());
-            let env = FleetEnv {
-                config: live.paths().print_config(),
-                credentials: Arc::clone(&live.credentials),
-                read_access_code: &mut no_prompt,
-            };
-            match fleet_cmd::run(&["test".to_owned(), printer_id.to_owned()], env) {
-                Ok(text) => Ok(value_to_output_map(json!({ "output": text }))),
-                Err(err) => Err(ErrorObject::new(ErrorCode::Unavailable, err)),
-            }
-        }
+        "fleet_list" => run_fleet_cmd(live, &["list".to_owned()], ErrorCode::InternalError),
+        "fleet_set_default" => require_str(&params.arguments, "printer_id").and_then(|id| {
+            let res = run_fleet_cmd(
+                live,
+                &["set-default".to_owned(), id.to_owned()],
+                ErrorCode::InvalidParams,
+            )?;
+            let _ = live.reload_print_toml();
+            Ok(res)
+        }),
+        "fleet_test" => require_str(&params.arguments, "printer_id").and_then(|id| {
+            run_fleet_cmd(
+                live,
+                &["test".to_owned(), id.to_owned()],
+                ErrorCode::Unavailable,
+            )
+        }),
         "validate_ip" => {
-            let Some(ip_str) = params.arguments.get("ip").and_then(Value::as_str) else {
-                return Some(Err(ErrorObject::new(
-                    ErrorCode::InvalidParams,
-                    "missing required string argument 'ip'",
-                )));
-            };
-            match LanIpValidator::parse(ip_str) {
-                Ok(ip) => Ok(value_to_output_map(json!({
-                    "valid": true,
-                    "ip": ip.to_string(),
-                }))),
-                Err(err) => Ok(value_to_output_map(json!({
-                    "valid": false,
-                    "error": err.to_string(),
-                }))),
-            }
+            require_str(&params.arguments, "ip").map(|ip_str| match LanIpValidator::parse(ip_str) {
+                Ok(ip) => value_to_output_map(json!({ "valid": true, "ip": ip.to_string() })),
+                Err(err) => {
+                    value_to_output_map(json!({ "valid": false, "error": err.to_string() }))
+                }
+            })
         }
-        "validate_id" => {
-            let Some(id_str) = params.arguments.get("printer_id").and_then(Value::as_str) else {
-                return Some(Err(ErrorObject::new(
-                    ErrorCode::InvalidParams,
-                    "missing required string argument 'printer_id'",
-                )));
-            };
+        "validate_id" => require_str(&params.arguments, "printer_id").map(|id_str| {
             match PrinterId::parse(id_str) {
-                Ok(id) => Ok(value_to_output_map(json!({
-                    "valid": true,
-                    "printer_id": id.as_str(),
-                }))),
-                Err(err) => Ok(value_to_output_map(json!({
-                    "valid": false,
-                    "error": err.to_string(),
-                }))),
+                Ok(id) => value_to_output_map(json!({ "valid": true, "printer_id": id.as_str() })),
+                Err(err) => {
+                    value_to_output_map(json!({ "valid": false, "error": err.to_string() }))
+                }
             }
-        }
+        }),
         _ => return None,
     };
 
-    Some(out.and_then(|output| {
-        if let Err(reason) = scan_json_for_secrets(&Value::Object(output.clone())) {
-            return Err(ErrorObject::new(ErrorCode::SecretRejected, reason));
-        }
-        let result = CommandInvokeResult {
-            command: params.command.clone(),
-            service_id: SERVICE_NAME.to_owned(),
-            duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-            output,
-        };
-        to_map(&result).map_err(|err| err.to_error_object())
-    }))
+    Some(out.and_then(|output| finish_invoke_result(&params.command, output, started)))
+}
+
+fn require_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, ErrorObject> {
+    args.get(key).and_then(Value::as_str).ok_or_else(|| {
+        make_error(
+            ErrorCode::InvalidParams,
+            format!("missing required string argument '{key}'"),
+        )
+    })
+}
+
+fn run_fleet_cmd(
+    live: &LiveService,
+    args: &[String],
+    err_code: ErrorCode,
+) -> Result<Map<String, Value>, ErrorObject> {
+    let mut no_prompt = || Err("access code prompt not available over owod.sock".to_owned());
+    let env = FleetEnv {
+        config: live.paths().print_config(),
+        credentials: Arc::clone(&live.credentials),
+        read_access_code: &mut no_prompt,
+    };
+    fleet_cmd::run(args, env)
+        .map(|text| value_to_output_map(json!({ "output": text })))
+        .map_err(|err| make_error(err_code, err))
 }
 
 fn run_legacy_tool(
@@ -1317,13 +1317,25 @@ fn run_legacy_tool(
         .map(|c| c.text.as_str())
         .unwrap_or("");
     if tool_res.is_error {
-        return Err(ErrorObject::new(ErrorCode::InvalidParams, raw_text));
+        return Err(make_error(ErrorCode::InvalidParams, raw_text));
     }
     let parsed: Value =
         serde_json::from_str(raw_text).unwrap_or_else(|_| json!({ "text": raw_text }));
     let output = sanitize_ctl_output(command, value_to_output_map(parsed));
-    if let Err(reason) = scan_json_for_secrets(&Value::Object(output.clone())) {
-        return Err(ErrorObject::new(ErrorCode::SecretRejected, reason));
+    finish_invoke_result(command, output, started)
+}
+
+fn finish_invoke_result(
+    command: &str,
+    output: Map<String, Value>,
+    started: Instant,
+) -> Result<Map<String, Value>, ErrorObject> {
+    let val = Value::Object(output.clone());
+    if let Err(reason) = scan_json_for_secrets(&val) {
+        return Err(make_error(ErrorCode::SecretRejected, reason));
+    }
+    if let Err(reason) = check_no_data_plane_blobs(&val) {
+        return Err(make_error(ErrorCode::PolicyDenied, reason));
     }
     let result = CommandInvokeResult {
         command: command.to_owned(),
@@ -1332,6 +1344,16 @@ fn run_legacy_tool(
         output,
     };
     to_map(&result).map_err(|err| err.to_error_object())
+}
+
+fn make_error(code: ErrorCode, msg: impl AsRef<str>) -> ErrorObject {
+    let raw = msg.as_ref();
+    let bounded = if raw.is_empty() {
+        "command failed".to_owned()
+    } else {
+        truncate_utf8(raw, 1024)
+    };
+    ErrorObject::new(code, bounded)
 }
 
 fn send_result(tx: &Sender<Envelope>, id: u64, res: Result<Map<String, Value>, ErrorObject>) {
@@ -1369,7 +1391,7 @@ fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, CtlError> {
     }
 }
 
-fn truncate_for_event(s: &str, max_bytes: usize) -> String {
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();
     }

@@ -38,7 +38,8 @@ use owo_print_cli::queue_store::QueueStore;
 use owo_print_cli::secure_fs::write_atomic_private;
 use owo_print_cli::service::PrintService;
 use owo_print_core::{
-    AccessCode, CredentialStore, FleetConfig, PrintError, PrinterId, PrinterTelemetry,
+    AccessCode, ApprovalDecision, CredentialStore, FleetConfig, PrintError, PrinterId,
+    PrinterTelemetry,
 };
 use owo_print_slicer::{
     ModelInfo, SliceOutput, SliceRequest, SlicedArchiveManifest, SlicerBackend, SlicerError,
@@ -392,7 +393,44 @@ fn physical_and_plate_gate_commands_require_approval_and_fail_closed() -> TestRe
     }
     assert_eq!(sim.commands.lock().map_err(|_| "lock")?.len(), 0);
 
-    // Mismatched arguments with valid approval_id -> UNAUTHORIZED + zero commands sent.
+    // Replaying the still-Pending approval_id as approval_token (self-approval attempt)
+    // MUST fail closed with UNAUTHORIZED and transmit ZERO printer commands.
+    let self_approve = CommandInvokeParams {
+        command: "print.set_chamber_light".to_owned(),
+        arguments: args.clone(),
+        timeout_ms: Some(2500),
+        approval_token: Some(approval_id.clone()),
+    };
+    let Value::Object(params) = serde_json::to_value(&self_approve)? else {
+        return Err("params not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 5,
+            method: "command.invoke".to_owned(),
+            params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (resp, _) = read_until_response(&mut stream, 5)?;
+    match resp {
+        Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::Unauthorized),
+        other => {
+            return Err(
+                format!("expected UNAUTHORIZED on pending self-approval, got {other:?}").into(),
+            );
+        }
+    }
+    assert_eq!(sim.commands.lock().map_err(|_| "lock")?.len(), 0);
+
+    // Human confirms the card via the human-only `owo ui print` path (`approve.rs`).
+    live.snapshot()
+        .resolve_approval(&approval_id, ApprovalDecision::Approve, false)
+        .map_err(|err| format!("human approve failed: {err}"))?;
+    assert_eq!(sim.commands.lock().map_err(|_| "lock")?.len(), 1);
+
+    // Mismatched arguments with the human-approved approval_id -> UNAUTHORIZED.
     let mut wrong_args = Map::new();
     wrong_args.insert("printer_id".to_owned(), json!("h2c-desk"));
     wrong_args.insert("mode".to_owned(), json!("off"));
@@ -419,9 +457,9 @@ fn physical_and_plate_gate_commands_require_approval_and_fail_closed() -> TestRe
         Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::Unauthorized),
         other => return Err(format!("expected UNAUTHORIZED on mismatch, got {other:?}").into()),
     }
-    assert_eq!(sim.commands.lock().map_err(|_| "lock")?.len(), 0);
+    assert_eq!(sim.commands.lock().map_err(|_| "lock")?.len(), 1);
 
-    // Valid matching approval_token -> succeeds once, transmits 1 command.
+    // Valid matching approval_token after human approval -> succeeds once (single-use).
     let ok_invoke = CommandInvokeParams {
         command: "print.set_chamber_light".to_owned(),
         arguments: args.clone(),
@@ -505,13 +543,22 @@ fn events_bounded_4kib_and_rule_036_data_plane_enforced() -> TestResult {
     assert!(scan_json_for_secrets(&json!({ "note": fake_token })).is_err());
     assert!(scan_json_for_secrets(&json!({ "access_code": "12345678" })).is_err());
 
-    // Data-plane sanitizer strips camera JPEG & plate PNG from owod.sock responses.
+    // Data-plane sanitizer strips camera JPEG & plate PNG ("thumbnail") from owod.sock responses.
     let mut cam = Map::new();
     cam.insert("data_url".to_owned(), json!("data:image/jpeg;base64,AAAA"));
     cam.insert("sha256".to_owned(), json!("abcd"));
     let sanitized = sanitize_ctl_output("print.get_camera_frame", cam);
     assert!(sanitized.get("data_url").is_none());
     assert_eq!(sanitized.get("data_plane_omitted"), Some(&json!(true)));
+
+    let mut preview = Map::new();
+    preview.insert("thumbnail".to_owned(), json!("data:image/png;base64,BBBB"));
+    let sanitized_preview = sanitize_ctl_output("print.get_plate_preview", preview);
+    assert!(sanitized_preview.get("thumbnail").is_none());
+    assert_eq!(
+        sanitized_preview.get("thumbnail_omitted"),
+        Some(&json!(true))
+    );
 
     // Verify wire-level SECRET_REJECTED on command.invoke.
     let dir = TestDir::new()?;
