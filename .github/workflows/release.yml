@@ -79,9 +79,9 @@ jobs:
       - name: Sign and notarize binary with Developer ID
         env:
           TAG_NAME: ${{ github.ref_name }}
-          CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
-          CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
-          SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 || secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD || secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY || secrets.MACOS_SIGN_IDENTITY }}
           NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
