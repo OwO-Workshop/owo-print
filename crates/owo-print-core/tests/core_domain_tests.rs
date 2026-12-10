@@ -521,13 +521,22 @@ lan_ip = "192.168.1.50"
         "default_printer",
     )?;
 
+    // require_approval_for_physical_actions = false and true are both valid (opt-in escalation).
+    let open_cfg = FleetConfig::from_toml(
+        "schema_version = 1\n[safety]\nrequire_approval_for_physical_actions = false\n",
+    )?;
+    assert!(!open_cfg.safety.require_approval_for_physical_actions);
+    assert!(!open_cfg.safety.require_live_bed_frame);
+    assert!(open_cfg.safety.lan_only);
+    assert!(!open_cfg.safety.allow_public_ips);
+    let opt_in_cfg = FleetConfig::from_toml(
+        "schema_version = 1\n[safety]\nrequire_approval_for_physical_actions = true\n",
+    )?;
+    assert!(opt_in_cfg.safety.require_approval_for_physical_actions);
+
     for (section, msg) in [
         ("[safety]\nlan_only = false", "fixed"),
         ("[safety]\nallow_public_ips = true", "fixed"),
-        (
-            "[safety]\nrequire_approval_for_physical_actions = false",
-            "fixed",
-        ),
         ("[safety]\napproval_ttl_secs = 29", "approval_ttl_secs"),
         ("[daemon]\nidle_timeout_secs = 86401", "idle_timeout_secs"),
         (
@@ -1101,6 +1110,56 @@ data_dir = "/opt/slicer-data"
         many.join(", ")
     );
     assert!(FleetConfig::from_toml(&many_toml).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn queue_direct_start_and_plate_clear_enforce_state_guards() -> Result<(), PrintError> {
+    use owo_print_core::{GcodeState, PlateReadiness, PrintQueue};
+
+    let printer = PrinterId::parse("h2c-desk")?;
+    let mut queue = PrintQueue::default();
+
+    // Direct plate clear is refused on a Ready plate.
+    assert!(queue.confirm_plate_cleared_direct(&printer).is_err());
+
+    // Direct start transitions Ready -> Printing { started: false } without a card id.
+    queue.take_for_start_direct(&printer)?;
+    assert!(matches!(
+        queue.plate(&printer),
+        PlateReadiness::Printing { started: false, .. }
+    ));
+
+    // A second direct start is refused while the plate is locked.
+    assert!(queue.take_for_start_direct(&printer).is_err());
+
+    // Once the printer reports Running (started = true), direct plate clear is refused.
+    assert!(queue.observe(&printer, &GcodeState::Running, 100));
+    assert!(matches!(
+        queue.plate(&printer),
+        PlateReadiness::Printing { started: true, .. }
+    ));
+    assert!(queue.confirm_plate_cleared_direct(&printer).is_err());
+
+    // When the print ends -> AwaitingPlateClear, direct plate clear succeeds -> Ready.
+    assert!(queue.observe(&printer, &GcodeState::Finish, 200));
+    assert!(matches!(
+        queue.plate(&printer),
+        PlateReadiness::AwaitingPlateClear { .. }
+    ));
+    let prev = queue.confirm_plate_cleared_direct(&printer)?;
+    assert!(matches!(prev, PlateReadiness::AwaitingPlateClear { .. }));
+    assert_eq!(queue.plate(&printer), PlateReadiness::Ready);
+
+    // An unstarted Printing plate (e.g. failed dispatch) may also be cleared directly.
+    queue.take_for_start_direct(&printer)?;
+    let prev = queue.confirm_plate_cleared_direct(&printer)?;
+    assert!(matches!(
+        prev,
+        PlateReadiness::Printing { started: false, .. }
+    ));
+    assert_eq!(queue.plate(&printer), PlateReadiness::Ready);
 
     Ok(())
 }

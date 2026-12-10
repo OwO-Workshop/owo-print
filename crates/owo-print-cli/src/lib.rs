@@ -16,6 +16,7 @@ pub mod ipc;
 pub mod launchagent;
 pub mod mux_bridge;
 pub mod paths;
+pub mod policy;
 pub mod queue_store;
 pub mod queue_tools;
 pub mod secure_fs;

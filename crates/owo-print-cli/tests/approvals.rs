@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::{
-    BoxResult, SimBackend, TestDir, TestResult, fleet, service_with_sim, sliced_archive,
+    BoxResult, SimBackend, TestDir, TestResult, service_with_sim, sliced_archive,
     sliced_archive_for_plate, write_file,
 };
 use owo_print_cli::catalog;
@@ -478,7 +478,8 @@ fn public_and_non_lan_printer_ips_never_load_or_stage() -> TestResult {
 #[test]
 fn camera_unavailable_card_requires_the_manual_plate_check() -> TestResult {
     let dir = TestDir::new()?;
-    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    let mut service =
+        PrintService::new(common::prompt_user_fleet()?, &Paths::rooted_at(dir.path()));
     service.fleet.safety.require_live_bed_frame = false;
     let sim = Arc::new(SimBackend::new(Some(common::h2c_telemetry()), Vec::new()));
     service
@@ -527,7 +528,8 @@ fn camera_unavailable_card_requires_the_manual_plate_check() -> TestResult {
 #[test]
 fn resume_without_a_backend_is_staged_camera_unavailable() -> TestResult {
     let dir = TestDir::new()?;
-    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    let mut service =
+        PrintService::new(common::prompt_user_fleet()?, &Paths::rooted_at(dir.path()));
     service.fleet.safety.require_live_bed_frame = false;
     let staged = ok_json(&service.call(
         "owo_print_resume_print",
@@ -657,10 +659,11 @@ fn cards_and_get_approval_show_the_staged_telemetry_age() -> TestResult {
 #[test]
 fn require_live_bed_frame_refuses_to_stage_without_a_frame() -> TestResult {
     let dir = TestDir::new()?;
-    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    let mut service =
+        PrintService::new(common::prompt_user_fleet()?, &Paths::rooted_at(dir.path()));
     assert!(
         service.fleet.safety.require_live_bed_frame,
-        "schema default"
+        "opt-in prompt-user fixture enables require_live_bed_frame"
     );
     let sim = Arc::new(SimBackend::new(Some(common::h2c_telemetry()), Vec::new()));
     service

@@ -419,6 +419,144 @@ impl PrintService {
         }
     }
 
+    /// Validates hardware, network, telemetry, heater, G-code, AMS, and upload invariants on
+    /// `action` before direct (`allow`-mode) dispatch, returning an unlinked `O_NOFOLLOW`
+    /// SHA-256-verified snapshot fd for print starts.
+    pub(crate) fn prepare_direct_dispatch(
+        &self,
+        action: &StagedAction,
+    ) -> Result<Option<fs::File>, String> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err("direct dispatch blocks; call it outside an async runtime".to_owned());
+        }
+        let profile = self.printer(action.printer_id.as_str())?;
+        if !self.backends.contains_key(&action.printer_id) {
+            return Err(BACKEND_NOT_CONNECTED.to_owned());
+        }
+        if needs_fresh_telemetry(action) {
+            match self.latest_telemetry(&action.printer_id) {
+                None => {
+                    self.telemetry(profile)?;
+                }
+                Some(t)
+                    if t.received_at
+                        .is_none_or(|at| at.elapsed() > MAX_TELEMETRY_AGE) =>
+                {
+                    if let Err(err) = self.refresh_telemetry(profile) {
+                        eprintln!("owo-printd: stale telemetry not refreshed: {err}");
+                    }
+                }
+                Some(_) => {}
+            }
+            let age = self
+                .latest_telemetry(&profile.id)
+                .and_then(|t| t.received_at)
+                .map(|at| at.elapsed())
+                .ok_or("no monotonic-stamped live telemetry; the printer may be reconnecting")?;
+            if age > MAX_TELEMETRY_AGE {
+                return Err(format!(
+                    "live telemetry is {} s old (limit {} s); the printer may be reconnecting",
+                    age.as_secs(),
+                    MAX_TELEMETRY_AGE.as_secs()
+                ));
+            }
+        }
+        LanGuard::strict()
+            .validate_ip(IpAddr::V4(profile.lan_ip.addr()))
+            .map_err(|err| err.to_string())?;
+        let caps = TempCaps::for_model(&profile.model);
+        let max_nozzle_index = u8::from(matches!(
+            profile.model,
+            PrinterModel::H2C | PrinterModel::H2D
+        ));
+        let gcode: Vec<String> = action
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                PrinterCommand::SendGcodeLine { gcode, .. } => Some(gcode.clone()),
+                _ => None,
+            })
+            .collect();
+        if !gcode.is_empty() {
+            let normalized = self
+                .gcode_filter
+                .validate_lines(&gcode, &caps)
+                .map_err(|err| err.to_string())?;
+            if normalized != gcode {
+                return Err("G-code differs from what validation produced".to_owned());
+            }
+        }
+        if action.commands.is_empty() {
+            return Err("action has no commands".to_owned());
+        }
+        let mut starts = 0;
+        for cmd in &action.commands {
+            match cmd {
+                PrinterCommand::SetNozzleTemp {
+                    extruder_index,
+                    target_c,
+                } => {
+                    if *extruder_index > max_nozzle_index {
+                        return Err(format!("nozzle index {extruder_index} out of range"));
+                    }
+                    caps.validate_nozzle(f64::from(*target_c))
+                        .map_err(|err| err.to_string())?;
+                }
+                PrinterCommand::SetBedTemp { target_c } => {
+                    caps.validate_bed(f64::from(*target_c))
+                        .map_err(|err| err.to_string())?;
+                }
+                PrinterCommand::SetChamberTemp { target_c } => {
+                    caps.validate_chamber(f64::from(*target_c))
+                        .map_err(|err| err.to_string())?;
+                }
+                PrinterCommand::SendGcodeLine {
+                    allow_while_running: true,
+                    ..
+                } => {
+                    return Err("G-code may not run during an active print".to_owned());
+                }
+                PrinterCommand::SetLight { node, .. } if node != "chamber_light" => {
+                    return Err(format!("light node '{node}' is not allowed"));
+                }
+                PrinterCommand::StartProjectFile(req) => {
+                    starts += 1;
+                    let upload = action
+                        .upload
+                        .as_ref()
+                        .ok_or("print start has no staged upload")?;
+                    if upload.target.remote_filename != req.file {
+                        return Err("print start names a different file than the upload".into());
+                    }
+                    if let Some(mapping) = &req.ams_mapping {
+                        let t = self
+                            .latest_telemetry(&profile.id)
+                            .ok_or("no live AMS telemetry to check the slot mapping against")?;
+                        mapping
+                            .validate(&t.ams_units, t.vt_tray.is_some())
+                            .map_err(|err| err.to_string())?;
+                    }
+                }
+                PrinterCommand::PushAll => {
+                    return Err("push_all is never dispatched as a physical action".to_owned());
+                }
+                PrinterCommand::SetLight { .. }
+                | PrinterCommand::SendGcodeLine { .. }
+                | PrinterCommand::Pause
+                | PrinterCommand::Resume
+                | PrinterCommand::Stop
+                | PrinterCommand::SetSpeedProfile(_) => {}
+            }
+        }
+        match (&action.upload, starts) {
+            (None, 0) => Ok(None),
+            (Some(upload), 1) if action.commands.len() == 1 => {
+                self.snapshot_upload(upload).map(Some)
+            }
+            _ => Err("an upload must pair with exactly one print start".to_owned()),
+        }
+    }
+
     /// Re-hashes the frozen copy (no symlinks, inside `uploads/`) against the staged digest
     /// while copying it into a `0600` snapshot unlinked before any byte is written.
     ///
@@ -429,7 +567,7 @@ impl PrintService {
     /// Fails when the copy is outside `uploads/`, the snapshot can't be created or unlinked,
     /// the frozen file is unreadable (symlink, not regular, over 512 MiB), or its sha256 or
     /// size differs from the card's.
-    fn snapshot_upload(&self, upload: &StagedUpload) -> Result<fs::File, String> {
+    pub(crate) fn snapshot_upload(&self, upload: &StagedUpload) -> Result<fs::File, String> {
         if !self.in_upload_dir(upload) {
             return Err("staged upload is outside the private uploads dir".to_owned());
         }
@@ -460,12 +598,22 @@ impl PrintService {
         record: &ApprovalRecord,
         snapshot: Option<fs::File>,
     ) -> Result<String, String> {
+        self.dispatch_action(&record.action, snapshot)
+    }
+
+    /// Shared hardware dispatch used by both approved Micro-Approval Cards and direct
+    /// (`allow`-mode) execution.
+    pub(crate) fn dispatch_action(
+        &self,
+        action: &StagedAction,
+        snapshot: Option<fs::File>,
+    ) -> Result<String, String> {
         let backend = Arc::clone(
             self.backends
-                .get(&record.action.printer_id)
+                .get(&action.printer_id)
                 .ok_or_else(|| BACKEND_NOT_CONNECTED.to_owned())?,
         );
-        let action = record.action.clone();
+        let action = action.clone();
         let printer = action.printer_id.clone();
         // One dispatch at a time, so two approved uploads of the same file name can't
         // interleave between one card's upload and its start.

@@ -140,7 +140,7 @@ pub struct PrinterProfile {
     pub machine_profile: Option<String>,
 }
 
-/// `[safety]`: the three hard invariants plus approval timing.
+/// `[safety]`: LAN-only hard invariants plus opt-in approval settings.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SafetyConfig {
@@ -148,11 +148,12 @@ pub struct SafetyConfig {
     pub lan_only: bool,
     /// Must be `false`; present only so a file stating it parses.
     pub allow_public_ips: bool,
-    /// Must be `true`; present only so a file stating it parses.
+    /// Opt-in escalation (default `false`): when `true`, escalates all 10 physical/plate-gate
+    /// tools to `prompt-user` Micro-Approval Cards even if `mcp-policy.toml` is absent.
     pub require_approval_for_physical_actions: bool,
     /// Lifetime of a staged Micro-Approval Card, `30..=600` s.
     pub approval_ttl_secs: u64,
-    /// Start and resume need a live bed frame; a manual plate check can't stand in.
+    /// Opt-in (default `false`): when `true`, start and resume require a live bed frame.
     pub require_live_bed_frame: bool,
 }
 
@@ -161,9 +162,9 @@ impl Default for SafetyConfig {
         Self {
             lan_only: true,
             allow_public_ips: false,
-            require_approval_for_physical_actions: true,
+            require_approval_for_physical_actions: false,
             approval_ttl_secs: 180,
-            require_live_bed_frame: true,
+            require_live_bed_frame: false,
         }
     }
 }
@@ -552,10 +553,9 @@ impl FleetConfig {
             )));
         }
         let s = &self.safety;
-        if !s.lan_only || s.allow_public_ips || !s.require_approval_for_physical_actions {
+        if !s.lan_only || s.allow_public_ips {
             return Err(PrintError::ConfigError(
-                "[safety] lan_only = true, allow_public_ips = false and require_approval_for_physical_actions = true are fixed"
-                    .to_owned(),
+                "[safety] lan_only = true and allow_public_ips = false are fixed".to_owned(),
             ));
         }
         in_range("safety.approval_ttl_secs", s.approval_ttl_secs, 30, 600)?;

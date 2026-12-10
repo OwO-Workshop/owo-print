@@ -367,8 +367,10 @@ fn owod_session_publishes_state_subscribes_config_and_emits_tombstones() -> Test
         Some(running_telemetry(55, 110, 22)),
         Vec::new(),
     ));
+    let prompt_toml =
+        format!("{FLEET_TOML}\n[safety]\nrequire_approval_for_physical_actions = true\n");
     let (live, _approvals, owod_connected, paths) =
-        make_unified_live(&dir, FLEET_TOML, Some(Arc::clone(&sim)))?;
+        make_unified_live(&dir, &prompt_toml, Some(Arc::clone(&sim)))?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let handle = spawn_ctl_client(
@@ -600,8 +602,10 @@ fn unified_approval_queue_routes_to_owod_store_falls_back_and_enforces_safety_ga
         }),
         Vec::new(),
     ));
+    let prompt_toml =
+        format!("{FLEET_TOML}\n[safety]\nrequire_approval_for_physical_actions = true\n");
     let (live, _approvals, owod_connected, paths) =
-        make_unified_live(&dir, FLEET_TOML, Some(Arc::clone(&sim)))?;
+        make_unified_live(&dir, &prompt_toml, Some(Arc::clone(&sim)))?;
 
     // 1. Standalone mode (owod absent): staging writes to print/approvals/ only.
     assert!(!owod_connected.load(Ordering::Acquire));

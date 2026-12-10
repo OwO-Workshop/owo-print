@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::catalog;
 use crate::paths::{Paths, SERVICE_NAME};
+use crate::policy::{PolicyConfig, ToolDecision};
 
 /// Canonical `owo-ctl/v1` event topic emitted for print/slice job state transitions.
 pub const PRINT_JOB_STATE_TOPIC: &str = "print.job.state";
@@ -39,8 +40,9 @@ pub const PRINT_CAPABILITIES: &[&str] = &[
     "update.lifecycle",
 ];
 
-/// Exact set of 10 physical hardware and build-plate gate commands that MUST always declare
-/// `risk_tier = RiskTier::Physical` and `requires_approval = true` (Pillar 5).
+/// Exact set of 10 physical hardware and build-plate gate commands that ALWAYS declare
+/// `risk_tier = RiskTier::Physical` and set `requires_approval` dynamically from
+/// `~/.config/owo/mcp-policy.toml` (`true` under opt-in `prompt-user`, `false` under `allow`).
 pub const PHYSICAL_AND_PLATE_GATE_COMMANDS: &[&str] = &[
     "print.upload_and_start_print",
     "print.pause_print",
@@ -106,7 +108,11 @@ fn is_lifecycle_or_fleet_action(action: &str) -> bool {
 
 /// Builds the full `owo-ctl/v1` [`RegisterParams`] for `owo-printd`.
 #[must_use]
-pub fn build_register_params(fleet: &FleetConfig, paths: &Paths) -> RegisterParams {
+pub fn build_register_params(
+    fleet: &FleetConfig,
+    policy: &PolicyConfig,
+    paths: &Paths,
+) -> RegisterParams {
     let direct_socket = paths.socket_display();
     let direct_socket_path = (!direct_socket.is_empty()
         && direct_socket.len() <= MAX_SUN_PATH_BYTES)
@@ -121,20 +127,21 @@ pub fn build_register_params(fleet: &FleetConfig, paths: &Paths) -> RegisterPara
             .iter()
             .map(|cap| (*cap).to_owned())
             .collect(),
-        abilities: build_ability_manifest(fleet),
+        abilities: build_ability_manifest(fleet, policy),
     }
 }
 
 /// Builds the canonical `AbilityManifest` (`commands[]`, `events[]`, `surfaces[]`) for `print`.
 #[must_use]
-pub fn build_ability_manifest(fleet: &FleetConfig) -> AbilityManifest {
+pub fn build_ability_manifest(fleet: &FleetConfig, policy: &PolicyConfig) -> AbilityManifest {
     let mut commands = Vec::with_capacity(34);
 
     for def in catalog::tools() {
         let action = def.name.strip_prefix("owo_print_").unwrap_or(&def.name);
         let name = format!("{SERVICE_NAME}.{action}");
-        let requires_approval = is_physical_or_plate_gate(&name);
-        let risk_tier = if requires_approval {
+        let is_physical = is_physical_or_plate_gate(&name);
+        let requires_approval = matches!(policy.decide(&def.name), ToolDecision::PromptUser);
+        let risk_tier = if is_physical {
             RiskTier::Physical
         } else if WRITE_COMMANDS.contains(&name.as_str()) {
             RiskTier::Write
@@ -144,6 +151,8 @@ pub fn build_ability_manifest(fleet: &FleetConfig) -> AbilityManifest {
         let input_schema = value_to_object(def.input_schema);
         let output_schema = output_schema_for(&name);
 
+        let async_job = is_async_job_command(&name);
+        let idempotent = risk_tier == RiskTier::ReadOnly;
         commands.push(CommandSpec {
             name,
             description: truncate_chars(&def.description, 512),
@@ -151,6 +160,10 @@ pub fn build_ability_manifest(fleet: &FleetConfig) -> AbilityManifest {
             output_schema,
             risk_tier,
             requires_approval,
+            async_job,
+            idempotent,
+            deprecated: false,
+            since_version: None,
         });
     }
 
@@ -208,6 +221,7 @@ pub fn build_ability_manifest(fleet: &FleetConfig) -> AbilityManifest {
         description:
             "Local LAN 3D printer fleet dashboard, telemetry, queue, and Pillar 5 approval cards."
                 .to_owned(),
+        route_params: Vec::new(),
     });
     for printer in fleet.printers.iter().take(63) {
         let title = truncate_chars(
@@ -223,6 +237,7 @@ pub fn build_ability_manifest(fleet: &FleetConfig) -> AbilityManifest {
             path: Some(printer.id.as_str().to_owned()),
             title,
             description: format!("Live status, camera, and approvals for {}.", printer.id),
+            route_params: Vec::new(),
         });
     }
 
@@ -281,6 +296,10 @@ fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
             })),
             risk_tier: RiskTier::ReadOnly,
             requires_approval: false,
+            async_job: false,
+            idempotent: true,
+            deprecated: false,
+            since_version: None,
         },
         CommandSpec {
             name: "print.health".to_owned(),
@@ -302,6 +321,10 @@ fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
             })),
             risk_tier: RiskTier::ReadOnly,
             requires_approval: false,
+            async_job: false,
+            idempotent: true,
+            deprecated: false,
+            since_version: None,
         },
         CommandSpec {
             name: "print.fleet_list".to_owned(),
@@ -310,6 +333,10 @@ fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
             output_schema: generic_out.clone(),
             risk_tier: RiskTier::ReadOnly,
             requires_approval: false,
+            async_job: false,
+            idempotent: true,
+            deprecated: false,
+            since_version: None,
         },
         CommandSpec {
             name: "print.fleet_set_default".to_owned(),
@@ -318,6 +345,10 @@ fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
             output_schema: generic_out.clone(),
             risk_tier: RiskTier::Write,
             requires_approval: false,
+            async_job: false,
+            idempotent: true,
+            deprecated: false,
+            since_version: None,
         },
         CommandSpec {
             name: "print.fleet_test".to_owned(),
@@ -326,6 +357,10 @@ fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
             output_schema: generic_out,
             risk_tier: RiskTier::ReadOnly,
             requires_approval: false,
+            async_job: false,
+            idempotent: true,
+            deprecated: false,
+            since_version: None,
         },
         CommandSpec {
             name: "print.validate_ip".to_owned(),
@@ -348,6 +383,10 @@ fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
             })),
             risk_tier: RiskTier::ReadOnly,
             requires_approval: false,
+            async_job: false,
+            idempotent: true,
+            deprecated: false,
+            since_version: None,
         },
         CommandSpec {
             name: "print.validate_id".to_owned(),
@@ -370,6 +409,10 @@ fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
             })),
             risk_tier: RiskTier::ReadOnly,
             requires_approval: false,
+            async_job: false,
+            idempotent: true,
+            deprecated: false,
+            since_version: None,
         },
     ]
 }

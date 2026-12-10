@@ -2,10 +2,11 @@
 
 //! The six `owo_print_queue_*` tools: the local print queue and its build-plate gate.
 //!
-//! The queue tools never send a printer anything; the plate watch only reads telemetry.
-//! `start_next` locks the plate and stages the head job's ordinary upload+start Micro-Approval
-//! Card; `confirm_plate_cleared` only stages a card with a live bed frame. The plate returns to `Ready` solely when a human approves that card
-//! ([`PrintService::clear_plate`]), so no agent can unlock the next job.
+//! The queue tools enforce `~/.config/owo/mcp-policy.toml`: under default-open `allow`,
+//! `start_next` locks the plate, verifies SHA-256, and dispatches directly while
+//! `confirm_plate_cleared` unlocks the plate directly; under opt-in `prompt-user`, both
+//! stage human-confirmed Micro-Approval Cards resolved in [`PrintService::clear_plate`]
+//! and [`crate::approve`].
 
 use std::io;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::ipc::ToolCallResult;
+use crate::policy::ToolDecision;
 use crate::queue_store::QueueStore;
 use crate::service::{
     PrintService, PrinterArgs, action, artifact_name, copy_hashed, gcode_heater_targets,
@@ -141,6 +143,28 @@ impl PrintService {
             ));
         }
         let mut queue = lock.load()?;
+        match self.policy.decide(PLATE_CLEAR_TOOL) {
+            ToolDecision::Deny(reason) => {
+                return Err(format!("policy denied '{PLATE_CLEAR_TOOL}': {reason}"));
+            }
+            ToolDecision::Allow => {
+                let was = queue
+                    .confirm_plate_cleared_direct(&profile.id)
+                    .map_err(|err| err.to_string())?;
+                lock.save(&queue)?;
+                return Ok(json!({
+                    "status": "executed",
+                    "printer_id": profile.id,
+                    "tool": PLATE_CLEAR_TOOL,
+                    "outcome": format!(
+                        "plate on {} confirmed clear ({} -> ready)",
+                        profile.id,
+                        was.label()
+                    ),
+                }));
+            }
+            ToolDecision::PromptUser => {}
+        }
         let plate = queue.plate(&profile.id);
         queue
             .clone()
@@ -341,6 +365,12 @@ impl PrintService {
     /// A staging error, or a copy that differs from what was queued (the card is then denied),
     /// restores the queue. Anything else leaves the plate locked: fail closed.
     fn queue_start_next(&self, store: &QueueStore, printer: &PrinterId) -> Result<Value, String> {
+        let decision = self.policy.decide("owo_print_queue_start_next");
+        if let ToolDecision::Deny(reason) = decision {
+            return Err(format!(
+                "policy denied 'owo_print_queue_start_next': {reason}"
+            ));
+        }
         // Never offer a job while the printer is busy: the watch would count that print as this job.
         if let Some(t) = self.latest_telemetry(printer)
             && matches!(
@@ -359,7 +389,7 @@ impl PrintService {
             return Err(match before.plate(printer) {
                 PlateReadiness::Ready => format!("no queued job for '{printer}'"),
                 plate => format!(
-                    "the plate on '{printer}' is {}; stage {PLATE_CLEAR_TOOL} and have a human approve it first",
+                    "the plate on '{printer}' is {}; run {PLATE_CLEAR_TOOL} first",
                     plate.label()
                 ),
             });
@@ -373,9 +403,35 @@ impl PrintService {
             Ok(()) => why,
             Err(err) => format!("{why}; plate stays locked ({err})"),
         };
-        let staged = parse(json!({ "printer_id": printer, "file_path": job.file_path }))
-            .and_then(|args| self.upload_and_start(args));
-        let mut card = match staged {
+        let staged_action =
+            match parse(json!({ "printer_id": printer, "file_path": job.file_path }))
+                .and_then(|args| self.prepare_upload_and_start(args))
+            {
+                Ok(act) => act,
+                Err(text) => return Err(restore(format!("staging {} failed: {text}", job.id))),
+            };
+
+        if matches!(decision, ToolDecision::Allow) {
+            let Some(upload) = staged_action.upload.as_ref() else {
+                return Err(restore("prepared start has no upload".to_owned()));
+            };
+            if upload.sha256_hex != job.sha256_hex || upload.size_bytes != job.size_bytes {
+                self.discard_staged_upload(&staged_action);
+                return Err(restore(format!(
+                    "{} changed since it was queued (sha256 mismatch); remove and re-add it",
+                    job.id
+                )));
+            }
+            self.in_flight().insert(printer.clone(), None);
+            drop(lock);
+            let mut result = self.execute_direct_action(staged_action, true, false)?;
+            if let Value::Object(fields) = &mut result {
+                fields.insert("job_id".to_owned(), json!(job.id.to_string()));
+            }
+            return Ok(result);
+        }
+
+        let mut card = match self.stage(staged_action, true) {
             Ok(card) => card,
             Err(text) => return Err(restore(format!("staging {} failed: {text}", job.id))),
         };

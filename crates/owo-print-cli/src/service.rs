@@ -2,10 +2,10 @@
 
 //! `owo-printd` Service RPC v1 handler: dispatches the 27 `owo_print_*` tools.
 //!
-//! Read tools run directly. Physical tools validate their input and then only call
-//! [`ApprovalQueue::stage`]; nothing reachable from a tool call ever calls
-//! `PrinterBackend::send_command` or `upload_3mf`. Dispatch happens only after a human
-//! approves, in [`crate::approve`].
+//! Read tools run directly. Physical and build-plate gate tools enforce
+//! `~/.config/owo/mcp-policy.toml` (default-open `allow` with full hardware/network safety
+//! invariants, or opt-in `prompt-user` Micro-Approval Cards resolved by a human in
+//! [`crate::approve`], or `deny` / `read-only` / `off`).
 //!
 //! File arguments are confined: inputs must be regular non-symlink files inside the home
 //! root or a configured `[slicer].allowed_input_roots` directory, slice outputs land only in
@@ -47,6 +47,8 @@ use crate::ipc::{
     ToolContent,
 };
 use crate::paths::{Paths, SERVICE_NAME, find_symlink_ancestor};
+use crate::policy::{PolicyConfig, ToolDecision};
+use crate::queue_store::QueueStore;
 use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
 use crate::ui_tools::{
     MAX_RPC_JPEG_BYTES, ThermalSample, alert_banners, base64, plate_preview, push_thermal_sample,
@@ -114,6 +116,8 @@ pub fn load_fleet(path: &Path) -> (FleetConfig, Option<String>) {
 pub struct PrintService {
     /// Printer profiles from `print.toml`; empty when it is missing or invalid.
     pub fleet: FleetConfig,
+    /// Hot-reloaded `~/.config/owo/mcp-policy.toml` permissions policy (default-open `Allow`).
+    pub policy: PolicyConfig,
     /// Set when `print.toml` failed to load; reported by `health` as degraded.
     pub config_error: Option<String>,
     /// One backend per printer. MQTT connects lazily on the first telemetry read or approved
@@ -176,12 +180,17 @@ impl PrintService {
         paths: &Paths,
         approvals: Arc<dyn ApprovalQueue>,
     ) -> Self {
+        let policy = PolicyConfig::load(
+            &paths.mcp_policy(),
+            fleet.safety.require_approval_for_physical_actions,
+        );
         Self {
             approvals,
             max_snapshot_bytes: usize::try_from(fleet.daemon.camera_frame_max_bytes)
                 .unwrap_or(usize::MAX),
             cameras: CameraWorkers::default(),
             fleet,
+            policy,
             config_error: None,
             backends: BTreeMap::new(),
             last_used: Mutex::new(BTreeMap::new()),
@@ -198,6 +207,12 @@ impl PrintService {
             starts_in_flight: Mutex::new(BTreeMap::new()),
             started: Instant::now(),
         }
+    }
+
+    /// Returns `true` when either `print.toml` or `mcp-policy.toml` failed validation/security checks.
+    #[must_use]
+    pub fn is_degraded(&self) -> bool {
+        self.config_error.is_some() || self.policy.policy_error().is_some()
     }
 
     /// Returns `true` when any printer has a `Printing` plate or active telemetry
@@ -350,6 +365,9 @@ impl PrintService {
 
     /// Parses `arguments` for tool `name` and runs it; unknown tools and bad arguments error.
     fn dispatch(&self, name: &str, arguments: Value) -> ToolResult {
+        if let ToolDecision::Deny(reason) = self.policy.decide(name) {
+            return Err(format!("policy denied '{name}': {reason}"));
+        }
         match name {
             "owo_print_list_printers" => {
                 parse::<NoArgs>(arguments)?;
@@ -442,14 +460,14 @@ impl PrintService {
                     node: "chamber_light".to_owned(),
                     mode,
                 };
-                self.stage(action(name, profile, vec![cmd], summary, false), false)
+                self.execute_or_stage(action(name, profile, vec![cmd], summary, false), false)
             }
             "owo_print_set_speed_profile" => {
                 let args: SpeedArgs = parse(arguments)?;
                 let profile = self.printer(&args.printer_id)?;
                 let summary = format!("Set speed profile {:?} on {}", args.profile, profile.id);
                 let cmd = PrinterCommand::SetSpeedProfile(args.profile);
-                self.stage(action(name, profile, vec![cmd], summary, false), false)
+                self.execute_or_stage(action(name, profile, vec![cmd], summary, false), false)
             }
             name if name.starts_with("owo_print_queue_") => self.queue_tool(name, arguments),
             "owo_print_send_gcode" => {
@@ -472,7 +490,7 @@ impl PrintService {
                         allow_while_running: false,
                     })
                     .collect();
-                self.stage(action(name, profile, commands, summary, true), false)
+                self.execute_or_stage(action(name, profile, commands, summary, true), false)
             }
             other => Err(format!("unknown tool: {other}")),
         }
@@ -1067,11 +1085,11 @@ impl PrintService {
     }
 
     /// Freezes a private copy of the `.gcode.3mf` (a plain `.gcode` on a `klipper-moonraker`
-    /// printer), validates it, and stages an upload+start card with a bed snapshot.
+    /// printer) and validates it into a [`StagedAction`] without staging or dispatching yet.
     ///
     /// The copy is deleted when validation rejects it; the source file is never touched.
     /// Checks no plate gate; callers do.
-    pub(crate) fn upload_and_start(&self, args: StartArgs) -> ToolResult {
+    pub(crate) fn prepare_upload_and_start(&self, args: StartArgs) -> Result<StagedAction, String> {
         let profile = self.printer(&args.printer_id)?;
         let klipper = profile.backend == PrinterBackendKind::KlipperMoonraker;
         let extension = if klipper { ".gcode" } else { ".gcode.3mf" };
@@ -1112,7 +1130,14 @@ impl PrintService {
             false,
         );
         staged_action.upload = Some(staged);
-        self.stage(staged_action, true)
+        Ok(staged_action)
+    }
+
+    /// Freezes a private copy of the `.gcode.3mf` (or `.gcode`), validates it, and executes
+    /// directly under `Allow` or stages a Micro-Approval Card under `PromptUser`.
+    pub(crate) fn upload_and_start(&self, args: StartArgs) -> ToolResult {
+        let staged_action = self.prepare_upload_and_start(args)?;
+        self.execute_or_stage(staged_action, true)
     }
 
     /// Copies `source` through one `O_NOFOLLOW` fd into a fresh `0600` file in the `0700`
@@ -1292,14 +1317,14 @@ impl PrintService {
             return Err("set at least one of nozzle_c, bed_c, chamber_c".to_owned());
         }
         let summary = format!("Set temps on {}: {}", profile.id, parts.join(", "));
-        self.stage(
+        self.execute_or_stage(
             action("owo_print_set_temps", profile, commands, summary, false),
             false,
         )
     }
 
-    /// Stages a pause, resume, or stop card. Stop is flagged as dangerous; resume carries a bed
-    /// snapshot so the human sees the bed before the print continues.
+    /// Dispatches or stages a pause, resume, or stop action. Stop is flagged as dangerous;
+    /// resume carries a bed snapshot when staged (or when `[safety].require_live_bed_frame`).
     fn job_control(&self, tool: &str, arguments: Value) -> ToolResult {
         let (cmd, verb, danger, snapshot) = match tool {
             "owo_print_pause_print" => (PrinterCommand::Pause, "Pause", false, false),
@@ -1312,7 +1337,122 @@ impl PrintService {
             self.plate_gate(&profile.id, PrintQueue::may_resume)?;
         }
         let summary = format!("{verb} the active print on {}", profile.id);
-        self.stage(action(tool, profile, vec![cmd], summary, danger), snapshot)
+        self.execute_or_stage(action(tool, profile, vec![cmd], summary, danger), snapshot)
+    }
+
+    /// Removes the frozen upload copy (if any) belonging to `action`.
+    pub(crate) fn discard_staged_upload(&self, action: &StagedAction) {
+        if let Some(upload) = &action.upload
+            && self.in_upload_dir(upload)
+            && let Err(rm) = fs::remove_file(&upload.local_path)
+            && rm.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("owo-printd: could not remove staged upload copy: {rm}");
+        }
+    }
+
+    /// Enforces `self.policy.decide(&action.tool)`:
+    /// - `Deny`: discards any staged upload copy and returns an error.
+    /// - `PromptUser`: stages a Pillar 5 Micro-Approval Card (`can_agent_self_approve: false`).
+    /// - `Allow`: validates all hardware/network invariants and dispatches directly.
+    pub(crate) fn execute_or_stage(&self, action: StagedAction, with_snapshot: bool) -> ToolResult {
+        match self.policy.decide(&action.tool) {
+            ToolDecision::Deny(reason) => {
+                self.discard_staged_upload(&action);
+                Err(format!("policy denied '{}': {reason}", action.tool))
+            }
+            ToolDecision::PromptUser => self.stage(action, with_snapshot),
+            ToolDecision::Allow => self.execute_direct_action(action, with_snapshot, true),
+        }
+    }
+
+    /// Direct (`Allow`-mode) hardware dispatch preserving every non-negotiable invariant:
+    /// Klipper support check, opt-in `require_live_bed_frame`, `LanGuard::strict()`,
+    /// `TempCaps::for_model`, `GcodeFilter::strict()`, `O_NOFOLLOW` SHA-256 `snapshot_upload`,
+    /// and `QueueStore` plate lock (`take_for_start_direct` when `take_plate` is `true`).
+    pub(crate) fn execute_direct_action(
+        &self,
+        action: StagedAction,
+        with_snapshot: bool,
+        take_plate: bool,
+    ) -> ToolResult {
+        let profile = match self.printer(action.printer_id.as_str()) {
+            Ok(p) => p,
+            Err(err) => {
+                self.discard_staged_upload(&action);
+                return Err(err);
+            }
+        };
+        if profile.backend == PrinterBackendKind::KlipperMoonraker
+            && !action.commands.iter().all(MoonrakerBackend::supports)
+        {
+            self.discard_staged_upload(&action);
+            return Err(format!(
+                "{} is not supported on klipper-moonraker printers; nothing was dispatched",
+                action.tool
+            ));
+        }
+        if with_snapshot
+            && self.fleet.safety.require_live_bed_frame
+            && needs_live_bed_frame(&action)
+            && let Err(err) = self.capture_snapshot(profile)
+        {
+            self.discard_staged_upload(&action);
+            return Err(format!(
+                "camera unavailable ({}) and [safety].require_live_bed_frame is true; nothing was dispatched",
+                scrub_ipv4(&err)
+            ));
+        }
+        let snapshot = match self.prepare_direct_dispatch(&action) {
+            Ok(snap) => snap,
+            Err(err) => {
+                self.discard_staged_upload(&action);
+                return Err(err);
+            }
+        };
+        self.discard_staged_upload(&action);
+
+        let starts = action
+            .commands
+            .iter()
+            .any(|c| matches!(c, PrinterCommand::StartProjectFile(_)));
+        let printer = action.printer_id.clone();
+
+        if starts && take_plate {
+            let lock = QueueStore::new(self.queue_file.clone()).lock()?;
+            lock.update(|q| q.take_for_start_direct(&printer))
+                .map_err(|err| format!("plate not taken, nothing sent: {err}"))?;
+            self.in_flight().insert(printer.clone(), None);
+            drop(lock);
+        }
+
+        let sent = self.dispatch_action(&action, snapshot);
+        if starts {
+            if sent.is_ok() {
+                self.in_flight()
+                    .insert(printer.clone(), Some(Instant::now()));
+            } else {
+                self.in_flight().remove(&printer);
+            }
+        }
+
+        let outcome = sent.map_err(|err| {
+            if starts {
+                format!(
+                    "{err}; the plate stays locked: once it is clear, run {}",
+                    owo_print_core::PLATE_CLEAR_TOOL
+                )
+            } else {
+                err
+            }
+        })?;
+
+        Ok(json!({
+            "status": "executed",
+            "printer_id": action.printer_id.as_str(),
+            "tool": action.tool,
+            "outcome": scrub_ipv4(&outcome),
+        }))
     }
 
     /// Adds the card context (bed snapshot when required, current telemetry) and stages
@@ -1732,7 +1872,7 @@ impl ServiceHandler for PrintService {
 
     fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
         Ok(HealthResult {
-            status: if self.config_error.is_some() {
+            status: if self.is_degraded() {
                 HealthStatus::Degraded
             } else {
                 HealthStatus::Ok
@@ -1745,6 +1885,7 @@ impl ServiceHandler for PrintService {
                 "backends_connected": self.backends.len(),
                 "slicer_available": self.slicer.is_some(),
                 "config_error": self.config_error,
+                "policy_error": self.policy.policy_error(),
             }),
         })
     }

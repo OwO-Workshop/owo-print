@@ -8,7 +8,7 @@
   "direct_socket": "~/Library/Application Support/owo/print/control.sock",
   "config_file": "print.toml",
   "config_schema_path": "share/owo/schemas/print.schema.json",
-  "default_policy_tier": "off",
+  "default_policy_tier": "allow",
   "purge_metadata": {
     "runtime_dir": "print",
     "bundle_id": "dev.constdecimalserrno.owo-print",

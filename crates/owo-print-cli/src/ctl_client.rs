@@ -47,6 +47,7 @@ use crate::daemon::{set_current_thread_utility_qos, slicer_from_config};
 use crate::fleet_cmd::{self, FleetEnv};
 use crate::ipc::{SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION};
 use crate::paths::{Paths, SERVICE_NAME};
+use crate::policy::{MAX_POLICY_TOML_BYTES, PolicyConfig, ToolDecision};
 use crate::secure_fs::read_private_file;
 use crate::service::{PrintService, load_fleet};
 use crate::state_publisher::{DEFAULT_STATE_DEBOUNCE, StatePublishTracker};
@@ -94,6 +95,7 @@ enum ConfigDigest {
 #[derive(Debug)]
 struct ReloadState {
     last_print_toml: ConfigDigest,
+    last_mcp_policy: ConfigDigest,
     last_config_changed: HashMap<String, String>,
     generation: u64,
 }
@@ -126,7 +128,8 @@ impl LiveService {
         credentials: Arc<dyn CredentialStore>,
     ) -> Self {
         let approvals = Arc::clone(&service.approvals);
-        let initial_digest = digest_print_toml(&paths.print_config());
+        let initial_digest = digest_file(&paths.print_config(), MAX_CONFIG_TOML_BYTES as u64);
+        let initial_policy_digest = digest_file(&paths.mcp_policy(), MAX_POLICY_TOML_BYTES);
         Self {
             current: RwLock::new(service),
             paths,
@@ -138,6 +141,7 @@ impl LiveService {
             reload_lock: Mutex::new(()),
             reload_state: Mutex::new(ReloadState {
                 last_print_toml: initial_digest,
+                last_mcp_policy: initial_policy_digest,
                 last_config_changed: HashMap::new(),
                 generation: 1,
             }),
@@ -157,7 +161,8 @@ impl LiveService {
     ) -> Self {
         let approvals: Arc<dyn ApprovalQueue> =
             Arc::clone(&owod_approvals) as Arc<dyn ApprovalQueue>;
-        let initial_digest = digest_print_toml(&paths.print_config());
+        let initial_digest = digest_file(&paths.print_config(), MAX_CONFIG_TOML_BYTES as u64);
+        let initial_policy_digest = digest_file(&paths.mcp_policy(), MAX_POLICY_TOML_BYTES);
         Self {
             current: RwLock::new(service),
             paths,
@@ -169,6 +174,7 @@ impl LiveService {
             reload_lock: Mutex::new(()),
             reload_state: Mutex::new(ReloadState {
                 last_print_toml: initial_digest,
+                last_mcp_policy: initial_policy_digest,
                 last_config_changed: HashMap::new(),
                 generation: 1,
             }),
@@ -235,7 +241,7 @@ impl LiveService {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        let current_digest = digest_print_toml(&self.paths.print_config());
+        let current_digest = digest_file(&self.paths.print_config(), MAX_CONFIG_TOML_BYTES as u64);
         {
             let state = match self.reload_state.lock() {
                 Ok(g) => g,
@@ -296,15 +302,68 @@ impl LiveService {
 
         if let Ok(mut state) = self.reload_state.lock() {
             state.last_print_toml = current_digest;
+            state.last_mcp_policy = digest_file(&self.paths.mcp_policy(), MAX_POLICY_TOML_BYTES);
+            state.generation = state.generation.saturating_add(1);
+        }
+        true
+    }
+
+    /// Reloads `~/.config/owo/mcp-policy.toml` if its content digest changed since the last load,
+    /// preserving all live backends, in-flight starts, thermal history, and fleet config.
+    ///
+    /// Returns `true` when `PrintService` was atomically swapped (incrementing `generation`
+    /// so `owod.sock` re-registers `AbilityManifest.requires_approval` and publishes health).
+    pub fn reload_mcp_policy(&self) -> bool {
+        let _guard = match self.reload_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let current_digest = digest_file(&self.paths.mcp_policy(), MAX_POLICY_TOML_BYTES);
+        {
+            let state = match self.reload_state.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            if state.last_mcp_policy == current_digest {
+                return false;
+            }
+        }
+
+        let prev = self.snapshot();
+        let next_policy = PolicyConfig::load(
+            &self.paths.mcp_policy(),
+            prev.fleet.safety.require_approval_for_physical_actions,
+        );
+        if let Some(err) = next_policy.policy_error() {
+            eprintln!("owo-printd: hot reload mcp-policy.toml: {err}");
+        }
+        let mut next = PrintService::new_with_approvals(
+            prev.fleet.clone(),
+            &self.paths,
+            Arc::clone(&self.approvals),
+        );
+        next.carry_over_live_state_from(&prev);
+        next.slicer = prev.slicer.clone();
+        next.config_error = prev.config_error.clone();
+        next.policy = next_policy;
+
+        match self.current.write() {
+            Ok(mut guard) => *guard = Arc::new(next),
+            Err(poisoned) => *poisoned.into_inner() = Arc::new(next),
+        }
+
+        if let Ok(mut state) = self.reload_state.lock() {
+            state.last_mcp_policy = current_digest;
             state.generation = state.generation.saturating_add(1);
         }
         true
     }
 
     /// Handles an inbound `owod` `config.changed` notification, deduplicating by `(file, blake3)`
-    /// to suppress echo reloads. Returns `true` if `print.toml` was actually reloaded.
+    /// to suppress echo reloads. Returns `true` if `print.toml` or `mcp-policy.toml` was reloaded.
     pub fn handle_config_changed(&self, params: &ConfigChangedParams) -> bool {
-        if params.file != "print.toml" {
+        if params.file != "print.toml" && params.file != "mcp-policy.toml" {
             return false;
         }
         {
@@ -324,12 +383,16 @@ impl LiveService {
                 .insert(params.file.clone(), params.blake3.clone());
         }
 
-        self.reload_print_toml()
+        if params.file == "mcp-policy.toml" {
+            self.reload_mcp_policy()
+        } else {
+            self.reload_print_toml()
+        }
     }
 }
 
-fn digest_print_toml(path: &Path) -> ConfigDigest {
-    match read_private_file(path, MAX_CONFIG_TOML_BYTES as u64) {
+fn digest_file(path: &Path, max_bytes: u64) -> ConfigDigest {
+    match read_private_file(path, max_bytes) {
         Ok(None) => ConfigDigest::Missing,
         Ok(Some(raw)) => {
             let digest = Sha256::digest(raw.as_bytes());
@@ -372,6 +435,9 @@ pub fn spawn_config_watcher(live: Arc<LiveService>, shutdown: Arc<AtomicBool>) -
                     Ok(true) => {
                         if live.reload_print_toml() {
                             eprintln!("owo-printd: reloaded print.toml via kqueue");
+                        }
+                        if live.reload_mcp_policy() {
+                            eprintln!("owo-printd: reloaded mcp-policy.toml via kqueue");
                         }
                     }
                     Ok(false) => {}
@@ -721,7 +787,11 @@ fn run_connected_session(
 
     let initial_service = live.snapshot();
     let mut last_gen = live.generation();
-    let reg = build_register_params(&initial_service.fleet, live.paths());
+    let reg = build_register_params(
+        &initial_service.fleet,
+        &initial_service.policy,
+        live.paths(),
+    );
     if let Err(err) = reg.validate() {
         return SessionOutcome::Disconnected(Some(err));
     }
@@ -824,7 +894,7 @@ fn run_connected_session(
         if current_gen != last_gen {
             last_gen = current_gen;
             let svc = live.snapshot();
-            let updated_reg = build_register_params(&svc.fleet, live.paths());
+            let updated_reg = build_register_params(&svc.fleet, &svc.policy, live.paths());
             if let Ok(params) = to_map(&updated_reg) {
                 let id = next_req_id;
                 next_req_id = next_req_id.saturating_add(2);
@@ -934,13 +1004,15 @@ fn run_connected_session(
                 }
                 "event.emit" => {
                     if let Ok(ev) = serde_json::from_value::<EventEmitParams>(Value::Object(params))
-                        && ev.topic == CONFIG_PRINT_CHANGED_TOPIC
+                        && (ev.topic == CONFIG_PRINT_CHANGED_TOPIC
+                            || ev.topic == "config.changed"
+                            || ev.topic == "config.mcp_policy.changed")
                         && let Ok(parsed) =
                             serde_json::from_value::<ConfigChangedParams>(Value::Object(ev.payload))
                         && parsed.validate().is_ok()
                         && live.handle_config_changed(&parsed)
                     {
-                        eprintln!("owo-printd: reloaded print.toml via config.print.changed");
+                        eprintln!("owo-printd: reloaded {} via {}", parsed.file, ev.topic);
                     }
                 }
                 "hub.draining" => {
@@ -978,7 +1050,7 @@ fn run_connected_session(
 }
 
 fn compute_health_readiness_key(service: &PrintService) -> (ServiceHealthStatus, ReadinessState) {
-    let health = if service.config_error.is_some() {
+    let health = if service.is_degraded() {
         ServiceHealthStatus::Degraded
     } else {
         ServiceHealthStatus::Healthy
@@ -1201,11 +1273,15 @@ fn handle_command_invoke(
 
     // Non-blocking long-job dispatch for slice_model & cad_to_plate so owod.sock never stalls.
     if is_async_job_command(&params.command) {
+        if let ToolDecision::Deny(reason) = service.policy.decide(&params.command) {
+            send_err(tx, id, make_error(ErrorCode::PolicyDenied, reason));
+            return;
+        }
         dispatch_async_job(id, params, Arc::clone(service), tx.clone());
         return;
     }
 
-    // Pillar 5 physical & build-plate gate enforcement.
+    // Physical & build-plate gate enforcement (default-open allow, opt-in prompt-user/deny).
     if is_physical_or_plate_gate(&params.command) {
         let res = handle_physical_command(params, service, ledger, started);
         send_result(tx, id, res);
@@ -1232,6 +1308,11 @@ fn handle_command_invoke(
         );
         return;
     };
+
+    if let ToolDecision::Deny(reason) = service.policy.decide(&legacy_tool) {
+        send_err(tx, id, make_error(ErrorCode::PolicyDenied, reason));
+        return;
+    }
 
     let res = run_legacy_tool(
         &params.command,
@@ -1380,6 +1461,20 @@ fn handle_physical_command(
         ));
     };
 
+    match service.policy.decide(&expected_tool) {
+        ToolDecision::Deny(reason) => return Err(make_error(ErrorCode::PolicyDenied, reason)),
+        ToolDecision::Allow => {
+            return run_legacy_tool(
+                &params.command,
+                &expected_tool,
+                params.arguments,
+                service,
+                started,
+            );
+        }
+        ToolDecision::PromptUser => {}
+    }
+
     match params.approval_token.as_deref() {
         None => {
             // Stage a Micro-Approval Card in FileApprovalQueue; NEVER executes hardware mutations.
@@ -1462,7 +1557,7 @@ fn handle_lifecycle_or_fleet(
             "service_rpc_semver": SERVICE_RPC_SEMVER,
         }))),
         "health" => {
-            let status = if service.config_error.is_some() {
+            let status = if service.is_degraded() {
                 "degraded"
             } else {
                 "healthy"
@@ -1476,19 +1571,25 @@ fn handle_lifecycle_or_fleet(
                 "backends_connected": service.backends.len(),
                 "slicer_available": service.slicer.is_some(),
                 "config_error": service.config_error,
+                "policy_error": service.policy.policy_error(),
                 "negotiated_semver": live.negotiated_semver(),
             })))
         }
         "fleet_list" => run_fleet_cmd(live, &["list".to_owned()], ErrorCode::InternalError),
-        "fleet_set_default" => require_str(&params.arguments, "printer_id").and_then(|id| {
-            let res = run_fleet_cmd(
-                live,
-                &["set-default".to_owned(), id.to_owned()],
-                ErrorCode::InvalidParams,
-            )?;
-            let _ = live.reload_print_toml();
-            Ok(res)
-        }),
+        "fleet_set_default" => {
+            if let ToolDecision::Deny(reason) = service.policy.decide("print.fleet_set_default") {
+                return Some(Err(make_error(ErrorCode::PolicyDenied, reason)));
+            }
+            require_str(&params.arguments, "printer_id").and_then(|id| {
+                let res = run_fleet_cmd(
+                    live,
+                    &["set-default".to_owned(), id.to_owned()],
+                    ErrorCode::InvalidParams,
+                )?;
+                let _ = live.reload_print_toml();
+                Ok(res)
+            })
+        }
         "fleet_test" => require_str(&params.arguments, "printer_id").and_then(|id| {
             run_fleet_cmd(
                 live,
