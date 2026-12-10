@@ -18,12 +18,12 @@ use std::time::{Duration, Instant};
 use owo_ctl::{
     BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult, ConfigChangedParams,
     CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams,
-    EventSubscribeParams, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams,
-    MAX_FRAME_BYTES, PING_INTERVAL_MS, PeerAuthPolicy, PeerRole, PollInterest, ReadinessState,
-    ReconnectMachine, ReconnectState, ServiceHealthStatus, SplitStream, SubsystemHealth,
-    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
-    UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready,
-    write_frame,
+    EventSubscribeParams, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HelloResult,
+    HubDrainingParams, MAX_FRAME_BYTES, PING_INTERVAL_MS, PeerAuthPolicy, PeerRole, PollInterest,
+    ProtocolVersion, ReadinessState, ReconnectMachine, ReconnectState, ServiceHealthStatus,
+    SplitStream, SubsystemHealth, UnsupportedVersionData, UpdateDrainParams, UpdateDrainResult,
+    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame,
+    resolve_socket_path, wait_ready, write_frame,
 };
 use owo_print_core::{
     ApprovalQueue, CredentialStore, LanIpValidator, MAX_CONFIG_TOML_BYTES, PrinterId,
@@ -45,6 +45,7 @@ use crate::ctl_security::{
 };
 use crate::daemon::{set_current_thread_utility_qos, slicer_from_config};
 use crate::fleet_cmd::{self, FleetEnv};
+use crate::ipc::{SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION};
 use crate::paths::{Paths, SERVICE_NAME};
 use crate::secure_fs::read_private_file;
 use crate::service::{PrintService, load_fleet};
@@ -109,6 +110,7 @@ pub struct LiveService {
     approvals: Arc<dyn ApprovalQueue>,
     owod_approvals: Option<Arc<OwodApprovalQueue>>,
     owod_connected: Arc<AtomicBool>,
+    negotiated_semver: RwLock<Option<String>>,
     /// Serializes the full check -> load -> swap sequence so concurrent triggers never reorder.
     reload_lock: Mutex<()>,
     reload_state: Mutex<ReloadState>,
@@ -132,6 +134,7 @@ impl LiveService {
             approvals,
             owod_approvals: None,
             owod_connected: Arc::new(AtomicBool::new(false)),
+            negotiated_semver: RwLock::new(None),
             reload_lock: Mutex::new(()),
             reload_state: Mutex::new(ReloadState {
                 last_print_toml: initial_digest,
@@ -162,6 +165,7 @@ impl LiveService {
             approvals,
             owod_approvals: Some(owod_approvals),
             owod_connected,
+            negotiated_semver: RwLock::new(None),
             reload_lock: Mutex::new(()),
             reload_state: Mutex::new(ReloadState {
                 last_print_toml: initial_digest,
@@ -176,6 +180,23 @@ impl LiveService {
     #[must_use]
     pub fn owod_connected(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.owod_connected)
+    }
+
+    /// Returns the active negotiated `owo-ctl` SemVer string for the live `owod` session, or
+    /// `None` when disconnected.
+    #[must_use]
+    pub fn negotiated_semver(&self) -> Option<String> {
+        match self.negotiated_semver.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn set_negotiated_semver(&self, version: Option<String>) {
+        match self.negotiated_semver.write() {
+            Ok(mut guard) => *guard = version,
+            Err(poisoned) => *poisoned.into_inner() = version,
+        }
     }
 
     /// Returns the latest [`PrintService`] snapshot.
@@ -630,17 +651,38 @@ enum SessionOutcome {
 }
 
 struct ConnectedSessionGuard<'a> {
-    owod_connected: &'a AtomicBool,
-    owod_approvals: Option<&'a Arc<OwodApprovalQueue>>,
+    live: &'a LiveService,
 }
 
 impl Drop for ConnectedSessionGuard<'_> {
     fn drop(&mut self) {
-        self.owod_connected.store(false, Ordering::Release);
-        if let Some(approvals) = self.owod_approvals {
+        self.live.owod_connected.store(false, Ordering::Release);
+        self.live.set_negotiated_semver(None);
+        if let Some(ref approvals) = self.live.owod_approvals {
             approvals.set_change_hook(None);
         }
     }
+}
+
+/// Validates a `hello` response against the client's offered protocol version range, failing
+/// closed with [`CtlError::UnsupportedVersion`] on major mismatch or floor/ceiling violation.
+pub fn validate_negotiated_hello(
+    hello: &HelloParams,
+    res: &HelloResult,
+) -> Result<ProtocolVersion, CtlError> {
+    res.validate()?;
+    let negotiated = res.negotiated_protocol_version;
+    if negotiated.major != hello.protocol_version.major
+        || negotiated < hello.min_protocol_version
+        || negotiated > hello.protocol_version
+    {
+        return Err(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
+            res.server_protocol_version.to_string(),
+            res.server_min_protocol_version.to_string(),
+            hello.protocol_version.to_string(),
+        )));
+    }
+    Ok(negotiated)
 }
 
 fn run_connected_session(
@@ -655,7 +697,8 @@ fn run_connected_session(
     let hello = HelloParams {
         protocol: owo_ctl::PROTOCOL_NAME.to_owned(),
         protocol_version: owo_ctl::PROTOCOL_VERSION,
-        min_version: owo_ctl::PROTOCOL_VERSION,
+        min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        spec_version: None,
         max_frame_bytes: MAX_FRAME_BYTES as u32,
         role: PeerRole::Product,
         client: ClientIdentity {
@@ -667,9 +710,14 @@ fn run_connected_session(
         capabilities: PRINT_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect(),
     };
 
-    if let Err(err) = client.handshake(&hello) {
-        return SessionOutcome::Disconnected(Some(err));
-    }
+    let hello_res = match client.handshake(&hello) {
+        Ok(res) => res,
+        Err(err) => return SessionOutcome::Disconnected(Some(err)),
+    };
+    let negotiated = match validate_negotiated_hello(&hello, &hello_res) {
+        Ok(v) => v,
+        Err(err) => return SessionOutcome::Disconnected(Some(err)),
+    };
 
     let initial_service = live.snapshot();
     let mut last_gen = live.generation();
@@ -746,12 +794,10 @@ fn run_connected_session(
         })));
     }
 
+    live.set_negotiated_semver(Some(negotiated.to_string()));
     live.owod_connected.store(true, Ordering::Release);
     set_phase(phase, ClientPhase::Connected);
-    let _connected_guard = ConnectedSessionGuard {
-        owod_connected: &live.owod_connected,
-        owod_approvals: live.owod_approvals.as_ref(),
-    };
+    let _connected_guard = ConnectedSessionGuard { live };
 
     let mut last_health_status = publish_health_and_readiness(&tx, &initial_service);
     let mut state_tracker = StatePublishTracker::new(config.state_debounce);
@@ -1409,6 +1455,11 @@ fn handle_lifecycle_or_fleet(
             "service": SERVICE_NAME,
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
+            "protocol_semver": owo_ctl::PROTOCOL_VERSION_STR,
+            "min_protocol_semver": owo_ctl::MIN_PROTOCOL_VERSION_STR,
+            "negotiated_semver": live.negotiated_semver(),
+            "service_rpc_version": SERVICE_RPC_VERSION,
+            "service_rpc_semver": SERVICE_RPC_SEMVER,
         }))),
         "health" => {
             let status = if service.config_error.is_some() {
@@ -1425,6 +1476,7 @@ fn handle_lifecycle_or_fleet(
                 "backends_connected": service.backends.len(),
                 "slicer_available": service.slicer.is_some(),
                 "config_error": service.config_error,
+                "negotiated_semver": live.negotiated_semver(),
             })))
         }
         "fleet_list" => run_fleet_cmd(live, &["list".to_owned()], ErrorCode::InternalError),

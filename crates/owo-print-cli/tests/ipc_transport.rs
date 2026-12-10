@@ -17,9 +17,9 @@ use common::{TestDir, TestResult, fleet};
 use owo_print_cli::daemon::{ConnectionGate, serve_next};
 use owo_print_cli::ipc::{
     HealthStatus, INVALID_AUDIT_TOKEN, IpcError, LAUNCHD_CONTROL_SOCKET_NAME, MAX_FRAME_BYTES,
-    MAX_SUN_PATH_BYTES, RpcClient, SERVICE_RPC_VERSION, UnixIpcListener, read_frame_bytes,
-    resolve_print_socket_path_with, serve_rpc_connection, validate_audit_token_fields,
-    verify_socket_dir, verify_socket_file, write_frame,
+    MAX_SUN_PATH_BYTES, RpcClient, SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION, ServiceDescribeResult,
+    UnixIpcListener, read_frame_bytes, resolve_print_socket_path_with, serve_rpc_connection,
+    validate_audit_token_fields, verify_socket_dir, verify_socket_file, write_frame,
 };
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::PrintService;
@@ -258,6 +258,11 @@ fn rpc_round_trip_ping_health_describe_and_tools_call() -> TestResult {
     let describe = client.describe()?;
     assert_eq!(describe.service, "print");
     assert_eq!(describe.protocol_version, SERVICE_RPC_VERSION);
+    assert_eq!(
+        describe.protocol_semver.as_deref(),
+        Some(SERVICE_RPC_SEMVER)
+    );
+    assert_eq!(describe.protocol_semver.as_deref(), Some("2.0.0"));
     assert_eq!(describe.tools.len(), 27);
 
     let listed = client.call_tool("owo_print_list_printers", json!({}))?;
@@ -270,6 +275,34 @@ fn rpc_round_trip_ping_health_describe_and_tools_call() -> TestResult {
 
     drop(client);
     join(server)
+}
+
+#[test]
+fn service_describe_result_semver_roundtrip_and_backcompat() -> TestResult {
+    let with_semver = ServiceDescribeResult {
+        service: "print".to_owned(),
+        version: "0.2.0".to_owned(),
+        protocol_version: SERVICE_RPC_VERSION,
+        protocol_semver: Some(SERVICE_RPC_SEMVER.to_owned()),
+        tools: Vec::new(),
+    };
+    let encoded = serde_json::to_value(&with_semver)?;
+    assert_eq!(encoded["protocol_version"], json!(1));
+    assert_eq!(encoded["protocol_semver"], json!("2.0.0"));
+    let decoded: ServiceDescribeResult = serde_json::from_value(encoded)?;
+    assert_eq!(decoded, with_semver);
+
+    // Omitting protocol_semver deserializes cleanly as None and skips it on re-serialization.
+    let legacy: ServiceDescribeResult = serde_json::from_value(json!({
+        "service": "print",
+        "version": "0.2.0",
+        "protocol_version": 1,
+        "tools": []
+    }))?;
+    assert_eq!(legacy.protocol_semver, None);
+    let legacy_encoded = serde_json::to_value(&legacy)?;
+    assert!(legacy_encoded.get("protocol_semver").is_none());
+    Ok(())
 }
 
 #[test]

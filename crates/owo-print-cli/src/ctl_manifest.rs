@@ -261,9 +261,23 @@ fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
                 "properties": {
                     "service": { "type": "string" },
                     "version": { "type": "string" },
-                    "pid": { "type": "integer", "minimum": 1 }
+                    "pid": { "type": "integer", "minimum": 1 },
+                    "protocol_semver": { "type": "string" },
+                    "min_protocol_semver": { "type": "string" },
+                    "negotiated_semver": { "type": ["string", "null"] },
+                    "service_rpc_version": { "type": "integer", "minimum": 1 },
+                    "service_rpc_semver": { "type": "string" }
                 },
-                "required": ["service", "version", "pid"]
+                "required": [
+                    "service",
+                    "version",
+                    "pid",
+                    "protocol_semver",
+                    "min_protocol_semver",
+                    "negotiated_semver",
+                    "service_rpc_version",
+                    "service_rpc_semver"
+                ]
             })),
             risk_tier: RiskTier::ReadOnly,
             requires_approval: false,
@@ -281,7 +295,8 @@ fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
                     "uptime_secs": { "type": "integer", "minimum": 0 },
                     "printers": { "type": "integer", "minimum": 0 },
                     "backends_connected": { "type": "integer", "minimum": 0 },
-                    "slicer_available": { "type": "boolean" }
+                    "slicer_available": { "type": "boolean" },
+                    "negotiated_semver": { "type": ["string", "null"] }
                 },
                 "required": ["status", "service", "version", "uptime_secs"]
             })),

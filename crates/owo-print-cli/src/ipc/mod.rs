@@ -20,8 +20,8 @@ pub use peer::{
 };
 pub use rpc::{
     HealthResult, HealthStatus, PingResult, RpcClient, RpcErrorObj, RpcRequest, RpcResponse,
-    SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams,
-    ToolCallResult, ToolContent, serve_rpc_connection,
+    SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler, ServiceToolDef,
+    ToolCallParams, ToolCallResult, ToolContent, serve_rpc_connection,
 };
 pub use transport::{
     LAUNCHD_CONTROL_SOCKET_NAME, MAX_SUN_PATH_BYTES, UnixIpcListener, connect_verified,

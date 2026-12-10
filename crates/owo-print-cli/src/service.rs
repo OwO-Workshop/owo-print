@@ -42,8 +42,9 @@ use crate::approve::needs_live_bed_frame;
 use crate::camera::CameraWorkers;
 use crate::catalog::{self, MAX_PATH_ARG_BYTES, MAX_SLICE_FILES};
 use crate::ipc::{
-    HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
-    ServiceDescribeResult, ServiceHandler, ToolCallParams, ToolCallResult, ToolContent,
+    HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_SEMVER,
+    SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler, ToolCallParams, ToolCallResult,
+    ToolContent,
 };
 use crate::paths::{Paths, SERVICE_NAME, find_symlink_ancestor};
 use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
@@ -1753,6 +1754,7 @@ impl ServiceHandler for PrintService {
             service: SERVICE_NAME.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: SERVICE_RPC_VERSION,
+            protocol_semver: Some(SERVICE_RPC_SEMVER.to_owned()),
             tools: catalog::tools(),
         })
     }

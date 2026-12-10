@@ -18,14 +18,18 @@ use std::time::{Duration, Instant};
 
 use common::{FLEET_TOML, SimBackend, TestDir, TestResult, fleet};
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, CommandInvokeParams, CommandInvokeResult, ConfigChangedParams,
-    CtlServerSession, CtlUnixListener, Envelope, ErrorCode, EventEmitParams, HelloSnapshot,
-    MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, PeerAuthPolicy, PeerRole, RegisterParams,
-    RegisterResult, RiskTier, ServerConfig, ThemePreset, UpdateDrainParams, UpdateDrainResult,
-    UpdatePrepareParams, UpdatePrepareResult, read_frame, write_frame,
+    AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult,
+    ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode,
+    ErrorObject, EventEmitParams, HelloParams, HelloResult, HelloSnapshot, MAX_EVENT_PAYLOAD_BYTES,
+    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION_STR, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, ProtocolCompat,
+    ProtocolVersion, RegisterParams, RegisterResult, RiskTier, ServerConfig, ThemePreset,
+    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, read_frame,
+    write_frame,
 };
 use owo_print_cli::ctl_client::{
     ClientPhase, CtlClientConfig, LiveService, spawn_config_watcher, spawn_ctl_client,
+    validate_negotiated_hello,
 };
 use owo_print_cli::ctl_manifest::{
     PHYSICAL_AND_PLATE_GATE_COMMANDS, PRINT_JOB_STATE_TOPIC, build_ability_manifest,
@@ -33,6 +37,7 @@ use owo_print_cli::ctl_manifest::{
 use owo_print_cli::ctl_security::{
     sanitize_ctl_output, scan_json_for_secrets, validate_event_payload,
 };
+use owo_print_cli::ipc::{SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION};
 use owo_print_cli::paths::Paths;
 use owo_print_cli::queue_store::QueueStore;
 use owo_print_cli::secure_fs::write_atomic_private;
@@ -114,6 +119,8 @@ fn accept_and_register(
     )?;
     assert_eq!(hello.role, PeerRole::Product);
     assert_eq!(hello.client.service_id.as_deref(), Some("print"));
+    assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(hello.min_protocol_version, MIN_PROTOCOL_VERSION);
 
     let mut stream = session.into_inner();
     let frame = read_frame(&mut stream, MAX_FRAME_BYTES)?;
@@ -917,6 +924,455 @@ fn security_halted_on_symlinked_owod_socket() -> TestResult {
         thread::sleep(Duration::from_millis(25));
     }
     assert_eq!(handle.phase(), ClientPhase::SecurityHalted);
+
+    handle.stop();
+    Ok(())
+}
+
+fn sample_hello_params(version: ProtocolVersion, min: ProtocolVersion) -> HelloParams {
+    HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: version,
+        min_protocol_version: min,
+        spec_version: None,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some("print".to_owned()),
+            version: "0.2.0".to_owned(),
+            pid: 42,
+            instance_id: "print-42".to_owned(),
+        },
+        capabilities: vec!["commands".to_owned()],
+    }
+}
+
+fn sample_hello_result(
+    negotiated: ProtocolVersion,
+    server: ProtocolVersion,
+    server_min: ProtocolVersion,
+) -> HelloResult {
+    HelloResult {
+        protocol: PROTOCOL_NAME.to_owned(),
+        negotiated_protocol_version: negotiated,
+        server_protocol_version: server,
+        server_min_protocol_version: server_min,
+        protocol_compat: Some(ProtocolCompat::Current),
+        daemon_version: "0.2.0".to_owned(),
+        session_id: "ses_0123456789abcdef0123456789abcdef".to_owned(),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        ping_interval_ms: 15_000,
+        idle_timeout_ms: 45_000,
+        capabilities: vec!["commands".to_owned()],
+        snapshot: HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        },
+    }
+}
+
+#[test]
+fn hello_semver_negotiation_and_rejection_unit_cases() -> TestResult {
+    let client_2_0 =
+        sample_hello_params(ProtocolVersion::new(2, 0, 0), ProtocolVersion::new(2, 0, 0));
+
+    // Exact 2.0.0 match succeeds.
+    let res_ok = sample_hello_result(
+        ProtocolVersion::new(2, 0, 0),
+        ProtocolVersion::new(2, 0, 0),
+        ProtocolVersion::new(2, 0, 0),
+    );
+    assert_eq!(
+        validate_negotiated_hello(&client_2_0, &res_ok)?,
+        ProtocolVersion::new(2, 0, 0)
+    );
+
+    // Minor-skew: server at 2.1.0 negotiates down to 2.0.0 -> accepted.
+    let res_minor_skew = sample_hello_result(
+        ProtocolVersion::new(2, 0, 0),
+        ProtocolVersion::new(2, 1, 0),
+        ProtocolVersion::new(2, 0, 0),
+    );
+    assert_eq!(
+        validate_negotiated_hello(&client_2_0, &res_minor_skew)?,
+        ProtocolVersion::new(2, 0, 0)
+    );
+
+    // Minor-skew: client offers 2.1.0..=2.0.0, server negotiates 2.1.0 -> accepted.
+    let client_2_1 =
+        sample_hello_params(ProtocolVersion::new(2, 1, 0), ProtocolVersion::new(2, 0, 0));
+    let res_2_1 = sample_hello_result(
+        ProtocolVersion::new(2, 1, 0),
+        ProtocolVersion::new(2, 1, 0),
+        ProtocolVersion::new(2, 0, 0),
+    );
+    assert_eq!(
+        validate_negotiated_hello(&client_2_1, &res_2_1)?,
+        ProtocolVersion::new(2, 1, 0)
+    );
+
+    // Incompatible major 1.0.0 -> fail closed with UnsupportedVersion.
+    let res_v1 = sample_hello_result(
+        ProtocolVersion::new(1, 0, 0),
+        ProtocolVersion::new(1, 0, 0),
+        ProtocolVersion::new(1, 0, 0),
+    );
+    assert!(matches!(
+        validate_negotiated_hello(&client_2_0, &res_v1),
+        Err(CtlError::UnsupportedVersion(_))
+    ));
+
+    // Incompatible major 3.0.0 -> fail closed with UnsupportedVersion.
+    let res_v3 = sample_hello_result(
+        ProtocolVersion::new(3, 0, 0),
+        ProtocolVersion::new(3, 0, 0),
+        ProtocolVersion::new(3, 0, 0),
+    );
+    assert!(matches!(
+        validate_negotiated_hello(&client_2_0, &res_v3),
+        Err(CtlError::UnsupportedVersion(_))
+    ));
+
+    // Server tries to negotiate 2.1.0 above client ceiling 2.0.0 -> fail closed.
+    let res_above_ceiling = sample_hello_result(
+        ProtocolVersion::new(2, 1, 0),
+        ProtocolVersion::new(2, 1, 0),
+        ProtocolVersion::new(2, 0, 0),
+    );
+    assert!(matches!(
+        validate_negotiated_hello(&client_2_0, &res_above_ceiling),
+        Err(CtlError::UnsupportedVersion(_))
+    ));
+
+    // Client floor 2.1.0 rejects negotiated 2.0.0 -> fail closed.
+    let client_floor_2_1 =
+        sample_hello_params(ProtocolVersion::new(2, 2, 0), ProtocolVersion::new(2, 1, 0));
+    assert!(matches!(
+        validate_negotiated_hello(&client_floor_2_1, &res_ok),
+        Err(CtlError::UnsupportedVersion(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn hello_result_semver_fuzz_malformed_and_boundary_values() -> TestResult {
+    let client_2_0 = sample_hello_params(PROTOCOL_VERSION, MIN_PROTOCOL_VERSION);
+
+    let malformed_values: Vec<Value> = vec![
+        json!(""),
+        json!("two"),
+        json!("2.0"),
+        json!("2.0.0.1"),
+        json!("2.0.0-rc.1"),
+        json!("2.0.0+build.1"),
+        json!("1.0.0-legacy"),
+        json!("02.0.0"),
+        json!("2.01.0"),
+        json!("2.0.01"),
+        json!("65536.0.0"),
+        json!("99999999999999999999.0.0"),
+        json!("-1.0.0"),
+        json!(" 2.0.0 "),
+        json!(null),
+        json!(2),
+        json!(true),
+        json!({}),
+    ];
+
+    for bad in malformed_values {
+        let raw = json!({
+            "protocol": PROTOCOL_NAME,
+            "negotiated_protocol_version": bad,
+            "server_protocol_version": "2.0.0",
+            "server_min_protocol_version": "2.0.0",
+            "daemon_version": "0.2.0",
+            "session_id": "ses_0123456789abcdef0123456789abcdef",
+            "max_frame_bytes": MAX_FRAME_BYTES,
+            "ping_interval_ms": 15_000,
+            "idle_timeout_ms": 45_000,
+            "capabilities": ["commands"],
+            "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
+        });
+        let parsed: Result<HelloResult, _> = serde_json::from_value(raw);
+        assert!(
+            parsed.is_err(),
+            "malformed negotiated_protocol_version must fail deserialization"
+        );
+    }
+
+    // Missing negotiated_protocol_version field altogether must fail deserialization.
+    let missing_field = json!({
+        "protocol": PROTOCOL_NAME,
+        "server_protocol_version": "2.0.0",
+        "server_min_protocol_version": "2.0.0",
+        "daemon_version": "0.2.0",
+        "session_id": "ses_0123456789abcdef0123456789abcdef",
+        "max_frame_bytes": MAX_FRAME_BYTES,
+        "ping_interval_ms": 15_000,
+        "idle_timeout_ms": 45_000,
+        "capabilities": ["commands"],
+        "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
+    });
+    assert!(serde_json::from_value::<HelloResult>(missing_field).is_err());
+
+    // Valid SemVer strings that are outside major/range must fail closed in validate_negotiated_hello.
+    for incompatible in [
+        "0.0.0",
+        "1.0.0",
+        "1.9.9",
+        "2.0.1",
+        "2.1.0",
+        "3.0.0",
+        "65535.65535.65535",
+    ] {
+        let raw = json!({
+            "protocol": PROTOCOL_NAME,
+            "negotiated_protocol_version": incompatible,
+            "server_protocol_version": incompatible,
+            "server_min_protocol_version": incompatible,
+            "daemon_version": "0.2.0",
+            "session_id": "ses_0123456789abcdef0123456789abcdef",
+            "max_frame_bytes": MAX_FRAME_BYTES,
+            "ping_interval_ms": 15_000,
+            "idle_timeout_ms": 45_000,
+            "capabilities": ["commands"],
+            "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
+        });
+        let res: HelloResult = serde_json::from_value(raw)?;
+        assert!(
+            matches!(
+                validate_negotiated_hello(&client_2_0, &res),
+                Err(CtlError::UnsupportedVersion(_))
+            ),
+            "incompatible version {incompatible} must fail closed with UnsupportedVersion"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ctl_handshake_negotiates_semver_2_0_0_and_reports_version_and_health() -> TestResult {
+    let dir = TestDir::new()?;
+    let sock = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock)?;
+
+    let (live, _paths) = make_live_service(&dir, None, None)?;
+    assert_eq!(live.negotiated_semver(), None);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_ctl_client(
+        Arc::clone(&live),
+        ctl_config_for(sock),
+        Arc::clone(&shutdown),
+    );
+
+    let (mut stream, reg) = accept_and_register(&listener)?;
+    let connected_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < connected_deadline && handle.phase() != ClientPhase::Connected {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(handle.phase(), ClientPhase::Connected);
+    assert_eq!(
+        live.negotiated_semver().as_deref(),
+        Some(PROTOCOL_VERSION_STR)
+    );
+
+    // Verify print.version output_schema includes all 5 required SemVer / Service RPC fields.
+    let version_spec = reg
+        .abilities
+        .commands
+        .iter()
+        .find(|c| c.name == "print.version")
+        .ok_or("print.version missing from registered manifest")?;
+    let version_props = version_spec
+        .output_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or("print.version output_schema missing properties")?;
+    for key in [
+        "service",
+        "version",
+        "pid",
+        "protocol_semver",
+        "min_protocol_semver",
+        "negotiated_semver",
+        "service_rpc_version",
+        "service_rpc_semver",
+    ] {
+        assert!(
+            version_props.contains_key(key),
+            "print.version output_schema missing property '{key}'"
+        );
+    }
+
+    // Invoke print.version over owod.sock.
+    let invoke_version = CommandInvokeParams {
+        command: "print.version".to_owned(),
+        arguments: Map::new(),
+        approval_token: None,
+        timeout_ms: Some(5_000),
+    };
+    let Value::Object(params) = serde_json::to_value(&invoke_version)? else {
+        return Err("invoke params not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 2,
+            method: "command.invoke".to_owned(),
+            params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (res_env, _) = read_until_response(&mut stream, 2)?;
+    let Envelope::ResOk { result, .. } = res_env else {
+        return Err(format!("expected ResOk for print.version, got {res_env:?}").into());
+    };
+    let cmd_res: CommandInvokeResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(
+        cmd_res.output.get("protocol_semver"),
+        Some(&json!(PROTOCOL_VERSION_STR))
+    );
+    assert_eq!(
+        cmd_res.output.get("min_protocol_semver"),
+        Some(&json!(MIN_PROTOCOL_VERSION_STR))
+    );
+    assert_eq!(
+        cmd_res.output.get("negotiated_semver"),
+        Some(&json!("2.0.0"))
+    );
+    assert_eq!(
+        cmd_res.output.get("service_rpc_version"),
+        Some(&json!(SERVICE_RPC_VERSION))
+    );
+    assert_eq!(
+        cmd_res.output.get("service_rpc_semver"),
+        Some(&json!(SERVICE_RPC_SEMVER))
+    );
+
+    // Invoke print.health and verify negotiated_semver is reported live.
+    let invoke_health = CommandInvokeParams {
+        command: "print.health".to_owned(),
+        arguments: Map::new(),
+        approval_token: None,
+        timeout_ms: Some(5_000),
+    };
+    let Value::Object(health_params) = serde_json::to_value(&invoke_health)? else {
+        return Err("health params not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 4,
+            method: "command.invoke".to_owned(),
+            params: health_params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (health_env, _) = read_until_response(&mut stream, 4)?;
+    let Envelope::ResOk { result, .. } = health_env else {
+        return Err(format!("expected ResOk for print.health, got {health_env:?}").into());
+    };
+    let health_res: CommandInvokeResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(
+        health_res.output.get("negotiated_semver"),
+        Some(&json!("2.0.0"))
+    );
+
+    // Dropping the hub stream clears live.negotiated_semver() back to None.
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && live.negotiated_semver().is_some() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(live.negotiated_semver(), None);
+
+    handle.stop();
+    Ok(())
+}
+
+#[test]
+fn ctl_handshake_rejects_incompatible_hub_without_register() -> TestResult {
+    let dir = TestDir::new()?;
+    let sock = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock)?;
+
+    let (live, _paths) = make_live_service(&dir, None, None)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_ctl_client(
+        Arc::clone(&live),
+        ctl_config_for(sock),
+        Arc::clone(&shutdown),
+    );
+
+    // Case 1: rogue hub returns incompatible negotiated_protocol_version "3.0.0".
+    let (mut stream1, _) = listener.accept_verified()?;
+    stream1.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream1.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let Envelope::Req {
+        id: hello_id,
+        method,
+        ..
+    } = read_frame(&mut stream1, MAX_FRAME_BYTES)?
+    else {
+        return Err("expected hello req".into());
+    };
+    assert_eq!(method, "hello");
+    let bad_res = sample_hello_result(
+        ProtocolVersion::new(3, 0, 0),
+        ProtocolVersion::new(3, 0, 0),
+        ProtocolVersion::new(3, 0, 0),
+    );
+    let Value::Object(bad_map) = serde_json::to_value(&bad_res)? else {
+        return Err("hello result not object".into());
+    };
+    write_frame(
+        &mut stream1,
+        &Envelope::ResOk {
+            id: hello_id,
+            result: bad_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    // Client MUST disconnect without sending `register`.
+    let next1 = read_frame(&mut stream1, MAX_FRAME_BYTES);
+    assert!(
+        next1.is_err(),
+        "client must not send register after incompatible negotiated_protocol_version, got {next1:?}"
+    );
+    assert_eq!(live.negotiated_semver(), None);
+    drop(stream1);
+
+    // Case 2: hub rejects hello with UNSUPPORTED_VERSION error.
+    let (mut stream2, _) = listener.accept_verified()?;
+    stream2.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream2.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let Envelope::Req {
+        id: hello_id2,
+        method: method2,
+        ..
+    } = read_frame(&mut stream2, MAX_FRAME_BYTES)?
+    else {
+        return Err("expected second hello req".into());
+    };
+    assert_eq!(method2, "hello");
+    write_frame(
+        &mut stream2,
+        &Envelope::ResErr {
+            id: hello_id2,
+            error: ErrorObject::new(ErrorCode::UnsupportedVersion, "hub requires 3.0.0"),
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let next2 = read_frame(&mut stream2, MAX_FRAME_BYTES);
+    assert!(
+        next2.is_err(),
+        "client must not send register after UNSUPPORTED_VERSION error, got {next2:?}"
+    );
+    assert_eq!(live.negotiated_semver(), None);
+    assert_ne!(handle.phase(), ClientPhase::Connected);
 
     handle.stop();
     Ok(())

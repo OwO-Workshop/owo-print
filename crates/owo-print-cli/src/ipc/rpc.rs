@@ -19,6 +19,9 @@ use crate::ipc::transport::connect_verified;
 /// OwO Service RPC protocol version reported in `service/describe`; must match `owo-ipc`.
 pub const SERVICE_RPC_VERSION: u32 = 1;
 
+/// OwO Service RPC SemVer 2.0.0 wire protocol version reported in `service/describe`.
+pub const SERVICE_RPC_SEMVER: &str = "2.0.0";
+
 /// JSON-RPC 2.0 request envelope used over `owo-ipc` sockets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -170,6 +173,9 @@ pub struct ServiceDescribeResult {
     pub version: String,
     /// Always `SERVICE_RPC_VERSION`.
     pub protocol_version: u32,
+    /// Optional SemVer 2.0.0 wire protocol version (`SERVICE_RPC_SEMVER`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_semver: Option<String>,
     /// Every tool the service exposes.
     pub tools: Vec<ServiceToolDef>,
 }
