@@ -8,7 +8,8 @@
 //! approves, in [`crate::approve`].
 //!
 //! File arguments are confined: inputs must be regular non-symlink files inside the home
-//! root, slice outputs land only in the private `slices/` dir and never overwrite.
+//! root or a configured `[slicer].allowed_input_roots` directory, slice outputs land only in
+//! the private `slices/` dir and never overwrite.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -44,7 +45,7 @@ use crate::ipc::{
     HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
     ServiceDescribeResult, ServiceHandler, ToolCallParams, ToolCallResult, ToolContent,
 };
-use crate::paths::{Paths, SERVICE_NAME};
+use crate::paths::{Paths, SERVICE_NAME, find_symlink_ancestor};
 use crate::secure_fs::{ensure_private_dir, read_private_file, write_atomic_private};
 use crate::ui_tools::{
     MAX_RPC_JPEG_BYTES, ThermalSample, alert_banners, base64, plate_preview, push_thermal_sample,
@@ -608,7 +609,8 @@ impl PrintService {
     }
 
     /// Validates an input file: syntactically safe, a regular non-symlink file, and
-    /// canonically inside [`Self::home`]. Returns the canonical path.
+    /// canonically inside [`Self::home`] or a validated non-symlink directory in
+    /// `[slicer].allowed_input_roots`. Returns the canonical path.
     pub(crate) fn input_file(&self, field: &str, raw: &str) -> Result<PathBuf, String> {
         let path = local_path(field, raw)?;
         let meta = fs::symlink_metadata(&path).map_err(|err| format!("{field}: {err}"))?;
@@ -622,10 +624,19 @@ impl PrintService {
             .home
             .canonicalize()
             .map_err(|err| format!("home directory: {err}"))?;
-        if !canonical.starts_with(&home) {
-            return Err(format!("{field} must be inside the home directory"));
+        if canonical.starts_with(&home) {
+            return Ok(canonical);
         }
-        Ok(canonical)
+        for root in &self.fleet.slicer.allowed_input_roots {
+            if let Some(canonical_root) = verified_allowed_root(root)
+                && canonical.starts_with(&canonical_root)
+            {
+                return Ok(canonical);
+            }
+        }
+        Err(format!(
+            "{field} must be inside the home directory or a configured [slicer].allowed_input_roots directory"
+        ))
     }
 
     /// Resolves a bare `slice_name` directly inside the private `slices/` dir (matching one of
@@ -851,6 +862,9 @@ impl PrintService {
             all("input_models", &args.input_models)?,
             self.slice_output(&args.output_path)?,
         );
+        if let Some(ref data_dir) = self.fleet.slicer.data_dir {
+            request.data_dir = Some(verified_slicer_data_dir(data_dir)?);
+        }
         // Held until the slice is done; the slicer reads these checked copies.
         let presets = check_presets(
             &all("settings_files", &args.settings_files)?,
@@ -1931,6 +1945,65 @@ pub(crate) fn telemetry_age_ms(telemetry: Option<&PrinterTelemetry>) -> Option<u
 /// Serializes a tool result to JSON.
 fn to_json<T: serde::Serialize>(value: &T) -> ToolResult {
     serde_json::to_value(value).map_err(|err| err.to_string())
+}
+
+/// Returns the canonical path of a configured `[slicer].allowed_input_roots` entry when it
+/// has no symlink components, is a real directory, and does not resolve inside a sensitive
+/// system directory; otherwise `None` (fail-closed).
+fn verified_allowed_root(root: &Path) -> Option<PathBuf> {
+    if !root.is_absolute()
+        || root.components().any(|c| matches!(c, Component::ParentDir))
+        || owo_print_core::config::is_sensitive_system_dir(root)
+        || find_symlink_ancestor(root).is_some()
+    {
+        return None;
+    }
+    let meta = fs::symlink_metadata(root).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let canonical = root.canonicalize().ok()?;
+    if owo_print_core::config::is_sensitive_system_dir(&canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// Validates `[slicer].data_dir` at runtime before passing it to `--datadir`: no symlink
+/// ancestors, outside sensitive system dirs, and if present on disk, must be a real directory.
+fn verified_slicer_data_dir(dir: &Path) -> Result<PathBuf, String> {
+    if !dir.is_absolute()
+        || dir.components().any(|c| matches!(c, Component::ParentDir))
+        || owo_print_core::config::is_sensitive_system_dir(dir)
+    {
+        return Err(
+            "[slicer].data_dir must be an absolute non-system path without '..'".to_owned(),
+        );
+    }
+    if let Some(link) = find_symlink_ancestor(dir) {
+        return Err(format!(
+            "[slicer].data_dir runs through symlink {}",
+            link.display()
+        ));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(
+            "[slicer].data_dir must be a real directory, not a symlink or regular file".to_owned(),
+        ),
+        Ok(_) => {
+            let canonical = dir
+                .canonicalize()
+                .map_err(|err| format!("[slicer].data_dir: {err}"))?;
+            if owo_print_core::config::is_sensitive_system_dir(&canonical) {
+                return Err(
+                    "[slicer].data_dir resolves inside a sensitive system directory".to_owned(),
+                );
+            }
+            Ok(canonical)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(dir.to_path_buf()),
+        Err(err) => Err(format!("[slicer].data_dir: {err}")),
+    }
 }
 
 /// Validates an untrusted local path argument: absolute, bounded, no `..`, no control bytes.

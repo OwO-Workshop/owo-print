@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -21,6 +22,35 @@ pub const MAX_CONFIG_TOML_BYTES: usize = 256 * 1024;
 
 /// The only `schema_version` this loader accepts.
 pub const PRINT_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum number of configured `[slicer].allowed_input_roots` entries.
+pub const MAX_ALLOWED_INPUT_ROOTS: usize = 16;
+
+/// Maximum byte length of a configured workspace or slicer path.
+const MAX_CONFIG_PATH_BYTES: usize = 512;
+
+/// Sensitive macOS/Unix system prefixes refused as workspace input roots or slicer data dirs.
+const SENSITIVE_SYSTEM_DIRS: [&str; 10] = [
+    "/System",
+    "/etc",
+    "/private/etc",
+    "/var",
+    "/private/var",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/Library",
+    "/dev",
+];
+
+/// Returns `true` when `path` is `/` or equal to / nested under a sensitive system directory.
+#[must_use]
+pub fn is_sensitive_system_dir(path: &Path) -> bool {
+    path == Path::new("/")
+        || SENSITIVE_SYSTEM_DIRS
+            .iter()
+            .any(|dir| path.starts_with(dir))
+}
 
 /// Required hexadecimal string length of a pinned SHA-256 TLS certificate fingerprint.
 const SHA256_HEX_LEN: usize = 64;
@@ -186,6 +216,11 @@ pub struct SlicerConfig {
     pub output_dir: Option<String>,
     /// Slice timeout handed to the CLI slicer, `10..=1800` s.
     pub timeout_secs: u64,
+    /// Additional non-symlink absolute workspace directories allowed alongside `$HOME` for
+    /// model/manifest inputs.
+    pub allowed_input_roots: Vec<PathBuf>,
+    /// Optional isolated slicer configuration directory passed via `--datadir`.
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Default for SlicerConfig {
@@ -199,6 +234,8 @@ impl Default for SlicerConfig {
             default_filament_profile: None,
             output_dir: None,
             timeout_secs: 300,
+            allowed_input_roots: Vec::new(),
+            data_dir: None,
         }
     }
 }
@@ -385,6 +422,36 @@ fn opt_len(field: &str, value: Option<&String>, max: usize) -> Result<(), PrintE
     }
 }
 
+/// Validates a configured workspace or slicer data directory path lexically: absolute, bounded,
+/// free of `..` and control bytes, and outside `/` and sensitive system directories.
+fn validate_workspace_dir(field: &str, path: &Path) -> Result<(), PrintError> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_CONFIG_PATH_BYTES
+        || bytes.iter().any(|&b| b < 0x20 || b == 0x7F)
+    {
+        return Err(PrintError::ConfigError(format!(
+            "{field} must be 1..={MAX_CONFIG_PATH_BYTES} bytes without control characters"
+        )));
+    }
+    if !path.is_absolute() {
+        return Err(PrintError::ConfigError(format!(
+            "{field} must be an absolute path"
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(PrintError::ConfigError(format!(
+            "{field} must not contain '..' path traversal"
+        )));
+    }
+    if is_sensitive_system_dir(path) {
+        return Err(PrintError::ConfigError(format!(
+            "{field} must not point to '/' or a sensitive system directory"
+        )));
+    }
+    Ok(())
+}
+
 impl FleetConfig {
     /// Parses and validates a `print.toml` document (capped at `MAX_CONFIG_TOML_BYTES`).
     ///
@@ -531,6 +598,18 @@ impl FleetConfig {
             opt_len(field, value.as_ref(), max)?;
         }
         in_range("slicer.timeout_secs", sl.timeout_secs, 10, 1800)?;
+        if sl.allowed_input_roots.len() > MAX_ALLOWED_INPUT_ROOTS {
+            return Err(PrintError::ConfigError(format!(
+                "slicer.allowed_input_roots may contain at most {MAX_ALLOWED_INPUT_ROOTS} entries (got {})",
+                sl.allowed_input_roots.len()
+            )));
+        }
+        for root in &sl.allowed_input_roots {
+            validate_workspace_dir("slicer.allowed_input_roots", root)?;
+        }
+        if let Some(ref data_dir) = sl.data_dir {
+            validate_workspace_dir("slicer.data_dir", data_dir)?;
+        }
         self.mux_bridge.validate()?;
         self.terminal_bridge.validate()
     }
