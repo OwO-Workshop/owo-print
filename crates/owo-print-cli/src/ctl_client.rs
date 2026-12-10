@@ -1344,12 +1344,23 @@ fn dispatch_async_job(
     let seq = ASYNC_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
     let job_id = format!("slice-{seq}");
 
+    let command = params.command;
+    let arguments = params.arguments;
+    let printer_id = arguments
+        .get("printer_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    service
+        .jobs
+        .insert_queued(job_id.clone(), command.clone(), printer_id.clone());
+
     let mut immediate = Map::new();
     immediate.insert("job_id".to_owned(), json!(job_id));
     immediate.insert("status".to_owned(), json!("queued"));
     immediate.insert("event_topic".to_owned(), json!(PRINT_JOB_STATE_TOPIC));
     let invoke_res = CommandInvokeResult {
-        command: params.command.clone(),
+        command: command.clone(),
         service_id: SERVICE_NAME.to_owned(),
         duration_ms: Some(0),
         output: immediate,
@@ -1360,15 +1371,9 @@ fn dispatch_async_job(
         to_map(&invoke_res).map_err(|e| e.to_error_object()),
     );
 
-    let command = params.command;
-    let arguments = params.arguments;
-    let printer_id = arguments
-        .get("printer_id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-
     thread::spawn(move || {
         let _ = set_current_thread_utility_qos();
+        service.jobs.mark_running(&job_id);
         let tool_res = service.call(&legacy_tool, Value::Object(arguments));
         let mut payload = Map::new();
         payload.insert("job_id".to_owned(), json!(job_id));
@@ -1384,27 +1389,32 @@ fn dispatch_async_job(
                 .first()
                 .map(|c| c.text.as_str())
                 .unwrap_or("job failed");
+            service.jobs.mark_failed(&job_id, err_msg);
             payload.insert("state".to_owned(), json!("failed"));
             payload.insert("error".to_owned(), json!(truncate_utf8(err_msg, 512)));
         } else {
             payload.insert("state".to_owned(), json!("completed"));
-            if let Some(text) = tool_res.content.first().map(|c| c.text.as_str())
-                && let Ok(val) = serde_json::from_str::<Value>(text)
+            let raw_text = tool_res
+                .content
+                .first()
+                .map(|c| c.text.as_str())
+                .unwrap_or("{}");
+            let parsed_val: Value =
+                serde_json::from_str(raw_text).unwrap_or_else(|_| json!({ "text": raw_text }));
+            service.jobs.mark_completed(&job_id, parsed_val.clone());
+            if let Some(out) = parsed_val
+                .get("output_path")
+                .or_else(|| parsed_val.pointer("/plan/output_path"))
+                .and_then(Value::as_str)
             {
-                if let Some(out) = val
-                    .get("output_path")
-                    .or_else(|| val.pointer("/plan/output_path"))
-                    .and_then(Value::as_str)
-                {
-                    payload.insert("output_path".to_owned(), json!(truncate_utf8(out, 1024)));
-                }
-                if let Some(plates) = val
-                    .pointer("/manifest/plates")
-                    .or_else(|| val.get("plates"))
-                    .and_then(Value::as_array)
-                {
-                    payload.insert("plate_count".to_owned(), json!(plates.len()));
-                }
+                payload.insert("output_path".to_owned(), json!(truncate_utf8(out, 1024)));
+            }
+            if let Some(plates) = parsed_val
+                .pointer("/manifest/plates")
+                .or_else(|| parsed_val.get("plates"))
+                .and_then(Value::as_array)
+            {
+                payload.insert("plate_count".to_owned(), json!(plates.len()));
             }
         }
 
@@ -1507,6 +1517,7 @@ fn handle_physical_command(
 
             let mut data = Map::new();
             data.insert("ui_surface".to_owned(), json!("print"));
+            data.insert("ui_command".to_owned(), json!("owo ui print"));
             data.insert("command".to_owned(), json!(params.command));
             Err(make_error(
                 ErrorCode::ApprovalRequired,
@@ -1662,7 +1673,8 @@ fn run_legacy_tool(
     }
     let parsed: Value =
         serde_json::from_str(raw_text).unwrap_or_else(|_| json!({ "text": raw_text }));
-    let output = sanitize_ctl_output(command, value_to_output_map(parsed));
+    let output = sanitize_ctl_output(command, value_to_output_map(parsed), &service.artifacts_dir)
+        .map_err(|err| make_error(ErrorCode::InternalError, err))?;
     finish_invoke_result(command, output, started)
 }
 

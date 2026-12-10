@@ -13,6 +13,7 @@ pub mod ctl_security;
 pub mod daemon;
 pub mod fleet_cmd;
 pub mod ipc;
+pub mod job_store;
 pub mod launchagent;
 pub mod mux_bridge;
 pub mod paths;

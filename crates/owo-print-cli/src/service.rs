@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `owo-printd` Service RPC v1 handler: dispatches the 27 `owo_print_*` tools.
+//! `owo-printd` Service RPC v1 handler: dispatches the 37 `owo_print_*` tools.
 //!
 //! Read tools run directly. Physical and build-plate gate tools enforce
 //! `~/.config/owo/mcp-policy.toml` (default-open `allow` with full hardware/network safety
@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
+use std::num::NonZeroU32;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,14 +24,15 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use owo_print_bambu::{BambuLanBackend, MoonrakerBackend};
 use owo_print_core::{
     AmsMapping, AmsSlotRef, ApprovalId, ApprovalQueue, CameraFrameFormat, CameraSnapshotRef,
-    CredentialStore, FleetConfig, GcodeFilter, GcodeState, LightMode, MAX_APPROVAL_TTL_SECS,
-    MAX_CONFIG_TOML_BYTES, PrintError, PrintQueue, PrinterBackend, PrinterBackendKind,
-    PrinterCommand, PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry, ProjectFileRequest,
-    SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget, system_unix_ms,
+    CredentialStore, FleetConfig, GcodeFilter, GcodeState, LanIpValidator, LightMode,
+    MAX_APPROVAL_TTL_SECS, MAX_CONFIG_TOML_BYTES, PrintError, PrintQueue, PrinterBackend,
+    PrinterBackendKind, PrinterCommand, PrinterId, PrinterModel, PrinterProfile, PrinterTelemetry,
+    ProjectFileRequest, SpeedProfile, StagedAction, StagedUpload, TempCaps, UploadTarget,
+    system_unix_ms,
 };
 use owo_print_slicer::{
-    MAX_ARCHIVE_FILE_BYTES, SliceRequest, SlicedArchiveManifest, SlicerBackend, check_presets,
-    inspect_3mf,
+    BedType, MAX_ARCHIVE_FILE_BYTES, SlicePlateTarget, SliceRequest, SlicedArchiveManifest,
+    SlicerBackend, check_presets, inspect_3mf,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -40,12 +42,16 @@ use sha2::{Digest, Sha256};
 use crate::approval_store::FileApprovalQueue;
 use crate::approve::needs_live_bed_frame;
 use crate::camera::CameraWorkers;
-use crate::catalog::{self, MAX_PATH_ARG_BYTES, MAX_SLICE_FILES};
+use crate::catalog::{
+    self, MAX_PATH_ARG_BYTES, MAX_PLATE_INDEX, MAX_SLICE_FILES, MAX_SLICE_TIMEOUT_SECS,
+};
+use crate::fleet_cmd::{self, FleetEnv};
 use crate::ipc::{
     HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_SEMVER,
     SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler, ToolCallParams, ToolCallResult,
     ToolContent,
 };
+use crate::job_store::{AsyncJobStore, is_valid_async_job_id};
 use crate::paths::{Paths, SERVICE_NAME, find_symlink_ancestor};
 use crate::policy::{PolicyConfig, ToolDecision};
 use crate::queue_store::QueueStore;
@@ -135,14 +141,22 @@ pub struct PrintService {
     pub gcode_filter: GcodeFilter,
     /// Root every input file argument must resolve inside.
     pub home: PathBuf,
+    /// Path to `~/.config/owo/print.toml` for `owo_print_fleet_*` fallback tools.
+    pub print_config_path: PathBuf,
     /// Private `0700` dir for camera stills, pruned past [`SNAPSHOT_RETENTION`].
     pub snapshot_dir: PathBuf,
     /// Private `0700` dir every slice output must land in.
     pub slices_dir: PathBuf,
     /// Private `0700` dir holding the frozen copy each staged upload will send.
     pub upload_dir: PathBuf,
+    /// Private `0700` dir holding ephemeral `0600` `ArtifactRef` files for `owod.sock`.
+    pub artifacts_dir: PathBuf,
     /// `queue.json`, whose plate gate the plate watch and `owo_print_get_status` advance.
     pub queue_file: PathBuf,
+    /// Bounded, TTL-evicted store of async `slice_model` / `cad_to_plate` jobs.
+    pub jobs: Arc<AsyncJobStore>,
+    /// Credential store registered with backends (used by `owo_print_fleet_test`).
+    credentials: Option<Arc<dyn CredentialStore>>,
     /// Largest camera frame written to disk; bigger frames fail the call.
     pub max_snapshot_bytes: usize,
     /// Per-printer camera workers every snapshot reads from.
@@ -198,10 +212,14 @@ impl PrintService {
             slicer: None,
             gcode_filter: GcodeFilter::strict(),
             home: paths.home.clone(),
+            print_config_path: paths.print_config(),
             snapshot_dir: paths.snapshot_dir(),
             slices_dir: paths.slices_dir(),
             upload_dir: paths.upload_dir(),
+            artifacts_dir: paths.artifacts_dir(),
             queue_file: paths.queue_file(),
+            jobs: Arc::new(AsyncJobStore::default()),
+            credentials: None,
             slice_lock: Mutex::new(()),
             dispatch_lock: Mutex::new(()),
             starts_in_flight: Mutex::new(BTreeMap::new()),
@@ -244,6 +262,8 @@ impl PrintService {
     /// disrupts active prints.
     pub(crate) fn carry_over_live_state_from(&mut self, prev: &Self) {
         self.started = prev.started;
+        self.jobs = Arc::clone(&prev.jobs);
+        self.credentials.clone_from(&prev.credentials);
         for next_profile in &self.fleet.printers {
             let unchanged = prev.fleet.printers.iter().find(|p| {
                 p.id == next_profile.id
@@ -295,6 +315,7 @@ impl PrintService {
     ///
     /// Returns one message per printer left without a backend; messages never carry secrets.
     pub fn register_backends(&mut self, credentials: Arc<dyn CredentialStore>) -> Vec<String> {
+        self.credentials = Some(Arc::clone(&credentials));
         let mut skipped = Vec::new();
         for profile in &self.fleet.printers {
             if self.backends.contains_key(&profile.id) {
@@ -429,6 +450,20 @@ impl PrintService {
                 self.list_slices()
             }
             "owo_print_slice_model" => self.slice_model(parse(arguments)?),
+            "owo_print_get_job" => self.get_job(&parse::<GetJobArgs>(arguments)?),
+            "owo_print_probe_slicer" => {
+                parse::<NoArgs>(arguments)?;
+                let probe = self.slicer()?.probe().map_err(|err| err.to_string())?;
+                to_json(&probe)
+            }
+            "owo_print_inspect_model" => {
+                let path = self.input_file("path", &parse::<InspectArgs>(arguments)?.path)?;
+                let info = self
+                    .slicer()?
+                    .inspect_model(&path)
+                    .map_err(|err| err.to_string())?;
+                to_json(&info)
+            }
             "owo_print_cad_to_plate" => self.cad_to_plate(arguments),
             "owo_print_inspect_3mf" => {
                 let path = self.input_file("path", &parse::<InspectArgs>(arguments)?.path)?;
@@ -491,6 +526,65 @@ impl PrintService {
                     })
                     .collect();
                 self.execute_or_stage(action(name, profile, commands, summary, true), false)
+            }
+            "owo_print_version" => {
+                parse::<NoArgs>(arguments)?;
+                Ok(json!({
+                    "service": SERVICE_NAME,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "pid": std::process::id(),
+                    "protocol_semver": owo_ctl::PROTOCOL_VERSION_STR,
+                    "min_protocol_semver": owo_ctl::MIN_PROTOCOL_VERSION_STR,
+                    "negotiated_semver": Value::Null,
+                    "service_rpc_version": SERVICE_RPC_VERSION,
+                    "service_rpc_semver": SERVICE_RPC_SEMVER,
+                }))
+            }
+            "owo_print_health" => {
+                parse::<NoArgs>(arguments)?;
+                let status = if self.is_degraded() {
+                    "degraded"
+                } else {
+                    "healthy"
+                };
+                Ok(json!({
+                    "status": status,
+                    "service": SERVICE_NAME,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "uptime_secs": self.uptime_secs(),
+                    "printers": self.fleet.printers.len(),
+                    "backends_connected": self.backends.len(),
+                    "slicer_available": self.slicer.is_some(),
+                    "config_error": self.config_error,
+                    "policy_error": self.policy.policy_error(),
+                    "negotiated_semver": Value::Null,
+                }))
+            }
+            "owo_print_fleet_list" => {
+                parse::<NoArgs>(arguments)?;
+                self.run_fleet_action(&["list".to_owned()])
+            }
+            "owo_print_fleet_set_default" => {
+                let args: PrinterArgs = parse(arguments)?;
+                self.run_fleet_action(&["set-default".to_owned(), args.printer_id])
+            }
+            "owo_print_fleet_test" => {
+                let args: PrinterArgs = parse(arguments)?;
+                self.run_fleet_action(&["test".to_owned(), args.printer_id])
+            }
+            "owo_print_validate_ip" => {
+                let args: ValidateIpArgs = parse(arguments)?;
+                Ok(match LanIpValidator::parse(&args.ip) {
+                    Ok(ip) => json!({ "valid": true, "ip": ip.to_string() }),
+                    Err(err) => json!({ "valid": false, "error": err.to_string() }),
+                })
+            }
+            "owo_print_validate_id" => {
+                let args: ValidateIdArgs = parse(arguments)?;
+                Ok(match PrinterId::parse(&args.printer_id) {
+                    Ok(id) => json!({ "valid": true, "printer_id": id.as_str() }),
+                    Err(err) => json!({ "valid": false, "error": err.to_string() }),
+                })
             }
             other => Err(format!("unknown tool: {other}")),
         }
@@ -871,8 +965,9 @@ impl PrintService {
         if args.input_models.len() > MAX_SLICE_FILES
             || args.settings_files.len() > MAX_SLICE_FILES
             || args.filament_files.len() > MAX_SLICE_FILES
+            || args.filament_ids.len() > MAX_SLICE_FILES
         {
-            return Err(format!("at most {MAX_SLICE_FILES} files per list"));
+            return Err(format!("at most {MAX_SLICE_FILES} items per list"));
         }
         let all = |field, raw: &[String]| -> Result<Vec<PathBuf>, String> {
             raw.iter().map(|r| self.input_file(field, r)).collect()
@@ -883,6 +978,27 @@ impl PrintService {
         );
         if let Some(ref data_dir) = self.fleet.slicer.data_dir {
             request.data_dir = Some(verified_slicer_data_dir(data_dir)?);
+        }
+        if let Some(raw_bed) = args.bed_type.as_deref() {
+            request.bed_type = Some(parse_bed_type(raw_bed)?);
+        }
+        request.orient = args.orient;
+        request.arrange = args.arrange;
+        if let Some(ensure_on_bed) = args.ensure_on_bed {
+            request.ensure_on_bed = ensure_on_bed;
+        }
+        if let Some(allow_newer_file) = args.allow_newer_file {
+            request.allow_newer_file = allow_newer_file;
+        }
+        if let Some(plate) = args.plate_target {
+            request.plate_target = parse_plate_target(plate)?;
+        }
+        if !args.filament_ids.is_empty() {
+            validate_filament_ids(&args.filament_ids)?;
+            request.filament_ids = args.filament_ids;
+        }
+        if let Some(timeout_secs) = args.timeout {
+            request.timeout = Some(parse_slice_timeout(timeout_secs)?);
         }
         // Held until the slice is done; the slicer reads these checked copies.
         let presets = check_presets(
@@ -901,6 +1017,33 @@ impl PrintService {
             "slicer_kind": output.slicer_kind,
             "manifest": without_thumbnail_bytes(output.manifest),
         }))
+    }
+
+    /// Looks up one async slice/CAD job by `job_id`.
+    fn get_job(&self, args: &GetJobArgs) -> ToolResult {
+        if !is_valid_async_job_id(&args.job_id) {
+            return Err(format!("invalid job_id '{}'", args.job_id));
+        }
+        let record = self
+            .jobs
+            .get(&args.job_id)
+            .ok_or_else(|| format!("unknown or expired job_id '{}'", args.job_id))?;
+        to_json(&record)
+    }
+
+    /// Runs a `fleet_cmd` action (`list`, `set-default`, `test`) for `control.sock` parity.
+    fn run_fleet_action(&self, args: &[String]) -> ToolResult {
+        let credentials: Arc<dyn CredentialStore> = match &self.credentials {
+            Some(creds) => Arc::clone(creds),
+            None => Arc::new(UnavailableCredentials),
+        };
+        let mut no_prompt = || Err("access code prompt not available over Service RPC".to_owned());
+        let env = FleetEnv {
+            config: self.print_config_path.clone(),
+            credentials,
+            read_access_code: &mut no_prompt,
+        };
+        fleet_cmd::run(args, env).map(|text| json!({ "output": text }))
     }
 
     /// Status of one staged card; errors on a malformed or unknown id.
@@ -1978,6 +2121,130 @@ struct SliceArgs {
     /// Optional filament preset files, confined like the models.
     #[serde(default)]
     filament_files: Vec<String>,
+    /// Optional build plate surface override (`--curr-bed-type`).
+    bed_type: Option<String>,
+    /// Optional auto-orient flag (`--orient 1|0`).
+    orient: Option<bool>,
+    /// Optional auto-arrange flag (`--arrange 1|0`).
+    arrange: Option<bool>,
+    /// Optional `--ensure-on-bed` flag.
+    ensure_on_bed: Option<bool>,
+    /// Optional plate target (`0` = all plates, `1..=64` = specific 1-based plate).
+    plate_target: Option<u32>,
+    /// Optional filament preset IDs (`--load-filament-ids`).
+    #[serde(default)]
+    filament_ids: Vec<String>,
+    /// Optional `--allow-newer-file` flag.
+    allow_newer_file: Option<bool>,
+    /// Optional per-request slicer timeout in seconds (`1..=1800`).
+    timeout: Option<u64>,
+}
+
+/// `owo_print_get_job` arguments.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetJobArgs {
+    /// Async job id returned by `print.slice_model` or `print.cad_to_plate`.
+    job_id: String,
+}
+
+/// `owo_print_validate_ip` arguments.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValidateIpArgs {
+    /// Raw IPv4 literal to validate against `LanIpValidator`.
+    ip: String,
+}
+
+/// `owo_print_validate_id` arguments.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValidateIdArgs {
+    /// Raw printer profile id to validate against `PrinterId`.
+    printer_id: String,
+}
+
+/// Fail-closed credential store used when `PrintService` has no registered store.
+struct UnavailableCredentials;
+
+impl CredentialStore for UnavailableCredentials {
+    fn set_access_code(&self, _: &str, _: &owo_print_core::AccessCode) -> Result<(), PrintError> {
+        Err(PrintError::KeychainError(
+            "no credential store configured".to_owned(),
+        ))
+    }
+
+    fn get_access_code(&self, _: &str) -> Result<Option<owo_print_core::AccessCode>, PrintError> {
+        Err(PrintError::KeychainError(
+            "no credential store configured".to_owned(),
+        ))
+    }
+
+    fn delete_access_code(&self, _: &str) -> Result<(), PrintError> {
+        Err(PrintError::KeychainError(
+            "no credential store configured".to_owned(),
+        ))
+    }
+}
+
+/// Parses a `bed_type` string into a validated [`BedType`].
+fn parse_bed_type(raw: &str) -> Result<BedType, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("bed_type must be 1..=64 characters".to_owned());
+    }
+    let bed = match trimmed {
+        "cool_plate" | "Cool Plate" => BedType::CoolPlate,
+        "engineering_plate" | "Engineering Plate" => BedType::EngineeringPlate,
+        "high_temp_plate" | "High Temp Plate" => BedType::HighTempPlate,
+        "textured_pei_plate" | "Textured PEI Plate" => BedType::TexturedPeiPlate,
+        "supertack_plate" | "Supertack Plate" => BedType::SupertackPlate,
+        other => BedType::Custom(other.to_owned()),
+    };
+    bed.as_cli_value().map_err(|err| err.to_string())?;
+    Ok(bed)
+}
+
+/// Validates a `plate_target` (`0` = all plates, `1..=MAX_PLATE_INDEX` = specific plate).
+fn parse_plate_target(raw: u32) -> Result<SlicePlateTarget, String> {
+    if raw == 0 {
+        return Ok(SlicePlateTarget::All);
+    }
+    if raw > MAX_PLATE_INDEX {
+        return Err(format!(
+            "plate_target {raw} exceeds maximum {MAX_PLATE_INDEX}"
+        ));
+    }
+    let nz = NonZeroU32::new(raw).ok_or_else(|| "invalid plate_target".to_owned())?;
+    Ok(SlicePlateTarget::Plate(nz))
+}
+
+/// Validates `filament_ids` against empty strings, leading `-`, control/NUL bytes, and length.
+fn validate_filament_ids(ids: &[String]) -> Result<(), String> {
+    for id in ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || id.len() > 128
+            || trimmed.starts_with('-')
+            || id.bytes().any(|b| b < 0x20 || b == 0x7F)
+        {
+            return Err(
+                "filament_ids entries must be 1..=128 printable bytes without leading '-'"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Validates a per-request slice timeout in seconds (`1..=MAX_SLICE_TIMEOUT_SECS`).
+fn parse_slice_timeout(secs: u64) -> Result<Duration, String> {
+    if secs == 0 || secs > MAX_SLICE_TIMEOUT_SECS {
+        return Err(format!(
+            "timeout must be between 1 and {MAX_SLICE_TIMEOUT_SECS} seconds"
+        ));
+    }
+    Ok(Duration::from_secs(secs))
 }
 
 /// One filament slot in an `ams_mapping`, in plate filament order.

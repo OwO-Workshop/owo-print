@@ -63,6 +63,55 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Standard padded base64 decoder (RFC 4648) using std only.
+///
+/// Rejects non-base64 bytes, unaligned lengths, and malformed padding.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_owned());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == bytes.len();
+        let a = b64_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_owned())?;
+        let b = b64_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_owned())?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        if (c_pad || d_pad) && !is_last {
+            return Err("unexpected base64 padding before end".to_owned());
+        }
+        if c_pad && !d_pad {
+            return Err("invalid base64 padding".to_owned());
+        }
+        out.push((a << 2) | (b >> 4));
+        if !c_pad {
+            let c = b64_val(chunk[2]).ok_or_else(|| "invalid base64 character".to_owned())?;
+            out.push((b << 4) | (c >> 2));
+            if !d_pad {
+                let d = b64_val(chunk[3]).ok_or_else(|| "invalid base64 character".to_owned())?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn b64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
 /// Replaces every dotted-quad IPv4 literal with `<printer>` so backend errors never leak LAN IPs.
 #[must_use]
 pub fn scrub_ipv4(text: &str) -> String {

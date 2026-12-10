@@ -226,7 +226,7 @@ fn hello_and_register_validate_against_owo_ctl_schemas() -> TestResult {
     let (_stream, reg) = accept_and_register(&listener)?;
     assert_eq!(reg.service_id, "print");
     assert!(reg.direct_socket_path.is_some());
-    assert_eq!(reg.abilities.commands.len(), 34);
+    assert_eq!(reg.abilities.commands.len(), 37);
     assert!(
         reg.abilities
             .events
@@ -580,22 +580,30 @@ fn events_bounded_4kib_and_rule_036_data_plane_enforced() -> TestResult {
     assert!(scan_json_for_secrets(&json!({ "note": fake_token })).is_err());
     assert!(scan_json_for_secrets(&json!({ "access_code": "12345678" })).is_err());
 
-    // Data-plane sanitizer strips camera JPEG & plate PNG ("thumbnail") from owod.sock responses.
+    // Data-plane sanitizer persists camera JPEG & plate PNG to 0600 ArtifactRef files off owod.sock.
+    let art_dir = TestDir::new()?;
+    let artifacts_path = art_dir.path().join("artifacts");
     let mut cam = Map::new();
     cam.insert("data_url".to_owned(), json!("data:image/jpeg;base64,AAAA"));
     cam.insert("sha256".to_owned(), json!("abcd"));
-    let sanitized = sanitize_ctl_output("print.get_camera_frame", cam);
+    let sanitized = sanitize_ctl_output("print.get_camera_frame", cam, &artifacts_path)?;
     assert!(sanitized.get("data_url").is_none());
-    assert_eq!(sanitized.get("data_plane_omitted"), Some(&json!(true)));
+    let cam_art = sanitized
+        .get("artifact")
+        .ok_or("missing camera ArtifactRef")?;
+    assert_eq!(cam_art["mime_type"], json!("image/jpeg"));
+    assert_eq!(cam_art["byte_len"], json!(3));
 
     let mut preview = Map::new();
     preview.insert("thumbnail".to_owned(), json!("data:image/png;base64,BBBB"));
-    let sanitized_preview = sanitize_ctl_output("print.get_plate_preview", preview);
+    let sanitized_preview =
+        sanitize_ctl_output("print.get_plate_preview", preview, &artifacts_path)?;
     assert!(sanitized_preview.get("thumbnail").is_none());
-    assert_eq!(
-        sanitized_preview.get("thumbnail_omitted"),
-        Some(&json!(true))
-    );
+    let prev_art = sanitized_preview
+        .get("artifact")
+        .ok_or("missing preview ArtifactRef")?;
+    assert_eq!(prev_art["mime_type"], json!("image/png"));
+    assert_eq!(prev_art["byte_len"], json!(3));
 
     // Verify wire-level SECRET_REJECTED on command.invoke.
     let dir = TestDir::new()?;

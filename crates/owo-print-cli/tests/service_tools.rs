@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// Tools that run directly without staging an approval.
-const READ_TOOLS: [&str; 13] = [
+const READ_TOOLS: [&str; 22] = [
     "owo_print_list_printers",
     "owo_print_get_status",
     "owo_print_get_ams_vortek",
@@ -47,10 +47,22 @@ const READ_TOOLS: [&str; 13] = [
     "owo_print_list_files",
     "owo_print_list_slices",
     "owo_print_slice_model",
+    "owo_print_get_job",
+    "owo_print_probe_slicer",
+    "owo_print_inspect_model",
     "owo_print_cad_to_plate",
     "owo_print_inspect_3mf",
     "owo_print_get_approval",
+    "owo_print_version",
+    "owo_print_health",
+    "owo_print_fleet_list",
+    "owo_print_fleet_test",
+    "owo_print_validate_ip",
+    "owo_print_validate_id",
 ];
+
+/// Local non-physical config write tools (outside queue).
+const CONFIG_WRITE_TOOLS: [&str; 1] = ["owo_print_fleet_set_default"];
 
 /// Tools that must only ever stage an approval card, never touch the printer.
 const PHYSICAL_TOOLS: [&str; 8] = [
@@ -116,16 +128,17 @@ fn passes_owo_control_normalization(name: &str) -> bool {
 }
 
 #[test]
-fn catalog_has_exactly_the_27_wire_names_with_strict_schemas_and_classification() {
+fn catalog_has_exactly_the_37_wire_names_with_strict_schemas_and_classification() {
     let tools = catalog::tools();
     let names: BTreeSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     let expected: BTreeSet<&str> = READ_TOOLS
         .iter()
+        .chain(&CONFIG_WRITE_TOOLS)
         .chain(&PHYSICAL_TOOLS)
         .chain(&QUEUE_TOOLS)
         .copied()
         .collect();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 37);
     assert_eq!(names, expected);
     for tool in &tools {
         assert!(
