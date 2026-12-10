@@ -502,6 +502,7 @@ name = "owo-print-bambu"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "md-5",
  "owo-print-core",
  "rcgen",
  "rumqttc",
@@ -518,6 +519,7 @@ name = "owo-print-cli"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "core-foundation",
  "libc",
  "owo-ctl",
  "owo-print-bambu",

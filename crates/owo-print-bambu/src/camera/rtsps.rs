@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::camera::legacy_6000::JPEG_SOI;
 use crate::camera::{
@@ -2224,139 +2224,17 @@ fn generate_digest_cnonce(nonce: &str, nc: u32) -> String {
 /// Pure-Rust RFC 1321 MD5 returning 32 lowercase hex characters in a zeroizing string.
 ///
 /// Used exclusively for RFC 2617 HTTP Digest auth against local LAN RTSPS (LIVE555) cameras;
-/// all intermediate state and padded message buffers are zeroized before return.
+/// the raw digest buffer is zeroized before return.
 fn md5_hex(input: &[u8]) -> Zeroizing<String> {
-    const SHIFT: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76a_a478,
-        0xe8c7_b756,
-        0x2420_70db,
-        0xc1bd_ceee,
-        0xf57c_0faf,
-        0x4787_c62a,
-        0xa830_4613,
-        0xfd46_9501,
-        0x6980_98d8,
-        0x8b44_f7af,
-        0xffff_5bb1,
-        0x895c_d7be,
-        0x6b90_1122,
-        0xfd98_7193,
-        0xa679_438e,
-        0x49b4_0821,
-        0xf61e_2562,
-        0xc040_b340,
-        0x265e_5a51,
-        0xe9b6_c7aa,
-        0xd62f_105d,
-        0x0244_1453,
-        0xd8a1_e681,
-        0xe7d3_fbc8,
-        0x21e1_cde6,
-        0xc337_07d6,
-        0xf4d5_0d87,
-        0x455a_14ed,
-        0xa9e3_e905,
-        0xfcef_a3f8,
-        0x676f_02d9,
-        0x8d2a_4c8a,
-        0xfffa_3942,
-        0x8771_f681,
-        0x6d9d_6122,
-        0xfde5_380c,
-        0xa4be_ea44,
-        0x4bde_cfa9,
-        0xf6bb_4b60,
-        0xbebf_bc70,
-        0x289b_7ec6,
-        0xeaa1_27fa,
-        0xd4ef_3085,
-        0x0488_1d05,
-        0xd9d4_d039,
-        0xe6db_99e5,
-        0x1fa2_7cf8,
-        0xc4ac_5665,
-        0xf429_2244,
-        0x432a_ff97,
-        0xab94_23a7,
-        0xfc93_a039,
-        0x655b_59c3,
-        0x8f0c_cc92,
-        0xffef_f47d,
-        0x8584_5dd1,
-        0x6fa8_7e4f,
-        0xfe2c_e6e0,
-        0xa301_4314,
-        0x4e08_11a1,
-        0xf753_7e82,
-        0xbd3a_f235,
-        0x2ad7_d2bb,
-        0xeb86_d391,
-    ];
+    use md5::{Digest, Md5};
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let pad_zeros = (56usize.wrapping_sub((input.len() + 1) % 64)) % 64;
-    let total_len = input.len() + 1 + pad_zeros + 8;
-    let mut padded = Zeroizing::new(Vec::with_capacity(total_len));
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    padded.resize(input.len() + 1 + pad_zeros, 0);
-    padded.extend_from_slice(&bit_len.to_le_bytes());
-
-    let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    let mut m = [0u32; 16];
-
-    for chunk in padded.as_chunks::<64>().0 {
-        for (idx, word) in m.iter_mut().enumerate() {
-            let base = idx * 4;
-            *word = u32::from_le_bytes([
-                chunk[base],
-                chunk[base + 1],
-                chunk[base + 2],
-                chunk[base + 3],
-            ]);
-        }
-
-        let [mut a, mut b, mut c, mut d] = state;
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | (!b & d), i),
-                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let next_b = b.wrapping_add(
-                a.wrapping_add(f)
-                    .wrapping_add(K[i])
-                    .wrapping_add(m[g])
-                    .rotate_left(SHIFT[i]),
-            );
-            a = d;
-            d = c;
-            c = b;
-            b = next_b;
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-    }
-
+    let digest: Zeroizing<[u8; 16]> = Zeroizing::new(Md5::digest(input).into());
     let mut out = Zeroizing::new(String::with_capacity(32));
-    for word in state {
-        for byte in word.to_le_bytes() {
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0x0F)]));
-        }
+    for byte in digest.iter().copied() {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0F)]));
     }
-    state.zeroize();
-    m.zeroize();
     out
 }
 
