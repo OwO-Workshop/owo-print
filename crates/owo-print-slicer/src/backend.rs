@@ -23,6 +23,7 @@ use crate::discovery::{SlicerBinary, SlicerKind, has_control_or_nul};
 use crate::error::SlicerError;
 use crate::inspect::{InspectOptions, SlicedArchiveManifest, inspect_3mf_with_options};
 use crate::pgroup::{GroupSlot, caught_signal, install_signal_forwarding, kill_group};
+use crate::profiles::flatten_presets_for_bundle;
 
 /// Default wall-clock timeout for a headless slice invocation (300 seconds).
 pub const DEFAULT_SLICE_TIMEOUT_SECS: u64 = 300;
@@ -588,7 +589,8 @@ impl CliSlicerBackend {
         if let Some(tmp) = tmpdir_override {
             env.push(("TMPDIR", tmp.as_os_str().to_owned()));
         }
-        run_bounded(&self.binary.path, argv, &env, None, timeout).map_err(|err| match err {
+        // Run in the private staging dir when slicing so BambuStudio's `result.json` does not litter cwd.
+        run_bounded(&self.binary.path, argv, &env, tmpdir_override, timeout).map_err(|err| match err {
             SlicerError::ProcessFailed {
                 exit_code,
                 signal,
@@ -782,10 +784,11 @@ impl SlicerBackend for CliSlicerBackend {
 
     fn inspect_model(&self, model_path: &Path) -> Result<ModelInfo, SlicerError> {
         validate_existing_regular_file(model_path, "model_path")?;
+        let staging_dir = StagingDir::create(self.staging_root.as_deref())?;
         let argv = ArgvBuilder::new(BatchAction::Info)
             .input_models(vec![model_path.to_path_buf()])
             .build()?;
-        let capture = self.run_command(&argv, self.probe_timeout, None)?;
+        let capture = self.run_command(&argv, self.probe_timeout, Some(staging_dir.path()))?;
         let raw_output = if !capture.stdout.trim().is_empty() {
             capture.stdout
         } else {
@@ -822,10 +825,19 @@ impl SlicerBackend for CliSlicerBackend {
             .as_deref()
             .or(self.staging_root.as_deref());
         let staging_dir = StagingDir::create(staging_base)?;
+        let (settings_files, filament_files) = flatten_presets_for_bundle(
+            &self.binary.path,
+            &request.settings_files,
+            &request.filament_files,
+            staging_dir.path(),
+        )?;
+        let mut effective_request = request.clone();
+        effective_request.settings_files = settings_files;
+        effective_request.filament_files = filament_files;
 
         let export_filename = DEFAULT_EXPORT_FILENAME.to_owned();
         let argv = ArgvBuilder::from_slice_request(
-            request,
+            &effective_request,
             staging_dir.path().to_path_buf(),
             export_filename.clone(),
         )
