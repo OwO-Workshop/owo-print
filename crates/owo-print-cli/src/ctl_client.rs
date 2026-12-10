@@ -843,11 +843,15 @@ fn run_connected_session(
     {
         let id = next_req_id;
         next_req_id = next_req_id.saturating_add(2);
-        let _ = tx.send(Envelope::Req {
-            id,
-            method: "event.subscribe".to_owned(),
-            params,
-        });
+        let _sent = send_frame(
+            &tx,
+            Envelope::Req {
+                id,
+                method: "event.subscribe".to_owned(),
+                params,
+            },
+            "event.subscribe",
+        );
     }
 
     // Wire metadata-only approval lifecycle notifications before advertising `owod_connected`
@@ -872,7 +876,9 @@ fn run_connected_session(
     let mut last_health_status = publish_health_and_readiness(&tx, &initial_service);
     let mut state_tracker = StatePublishTracker::new(config.state_debounce);
     for frame in state_tracker.collect_updates(&initial_service, Instant::now(), true) {
-        let _ = tx.send(frame);
+        if !send_frame(&tx, frame, "initial state.publish") {
+            break;
+        }
     }
 
     let mut last_heartbeat = Instant::now();
@@ -898,15 +904,21 @@ fn run_connected_session(
             if let Ok(params) = to_map(&updated_reg) {
                 let id = next_req_id;
                 next_req_id = next_req_id.saturating_add(2);
-                let _ = tx.send(Envelope::Req {
-                    id,
-                    method: "register".to_owned(),
-                    params,
-                });
+                let _sent = send_frame(
+                    &tx,
+                    Envelope::Req {
+                        id,
+                        method: "register".to_owned(),
+                        params,
+                    },
+                    "register",
+                );
             }
             last_health_status = publish_health_and_readiness(&tx, &svc);
             for frame in state_tracker.collect_updates(&svc, Instant::now(), true) {
-                let _ = tx.send(frame);
+                if !send_frame(&tx, frame, "reload state.publish") {
+                    break;
+                }
             }
             state_dirty.store(false, Ordering::Release);
             last_heartbeat = Instant::now();
@@ -931,7 +943,9 @@ fn run_connected_session(
         if dirty || last_state_publish_poll.elapsed() >= config.state_poll_interval {
             let svc = live.snapshot();
             for frame in state_tracker.collect_updates(&svc, Instant::now(), false) {
-                let _ = tx.send(frame);
+                if !send_frame(&tx, frame, "periodic state.publish") {
+                    break;
+                }
             }
             last_state_publish_poll = Instant::now();
         }
@@ -959,7 +973,7 @@ fn run_connected_session(
 
         match env {
             Envelope::Ping { ts_ms } => {
-                let _ = tx.send(Envelope::Pong { ts_ms });
+                let _sent = send_frame(&tx, Envelope::Pong { ts_ms }, "pong");
             }
             Envelope::Pong { .. } | Envelope::ResOk { .. } | Envelope::ResErr { .. } => {}
             Envelope::Req { id, method, params } => {
@@ -1108,12 +1122,16 @@ fn publish_health_and_readiness(
         last_error: None,
     };
     if let Ok(params) = to_map(&health) {
-        let _ = tx.send(Envelope::Notify {
-            method: "health.report".to_owned(),
-            seq: None,
-            ts_ms,
-            params,
-        });
+        let _sent = send_frame(
+            tx,
+            Envelope::Notify {
+                method: "health.report".to_owned(),
+                seq: None,
+                ts_ms,
+                params,
+            },
+            "health.report",
+        );
     }
 
     let readiness_params = UpdateReadinessParams {
@@ -1122,12 +1140,16 @@ fn publish_health_and_readiness(
         busy_reason: (readiness == ReadinessState::Busy).then(|| "active_print_job".to_owned()),
     };
     if let Ok(params) = to_map(&readiness_params) {
-        let _ = tx.send(Envelope::Notify {
-            method: "update.readiness".to_owned(),
-            seq: None,
-            ts_ms,
-            params,
-        });
+        let _sent = send_frame(
+            tx,
+            Envelope::Notify {
+                method: "update.readiness".to_owned(),
+                seq: None,
+                ts_ms,
+                params,
+            },
+            "update.readiness",
+        );
     }
 
     (status, readiness)
@@ -1207,12 +1229,16 @@ fn handle_update_drain(
         busy_reason: Some("update_drain".to_owned()),
     };
     if let Ok(map) = to_map(&readiness) {
-        let _ = tx.send(Envelope::Notify {
-            method: "update.readiness".to_owned(),
-            seq: None,
-            ts_ms: Some(system_unix_ms()),
-            params: map,
-        });
+        let _sent = send_frame(
+            tx,
+            Envelope::Notify {
+                method: "update.readiness".to_owned(),
+                seq: None,
+                ts_ms: Some(system_unix_ms()),
+                params: map,
+            },
+            "update.readiness (draining)",
+        );
     }
 
     let result = UpdateDrainResult {
@@ -1709,17 +1735,25 @@ fn make_error(code: ErrorCode, msg: impl AsRef<str>) -> ErrorObject {
     ErrorObject::new(code, bounded)
 }
 
+fn send_frame(tx: &Sender<Envelope>, frame: Envelope, context: &str) -> bool {
+    if let Err(err) = tx.send(frame) {
+        eprintln!("owo-printd: owod-ctl outbound channel closed while sending {context}: {err}");
+        return false;
+    }
+    true
+}
+
 fn send_result(tx: &Sender<Envelope>, id: u64, res: Result<Map<String, Value>, ErrorObject>) {
     match res {
         Ok(result) => {
-            let _ = tx.send(Envelope::ResOk { id, result });
+            let _sent = send_frame(tx, Envelope::ResOk { id, result }, "response ok");
         }
         Err(error) => send_err(tx, id, error),
     }
 }
 
 fn send_err(tx: &Sender<Envelope>, id: u64, error: ErrorObject) {
-    let _ = tx.send(Envelope::ResErr { id, error });
+    let _sent = send_frame(tx, Envelope::ResErr { id, error }, "response err");
 }
 
 fn value_to_output_map(value: Value) -> Map<String, Value> {
