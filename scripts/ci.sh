@@ -14,6 +14,9 @@ if [ "$(wc -l < LICENSE | tr -d ' ')" -ne 201 ]; then
   exit 1
 fi
 
+echo "==> Running ADR-0001 override ratchet gate"
+python3 scripts/check-override-ratchet.py
+
 echo "==> Running ADR-0002 privacy leak gate"
 if git grep -nE '(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|BEGIN .* PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9]{10,}|sk-proj-[A-Za-z0-9]{10,})' -- ':!scripts/ci.sh' ':!.owo-spec/**'; then
   echo "ERROR: ADR-0002 privacy leak detected!" >&2
