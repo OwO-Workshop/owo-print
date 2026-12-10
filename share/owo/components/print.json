@@ -8,6 +8,13 @@
   "direct_socket": "~/Library/Application Support/owo/print/control.sock",
   "config_file": "print.toml",
   "config_schema_path": "share/owo/schemas/print.schema.json",
+  "ui_surface": {
+    "surface": "print",
+    "title": "OwO Print",
+    "description": "Local LAN slicer, printer telemetry & safety-gated print jobs",
+    "bundle_dir": "share/owo/ui/print",
+    "icon": "owo-print.svg"
+  },
   "default_policy_tier": "allow",
   "purge_metadata": {
     "runtime_dir": "print",
