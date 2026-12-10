@@ -373,3 +373,62 @@ fn mcp_callers_cannot_name_a_build_script() -> TestResult {
     assert!(slicer.recorded()?.is_empty(), "no slice ran");
     Ok(())
 }
+
+#[test]
+fn cad_to_plate_accepts_model_in_allowed_input_root_and_rejects_outside() -> TestResult {
+    let dir = TestDir::new()?;
+    let (mut service, _sim, _slicer) = setup(&dir)?;
+    let ext_root = TestDir::new()?;
+    let outside = TestDir::new()?;
+    let ext_pad = ext_root.path().join("hw/owo-pad");
+    write_file(&ext_pad.join("mcad-manifest.json"), PAD_MANIFEST.as_bytes())?;
+    for rel in [
+        "pcbway/06-dock-test-coupon/OWO-PAD-COUPON-001.step",
+        "pcbway/06-dock-test-coupon/OWO-PAD-COUPON-001.stl",
+    ] {
+        write_file(&ext_pad.join(rel), b"solid dummy\n")?;
+    }
+    let outside_manifest = write_file(
+        &outside.path().join("mcad-manifest.json"),
+        PAD_MANIFEST.as_bytes(),
+    )?;
+
+    // Without allowed_input_roots, external workspace manifest is rejected.
+    let before = service.call(
+        "owo_print_cad_to_plate",
+        json!({
+            "printer_id": "h2c-desk",
+            "manifest": ext_pad.join("mcad-manifest.json"),
+            "parts": ["OWO-PAD-COUPON-001"],
+            "output_path": "before.gcode.3mf",
+            "slots": ["2=ext"],
+        }),
+    );
+    assert!(before.is_error, "unconfigured external root must fail");
+
+    // Once configured, external workspace manifest succeeds while outside dir still fails.
+    service.fleet.slicer.allowed_input_roots = vec![ext_root.path().to_path_buf()];
+    ok_json(&service.call(
+        "owo_print_cad_to_plate",
+        json!({
+            "printer_id": "h2c-desk",
+            "manifest": ext_pad.join("mcad-manifest.json"),
+            "parts": ["OWO-PAD-COUPON-001"],
+            "output_path": "ext-ok.gcode.3mf",
+            "slots": ["2=ext"],
+        }),
+    ))?;
+
+    let rejected = service.call(
+        "owo_print_cad_to_plate",
+        json!({
+            "printer_id": "h2c-desk",
+            "manifest": outside_manifest,
+            "parts": ["OWO-PAD-COUPON-001"],
+            "output_path": "ext-bad.gcode.3mf",
+            "slots": ["2=ext"],
+        }),
+    );
+    assert!(rejected.is_error, "file outside allowed roots must fail");
+    Ok(())
+}

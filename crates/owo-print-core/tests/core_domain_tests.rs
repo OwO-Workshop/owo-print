@@ -1030,3 +1030,77 @@ fn every_parsed_vortek_holder_label_round_trips_through_serde()
     }
     Ok(())
 }
+
+#[test]
+fn slicer_allowed_input_roots_and_data_dir_validation() -> Result<(), Box<dyn std::error::Error>> {
+    // Omitted fields default to empty / None.
+    let default_cfg = FleetConfig::from_toml("schema_version = 1\n")?;
+    assert!(default_cfg.slicer.allowed_input_roots.is_empty());
+    assert!(default_cfg.slicer.data_dir.is_none());
+
+    // Valid non-system absolute paths are accepted.
+    let valid = FleetConfig::from_toml(
+        r#"
+schema_version = 1
+
+[slicer]
+allowed_input_roots = ["/opt/cad-workspace", "/mnt/projects"]
+data_dir = "/opt/slicer-data"
+"#,
+    )?;
+    assert_eq!(valid.slicer.allowed_input_roots.len(), 2);
+    assert_eq!(
+        valid.slicer.data_dir.as_deref(),
+        Some(std::path::Path::new("/opt/slicer-data"))
+    );
+
+    // Every disallowed path class fails closed for both allowed_input_roots and data_dir.
+    let bad_paths = [
+        "",
+        "relative/dir",
+        "/",
+        "/opt/workspace/../etc",
+        "/opt/bad\npath",
+        "/System",
+        "/System/Library",
+        "/etc",
+        "/private/etc",
+        "/var",
+        "/private/var/folders",
+        "/usr",
+        "/usr/local",
+        "/bin",
+        "/sbin",
+        "/Library",
+        "/Library/Preferences",
+        "/dev",
+    ];
+    for bad in bad_paths {
+        let root_toml = format!("schema_version = 1\n[slicer]\nallowed_input_roots = [{bad:?}]\n");
+        assert!(
+            FleetConfig::from_toml(&root_toml).is_err(),
+            "expected allowed_input_roots to reject {bad:?}"
+        );
+        let data_toml = format!("schema_version = 1\n[slicer]\ndata_dir = {bad:?}\n");
+        assert!(
+            FleetConfig::from_toml(&data_toml).is_err(),
+            "expected data_dir to reject {bad:?}"
+        );
+    }
+
+    // Overlong path (> 512 bytes) fails closed.
+    let overlong = format!("/opt/{}", "a".repeat(520));
+    let overlong_toml =
+        format!("schema_version = 1\n[slicer]\nallowed_input_roots = [{overlong:?}]\n");
+    assert!(FleetConfig::from_toml(&overlong_toml).is_err());
+
+    // More than 16 roots fails closed.
+    let many: Vec<String> = (0..17).map(|i| format!("\"/opt/root-{i}\"")).collect();
+    let many_toml = format!(
+        "schema_version = 1\n[slicer]\nallowed_input_roots = [{}]\n",
+        many.join(", ")
+    );
+    assert!(FleetConfig::from_toml(&many_toml).is_err());
+
+    Ok(())
+}

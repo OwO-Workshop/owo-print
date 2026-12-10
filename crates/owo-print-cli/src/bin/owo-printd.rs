@@ -21,6 +21,7 @@ use owo_print_cli::daemon::{
 };
 use owo_print_cli::fleet_cmd;
 use owo_print_cli::ipc::{LAUNCHD_CONTROL_SOCKET_NAME, UnixIpcListener};
+use owo_print_cli::launchagent::{install_aqua_launchagent, logs_dir, render_aqua_plist};
 use owo_print_cli::mux_bridge::spawn_mux_bridge_with_gate;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
@@ -41,6 +42,8 @@ USAGE:
 
 OPTIONS:
   --launchd                    Adopt the launchd-activated control.sock file descriptor
+  --install-launchagent        Install the macOS Aqua LaunchAgent plist into ~/Library/LaunchAgents
+  --print-launchagent          Print the macOS Aqua LaunchAgent plist to stdout without writing
   --pair-keychain <PRINTER_ID> Store a printer's Access Code (or Moonraker API key) directly
                                in the macOS Keychain via hidden prompt / stdin (never argv/IPC)
   -V, --version                Show version information
@@ -61,6 +64,10 @@ enum DaemonAction {
     Help,
     /// Interactively store a printer's Access Code in macOS Keychain and exit 0.
     PairKeychain(String),
+    /// Install the macOS Aqua LaunchAgent plist into `~/Library/LaunchAgents` and exit 0.
+    InstallLaunchAgent,
+    /// Print the rendered macOS Aqua LaunchAgent plist to stdout and exit 0.
+    PrintLaunchAgent,
 }
 
 /// Gap between plate-watch sweeps of printers with a `Printing` plate.
@@ -92,6 +99,8 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<DaemonActio
     match collected.as_slice() {
         [] => Ok(DaemonAction::Serve { launchd: false }),
         [flag] if flag == "--launchd" => Ok(DaemonAction::Serve { launchd: true }),
+        [flag] if flag == "--install-launchagent" => Ok(DaemonAction::InstallLaunchAgent),
+        [flag] if flag == "--print-launchagent" => Ok(DaemonAction::PrintLaunchAgent),
         [flag] if flag == "-V" || flag == "--version" => Ok(DaemonAction::Version),
         [flag] if flag == "-h" || flag == "--help" => Ok(DaemonAction::Help),
         [flag, id] if flag == "--pair-keychain" => Ok(DaemonAction::PairKeychain(id.clone())),
@@ -99,7 +108,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<DaemonActio
             Err("--pair-keychain requires <PRINTER_ID>".to_owned())
         }
         _ => Err(
-            "unrecognized arguments (usage: owo-printd [--launchd | --pair-keychain <PRINTER_ID> | --version | --help])"
+            "unrecognized arguments (usage: owo-printd [--launchd | --install-launchagent | --print-launchagent | --pair-keychain <PRINTER_ID> | --version | --help])"
                 .to_owned(),
         ),
     }
@@ -163,6 +172,29 @@ fn run() -> Result<(), String> {
             let store = MacOsKeychainStore::new();
             let msg = pair_keychain_with(&raw_id, &fleet, &store, fleet_cmd::prompt_access_code)?;
             print!("{msg}");
+            return Ok(());
+        }
+        DaemonAction::InstallLaunchAgent => {
+            let paths = Paths::from_env().map_err(|err| err.to_string())?;
+            let exe = std::env::current_exe()
+                .and_then(|p| p.canonicalize())
+                .map_err(|err| format!("failed to resolve owo-printd executable path: {err}"))?;
+            let dest = install_aqua_launchagent(&paths, &exe)?;
+            println!("installed Aqua LaunchAgent plist: {}", dest.display());
+            println!("load in your Aqua GUI session with:");
+            println!(
+                "  launchctl bootstrap \"gui/$(id -u)\" \"{}\"",
+                dest.display()
+            );
+            return Ok(());
+        }
+        DaemonAction::PrintLaunchAgent => {
+            let paths = Paths::from_env().map_err(|err| err.to_string())?;
+            let exe = std::env::current_exe()
+                .and_then(|p| p.canonicalize())
+                .map_err(|err| format!("failed to resolve owo-printd executable path: {err}"))?;
+            let plist = render_aqua_plist(&exe, &logs_dir(&paths))?;
+            print!("{plist}");
             return Ok(());
         }
         DaemonAction::Serve { launchd } => launchd,
@@ -337,6 +369,14 @@ mod tests {
         assert_eq!(
             parse_cli_args(args(&["--launchd"])),
             Ok(DaemonAction::Serve { launchd: true })
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--install-launchagent"])),
+            Ok(DaemonAction::InstallLaunchAgent)
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--print-launchagent"])),
+            Ok(DaemonAction::PrintLaunchAgent)
         );
         assert_eq!(
             parse_cli_args(args(&["--version"])),

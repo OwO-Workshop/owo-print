@@ -904,3 +904,140 @@ fn slicer_config_drives_discovery_kind_and_timeout() -> TestResult {
     assert!(slicer_from_config(&missing.slicer).is_err());
     Ok(())
 }
+
+#[test]
+fn slice_model_accepts_allowed_input_roots_forwards_data_dir_and_rejects_escapes() -> TestResult {
+    let dir = TestDir::new()?;
+    let home = dir.path().join("home");
+    let workspace = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    let data_dir = dir.path().join("slicer-data");
+    for d in [&home, &workspace, &outside, &data_dir] {
+        fs::create_dir_all(d)?;
+    }
+
+    let ok_stl = workspace.join("part.stl");
+    fs::write(&ok_stl, b"solid p\nendsolid p\n")?;
+    let outside_stl = outside.join("secret.stl");
+    fs::write(&outside_stl, b"solid s\nendsolid s\n")?;
+    let link_in_ws = workspace.join("link.stl");
+    symlink(&ok_stl, &link_in_ws)?;
+    let escape_dir = workspace.join("escape");
+    symlink(&outside, &escape_dir)?;
+
+    let mut cfg = fleet()?;
+    cfg.slicer.allowed_input_roots = vec![workspace.clone()];
+    cfg.slicer.data_dir = Some(data_dir.clone());
+
+    let paths = Paths::rooted_at(&home);
+    let mut service = PrintService::new(cfg, &paths);
+    let slicer = Arc::new(RecordingSlicer {
+        requests: Mutex::new(Vec::new()),
+        gate: None,
+    });
+    service.slicer = Some(slicer.clone());
+
+    // Regular file inside configured allowed_input_roots succeeds and forwards data_dir.
+    let res = service.call(
+        "owo_print_slice_model",
+        json!({
+            "input_models": [ok_stl.to_string_lossy()],
+            "output_path": "ws-part.gcode.3mf",
+        }),
+    );
+    assert!(
+        !res.is_error,
+        "expected allowed root slice to succeed: {res:?}"
+    );
+    let recorded = slicer.recorded()?;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].input_models, vec![ok_stl.canonicalize()?]);
+    assert_eq!(recorded[0].data_dir, Some(data_dir.canonicalize()?));
+
+    // File outside both $HOME and allowed_input_roots is rejected.
+    let outside_res = service.call(
+        "owo_print_slice_model",
+        json!({
+            "input_models": [outside_stl.to_string_lossy()],
+            "output_path": "outside.gcode.3mf",
+        }),
+    );
+    assert!(outside_res.is_error, "outside path must fail closed");
+
+    // Direct symlink inside allowed root is rejected.
+    let link_res = service.call(
+        "owo_print_slice_model",
+        json!({
+            "input_models": [link_in_ws.to_string_lossy()],
+            "output_path": "link.gcode.3mf",
+        }),
+    );
+    assert!(link_res.is_error, "symlink file must fail closed");
+
+    // Symlinked directory escaping allowed root is rejected.
+    let escape_res = service.call(
+        "owo_print_slice_model",
+        json!({
+            "input_models": [escape_dir.join("secret.stl").to_string_lossy()],
+            "output_path": "escape.gcode.3mf",
+        }),
+    );
+    assert!(escape_res.is_error, "symlink escape dir must fail closed");
+
+    // `..` traversal is rejected.
+    let traversal = format!("{}/sub/../part.stl", workspace.display());
+    let trav_res = service.call(
+        "owo_print_slice_model",
+        json!({
+            "input_models": [traversal],
+            "output_path": "trav.gcode.3mf",
+        }),
+    );
+    assert!(trav_res.is_error, ".. traversal must fail closed");
+
+    // A symlinked root listed in allowed_input_roots is ignored (fail-closed).
+    let symlink_root = dir.path().join("ws-link");
+    symlink(&workspace, &symlink_root)?;
+    let mut symlink_root_cfg = fleet()?;
+    symlink_root_cfg.slicer.allowed_input_roots = vec![symlink_root];
+    let mut svc_sym_root = PrintService::new(symlink_root_cfg, &paths);
+    svc_sym_root.slicer = Some(Arc::new(RecordingSlicer {
+        requests: Mutex::new(Vec::new()),
+        gate: None,
+    }));
+    let sym_root_res = svc_sym_root.call(
+        "owo_print_slice_model",
+        json!({
+            "input_models": [ok_stl.to_string_lossy()],
+            "output_path": "symroot.gcode.3mf",
+        }),
+    );
+    assert!(
+        sym_root_res.is_error,
+        "symlinked allowed_input_roots entry must fail closed"
+    );
+
+    // A symlinked data_dir fails closed.
+    let symlink_data = dir.path().join("data-link");
+    symlink(&data_dir, &symlink_data)?;
+    let mut symlink_data_cfg = fleet()?;
+    symlink_data_cfg.slicer.allowed_input_roots = vec![workspace];
+    symlink_data_cfg.slicer.data_dir = Some(symlink_data);
+    let mut svc_sym_data = PrintService::new(symlink_data_cfg, &paths);
+    svc_sym_data.slicer = Some(Arc::new(RecordingSlicer {
+        requests: Mutex::new(Vec::new()),
+        gate: None,
+    }));
+    let sym_data_res = svc_sym_data.call(
+        "owo_print_slice_model",
+        json!({
+            "input_models": [ok_stl.to_string_lossy()],
+            "output_path": "symdata.gcode.3mf",
+        }),
+    );
+    assert!(
+        sym_data_res.is_error,
+        "symlinked slicer.data_dir must fail closed"
+    );
+    Ok(())
+}
