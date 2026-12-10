@@ -811,11 +811,35 @@ impl PrinterBackend for MoonrakerBackend {
                 match inner.poll(key.as_ref()).await {
                     Ok(()) if failing => {
                         failing = false;
-                        eprintln!("owo-print: Moonraker at {} answering again", inner.addr);
+                        let mut fields = serde_json::Map::new();
+                        fields.insert(
+                            "addr".to_owned(),
+                            serde_json::Value::String(inner.addr.to_string()),
+                        );
+                        crate::logging::emit(
+                            owo_ctl::logging::LogLevel::Info,
+                            "print::moonraker",
+                            "moonraker.recovered",
+                            fields,
+                        );
                     }
                     Err(err) if !failing => {
                         failing = true;
-                        eprintln!("owo-print: Moonraker poll at {} failed: {err}", inner.addr);
+                        let mut fields = serde_json::Map::new();
+                        fields.insert(
+                            "addr".to_owned(),
+                            serde_json::Value::String(inner.addr.to_string()),
+                        );
+                        fields.insert(
+                            "error".to_owned(),
+                            serde_json::Value::String(err.to_string()),
+                        );
+                        crate::logging::emit(
+                            owo_ctl::logging::LogLevel::Warn,
+                            "print::moonraker",
+                            "moonraker.poll_failed",
+                            fields,
+                        );
                     }
                     _ => {}
                 }

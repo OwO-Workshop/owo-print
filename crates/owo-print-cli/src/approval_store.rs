@@ -110,9 +110,11 @@ impl FileApprovalQueue {
                 continue;
             }
             if let Err(err) = fs::remove_file(entry.path()) {
-                eprintln!(
-                    "owo-printd: could not prune temp card {}: {err}",
-                    entry.path().display()
+                crate::logging::emit_msg(
+                    owo_ctl::logging::LogLevel::Warn,
+                    "print::approvals",
+                    "approvals.prune_temp_failed",
+                    format!("{}: {err}", entry.path().display()),
                 );
             }
         }
@@ -198,7 +200,12 @@ impl FileApprovalQueue {
                     records.push(record);
                 }
                 Ok(None) => {}
-                Err(err) => eprintln!("owo-printd: skipping approval card {stem}: {err}"),
+                Err(err) => crate::logging::emit_msg(
+                    owo_ctl::logging::LogLevel::Warn,
+                    "print::approvals",
+                    "approvals.card_skipped",
+                    format!("{stem}: {err}"),
+                ),
             }
         }
         Ok(records)
@@ -220,7 +227,12 @@ impl FileApprovalQueue {
                 match fs::remove_file(self.card_path(&r.id)) {
                     Ok(()) => false,
                     Err(err) => {
-                        eprintln!("owo-printd: could not prune approval {}: {err}", r.id);
+                        crate::logging::emit_msg(
+                            owo_ctl::logging::LogLevel::Warn,
+                            "print::approvals",
+                            "approvals.prune_failed",
+                            format!("{}: {err}", r.id),
+                        );
                         true
                     }
                 }

@@ -62,7 +62,12 @@ impl PrintService {
             Ok(ok) => ok,
             Err(err) => {
                 if let Err(rm) = fs::remove_file(&staged.local_path) {
-                    eprintln!("owo-printd: could not remove rejected upload copy: {rm}");
+                    crate::logging::emit_msg(
+                        owo_ctl::logging::LogLevel::Warn,
+                        "print::upload",
+                        "upload.cleanup_failed",
+                        rm.to_string(),
+                    );
                 }
                 return Err(err);
             }
@@ -116,7 +121,12 @@ impl PrintService {
                 if let Err(rm) = fs::remove_file(&dest)
                     && rm.kind() != io::ErrorKind::NotFound
                 {
-                    eprintln!("owo-printd: could not remove partial upload copy: {rm}");
+                    crate::logging::emit_msg(
+                        owo_ctl::logging::LogLevel::Warn,
+                        "print::upload",
+                        "upload.cleanup_failed",
+                        rm.to_string(),
+                    );
                 }
                 return Err(format!("file_path: {err}"));
             }
@@ -297,7 +307,12 @@ impl PrintService {
             && let Err(rm) = fs::remove_file(&upload.local_path)
             && rm.kind() != io::ErrorKind::NotFound
         {
-            eprintln!("owo-printd: could not remove staged upload copy: {rm}");
+            crate::logging::emit_msg(
+                owo_ctl::logging::LogLevel::Warn,
+                "print::upload",
+                "upload.cleanup_failed",
+                rm.to_string(),
+            );
         }
     }
 
@@ -424,7 +439,12 @@ impl PrintService {
             if let Some(upload) = &action.upload
                 && let Err(rm) = fs::remove_file(&upload.local_path)
             {
-                eprintln!("owo-printd: could not remove refused upload copy: {rm}");
+                crate::logging::emit_msg(
+                    owo_ctl::logging::LogLevel::Warn,
+                    "print::upload",
+                    "upload.cleanup_failed",
+                    rm.to_string(),
+                );
             }
             return Err(format!(
                 "{} is not supported on klipper-moonraker printers; nothing was staged",
@@ -437,15 +457,22 @@ impl PrintService {
             match self.capture_snapshot(profile) {
                 Ok((snapshot, _)) => action.camera_snapshot = Some(snapshot),
                 Err(err) => {
-                    eprintln!(
-                        "owo-printd: camera unavailable for {}: {err}",
-                        action.printer_id
+                    crate::logging::emit_msg(
+                        owo_ctl::logging::LogLevel::Warn,
+                        "print::camera",
+                        "camera.unavailable",
+                        format!("{}: {err}", action.printer_id),
                     );
                     if self.fleet.safety.require_live_bed_frame && needs_live_bed_frame(&action) {
                         if let Some(upload) = &action.upload
                             && let Err(rm) = fs::remove_file(&upload.local_path)
                         {
-                            eprintln!("owo-printd: could not remove refused upload copy: {rm}");
+                            crate::logging::emit_msg(
+                                owo_ctl::logging::LogLevel::Warn,
+                                "print::upload",
+                                "upload.cleanup_failed",
+                                rm.to_string(),
+                            );
                         }
                         return Err(format!(
                             "camera unavailable ({}) and [safety].require_live_bed_frame is \

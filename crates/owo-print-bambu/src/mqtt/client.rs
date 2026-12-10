@@ -302,6 +302,22 @@ impl BambuMqttClient {
             task,
         });
 
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "addr".to_owned(),
+            serde_json::Value::String(self.config.addr.to_string()),
+        );
+        fields.insert(
+            "serial".to_owned(),
+            serde_json::Value::String(self.config.serial.clone()),
+        );
+        crate::logging::emit(
+            owo_ctl::logging::LogLevel::Info,
+            "print::mqtt",
+            "mqtt.connected",
+            fields,
+        );
+
         Ok(())
     }
 
@@ -323,6 +339,21 @@ impl BambuMqttClient {
             session.shutdown_tx.send_replace(true);
             session.task.abort();
             drop(session);
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "addr".to_owned(),
+                serde_json::Value::String(self.config.addr.to_string()),
+            );
+            fields.insert(
+                "serial".to_owned(),
+                serde_json::Value::String(self.config.serial.clone()),
+            );
+            crate::logging::emit(
+                owo_ctl::logging::LogLevel::Info,
+                "print::mqtt",
+                "mqtt.disconnected",
+                fields,
+            );
         }
 
         self.telemetry_tx.send_replace(None);
@@ -387,7 +418,21 @@ impl BambuMqttClient {
         client
             .publish(&self.request_topic, QoS::AtMostOnce, false, payload)
             .await
-            .map_err(|err| PrintError::ProtocolError(format!("MQTT publish failed: {err}")))
+            .map_err(|err| PrintError::ProtocolError(format!("MQTT publish failed: {err}")))?;
+
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "serial".to_owned(),
+            serde_json::Value::String(self.config.serial.clone()),
+        );
+        fields.insert("seq".to_owned(), serde_json::Value::from(seq));
+        crate::logging::emit(
+            owo_ctl::logging::LogLevel::Debug,
+            "print::mqtt",
+            "mqtt.command_sent",
+            fields,
+        );
+        Ok(())
     }
 
     fn has_live_session(&self) -> Result<bool, PrintError> {

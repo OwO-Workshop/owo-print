@@ -341,7 +341,12 @@ impl Drop for UnixIpcListener {
             && (meta.dev(), meta.ino()) == bound_id
             && let Err(err) = fs::remove_file(&self.path)
         {
-            eprintln!("owo-print: could not remove {}: {err}", self.path.display());
+            crate::logging::emit_msg(
+                owo_ctl::logging::LogLevel::Warn,
+                "print::ipc",
+                "ipc.socket_remove_failed",
+                format!("{}: {err}", self.path.display()),
+            );
         }
     }
 }

@@ -48,6 +48,7 @@ toml_edit = "=0.22.27"
 zeroize = "=1.9.2"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Workspace crates
+owo-ctl = { version = "2.0.0", path = ".owo-spec/crates/owo-ctl" }
 owo-print-bambu = { version = "0.3.0", path = "crates/owo-print-bambu" }
 owo-print-core = { version = "0.3.0", path = "crates/owo-print-core" }
 owo-print-slicer = { version = "0.3.0", path = "crates/owo-print-slicer" }

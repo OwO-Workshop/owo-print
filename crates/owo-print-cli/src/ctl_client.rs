@@ -35,9 +35,9 @@ use sha2::{Digest, Sha256};
 
 use crate::approval_store::{ApprovalSyncEvent, OwodApprovalQueue};
 use crate::ctl_manifest::{
-    CONFIG_PRINT_CHANGED_TOPIC, PRINT_APPROVAL_CHANGED_TOPIC, PRINT_CAPABILITIES,
-    PRINT_JOB_STATE_TOPIC, build_register_params, command_to_legacy_tool, is_async_job_command,
-    is_physical_or_plate_gate,
+    CONFIG_OWO_CHANGED_TOPIC, CONFIG_PRINT_CHANGED_TOPIC, LOGGING_CHANGED_TOPIC,
+    PRINT_APPROVAL_CHANGED_TOPIC, PRINT_CAPABILITIES, PRINT_JOB_STATE_TOPIC, build_register_params,
+    command_to_legacy_tool, is_async_job_command, is_physical_or_plate_gate,
 };
 use crate::ctl_security::{
     ApprovalTokenLedger, check_no_data_plane_blobs, sanitize_ctl_output, scan_json_for_secrets,
@@ -46,11 +46,16 @@ use crate::ctl_security::{
 use crate::daemon::{set_current_thread_utility_qos, slicer_from_config};
 use crate::fleet_cmd::{self, FleetEnv};
 use crate::ipc::{SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION};
+use crate::logging::{
+    MAX_OWO_TOML_BYTES, emit as log_emit, emit_msg as log_msg, emit_to as log_emit_to,
+    load_logging_settings, resolve_level_from_payload,
+};
 use crate::paths::{Paths, SERVICE_NAME};
 use crate::policy::{MAX_POLICY_TOML_BYTES, PolicyConfig, ToolDecision};
 use crate::secure_fs::read_private_file;
 use crate::service::{PrintService, load_fleet};
 use crate::state_publisher::{DEFAULT_STATE_DEBOUNCE, StatePublishTracker};
+use owo_ctl::logging::{LogLevel, OwoLogger};
 
 /// Monotonic counter for async slice/CAD job IDs returned immediately on `owod.sock`.
 static ASYNC_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -96,6 +101,7 @@ enum ConfigDigest {
 struct ReloadState {
     last_print_toml: ConfigDigest,
     last_mcp_policy: ConfigDigest,
+    last_owo_toml: ConfigDigest,
     last_config_changed: HashMap<String, String>,
     generation: u64,
 }
@@ -113,6 +119,7 @@ pub struct LiveService {
     owod_approvals: Option<Arc<OwodApprovalQueue>>,
     owod_connected: Arc<AtomicBool>,
     negotiated_semver: RwLock<Option<String>>,
+    logger: Option<Arc<OwoLogger>>,
     /// Serializes the full check -> load -> swap sequence so concurrent triggers never reorder.
     reload_lock: Mutex<()>,
     reload_state: Mutex<ReloadState>,
@@ -130,6 +137,7 @@ impl LiveService {
         let approvals = Arc::clone(&service.approvals);
         let initial_digest = digest_file(&paths.print_config(), MAX_CONFIG_TOML_BYTES as u64);
         let initial_policy_digest = digest_file(&paths.mcp_policy(), MAX_POLICY_TOML_BYTES);
+        let initial_owo_digest = digest_file(&paths.owo_config(), MAX_OWO_TOML_BYTES);
         Self {
             current: RwLock::new(service),
             paths,
@@ -138,10 +146,12 @@ impl LiveService {
             owod_approvals: None,
             owod_connected: Arc::new(AtomicBool::new(false)),
             negotiated_semver: RwLock::new(None),
+            logger: None,
             reload_lock: Mutex::new(()),
             reload_state: Mutex::new(ReloadState {
                 last_print_toml: initial_digest,
                 last_mcp_policy: initial_policy_digest,
+                last_owo_toml: initial_owo_digest,
                 last_config_changed: HashMap::new(),
                 generation: 1,
             }),
@@ -163,6 +173,7 @@ impl LiveService {
             Arc::clone(&owod_approvals) as Arc<dyn ApprovalQueue>;
         let initial_digest = digest_file(&paths.print_config(), MAX_CONFIG_TOML_BYTES as u64);
         let initial_policy_digest = digest_file(&paths.mcp_policy(), MAX_POLICY_TOML_BYTES);
+        let initial_owo_digest = digest_file(&paths.owo_config(), MAX_OWO_TOML_BYTES);
         Self {
             current: RwLock::new(service),
             paths,
@@ -171,14 +182,24 @@ impl LiveService {
             owod_approvals: Some(owod_approvals),
             owod_connected,
             negotiated_semver: RwLock::new(None),
+            logger: None,
             reload_lock: Mutex::new(()),
             reload_state: Mutex::new(ReloadState {
                 last_print_toml: initial_digest,
                 last_mcp_policy: initial_policy_digest,
+                last_owo_toml: initial_owo_digest,
                 last_config_changed: HashMap::new(),
                 generation: 1,
             }),
         }
+    }
+
+    /// Attaches an explicit [`OwoLogger`] target for live `[logging]` reloads (primarily for
+    /// isolated tests; production falls back to [`OwoLogger::global`]).
+    #[must_use]
+    pub fn with_logger(mut self, logger: Arc<OwoLogger>) -> Self {
+        self.logger = Some(logger);
+        self
     }
 
     /// Shared flag indicating whether `owod.sock` is currently connected and publishing live
@@ -255,7 +276,12 @@ impl LiveService {
         let prev = self.snapshot();
         let (fleet, config_error) = load_fleet(&self.paths.print_config());
         let mut next = if let Some(err) = config_error {
-            eprintln!("owo-printd: hot reload: {err}");
+            log_msg(
+                LogLevel::Warn,
+                "print::config",
+                "config.reload_error",
+                err.clone(),
+            );
             if prev.has_active_print() {
                 // Fail closed on invalid reload without disrupting active prints.
                 let mut preserved = PrintService::new_with_approvals(
@@ -284,14 +310,19 @@ impl LiveService {
                 PrintService::new_with_approvals(fleet, &self.paths, Arc::clone(&self.approvals));
             reloaded.carry_over_live_state_from(&prev);
             for skipped in reloaded.register_backends(Arc::clone(&self.credentials)) {
-                eprintln!("owo-printd: hot reload: {skipped}");
+                log_msg(LogLevel::Warn, "print::config", "printer.skipped", skipped);
             }
             reloaded
         };
         if next.slicer.is_none() {
             match slicer_from_config(&next.fleet.slicer) {
                 Ok(slicer) => next.slicer = Some(Arc::new(slicer)),
-                Err(err) => eprintln!("owo-printd: hot reload: slicing disabled: {err}"),
+                Err(err) => log_msg(
+                    LogLevel::Warn,
+                    "print::slicer",
+                    "slicer.disabled",
+                    err.to_string(),
+                ),
             }
         }
 
@@ -336,7 +367,12 @@ impl LiveService {
             prev.fleet.safety.require_approval_for_physical_actions,
         );
         if let Some(err) = next_policy.policy_error() {
-            eprintln!("owo-printd: hot reload mcp-policy.toml: {err}");
+            log_msg(
+                LogLevel::Warn,
+                "print::policy",
+                "policy.reload_error",
+                err.to_owned(),
+            );
         }
         let mut next = PrintService::new_with_approvals(
             prev.fleet.clone(),
@@ -360,10 +396,87 @@ impl LiveService {
         true
     }
 
+    /// Applies `level` to this service's logger (or [`OwoLogger::global`]) with zero restart.
+    pub fn apply_log_level(&self, level: LogLevel) {
+        let logger: Option<&OwoLogger> = self.logger.as_deref().or_else(|| OwoLogger::global());
+        if let Some(logger) = logger {
+            logger.set_level(level);
+            let mut fields = Map::new();
+            fields.insert("level".to_owned(), Value::String(level.as_str().to_owned()));
+            fields.insert(
+                "effective_level".to_owned(),
+                Value::String(logger.effective_level().as_str().to_owned()),
+            );
+            log_emit_to(
+                logger,
+                LogLevel::Info,
+                "print::logging",
+                "logging.level_updated",
+                fields,
+            );
+        }
+    }
+
+    /// Reloads `~/.config/owo/owo.toml` `[logging]` if its content digest changed and updates
+    /// the active logger level live via [`OwoLogger::set_level`] (`OWO_LOG` still wins).
+    pub fn reload_owo_logging(&self) -> bool {
+        let _guard = match self.reload_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let current_digest = digest_file(&self.paths.owo_config(), MAX_OWO_TOML_BYTES);
+        {
+            let state = match self.reload_state.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            if state.last_owo_toml == current_digest {
+                return false;
+            }
+        }
+
+        let settings = match load_logging_settings(&self.paths.owo_config()) {
+            Ok(s) => s,
+            Err(err) => {
+                log_msg(
+                    LogLevel::Warn,
+                    "print::logging",
+                    "logging.reload_error",
+                    err,
+                );
+                if let Ok(mut state) = self.reload_state.lock() {
+                    state.last_owo_toml = current_digest;
+                }
+                return false;
+            }
+        };
+
+        if let Ok(mut state) = self.reload_state.lock() {
+            state.last_owo_toml = current_digest;
+        }
+        self.apply_log_level(settings.level);
+        true
+    }
+
+    /// Handles an inbound `owod` `logging.changed` payload, applying an inline level when
+    /// provided or re-reading `~/.config/owo/owo.toml` otherwise.
+    pub fn handle_logging_changed(&self, params: &Map<String, Value>) -> bool {
+        if let Some(level) = resolve_level_from_payload(params) {
+            self.apply_log_level(level);
+            return true;
+        }
+        self.reload_owo_logging()
+    }
+
     /// Handles an inbound `owod` `config.changed` notification, deduplicating by `(file, blake3)`
-    /// to suppress echo reloads. Returns `true` if `print.toml` or `mcp-policy.toml` was reloaded.
+    /// to suppress echo reloads. Returns `true` if `print.toml`, `mcp-policy.toml`, or `owo.toml`
+    /// was reloaded.
     pub fn handle_config_changed(&self, params: &ConfigChangedParams) -> bool {
-        if params.file != "print.toml" && params.file != "mcp-policy.toml" {
+        if params.file != "print.toml"
+            && params.file != "mcp-policy.toml"
+            && params.file != "owo.toml"
+        {
             return false;
         }
         {
@@ -383,10 +496,10 @@ impl LiveService {
                 .insert(params.file.clone(), params.blake3.clone());
         }
 
-        if params.file == "mcp-policy.toml" {
-            self.reload_mcp_policy()
-        } else {
-            self.reload_print_toml()
+        match params.file.as_str() {
+            "mcp-policy.toml" => self.reload_mcp_policy(),
+            "owo.toml" => self.reload_owo_logging(),
+            _ => self.reload_print_toml(),
         }
     }
 }
@@ -409,7 +522,12 @@ fn digest_file(path: &Path, max_bytes: u64) -> ConfigDigest {
 pub fn spawn_config_watcher(live: Arc<LiveService>, shutdown: Arc<AtomicBool>) -> JoinHandle<()> {
     thread::spawn(move || {
         if let Err(err) = set_current_thread_utility_qos() {
-            eprintln!("owo-printd: config watcher qos: {err}");
+            log_msg(
+                LogLevel::Warn,
+                "print::config",
+                "watcher.qos_failed",
+                err.to_string(),
+            );
         }
         let config_dir = live.paths().config_dir();
         let mut watcher: Option<DirWatcher> = None;
@@ -418,9 +536,13 @@ pub fn spawn_config_watcher(live: Arc<LiveService>, shutdown: Arc<AtomicBool>) -
                 match DirWatcher::new(&config_dir) {
                     Ok(w) => watcher = Some(w),
                     Err(CtlError::SymlinkRefused(p)) => {
-                        eprintln!(
-                            "owo-printd: config watcher halted: refused symlink at {}",
-                            p.display()
+                        let mut fields = Map::new();
+                        fields.insert("path".to_owned(), Value::String(p.display().to_string()));
+                        log_emit(
+                            LogLevel::Error,
+                            "print::config",
+                            "watcher.symlink_refused",
+                            fields,
                         );
                         return;
                     }
@@ -434,10 +556,28 @@ pub fn spawn_config_watcher(live: Arc<LiveService>, shutdown: Arc<AtomicBool>) -
                 match w.wait_change(Duration::from_millis(500)) {
                     Ok(true) => {
                         if live.reload_print_toml() {
-                            eprintln!("owo-printd: reloaded print.toml via kqueue");
+                            log_msg(
+                                LogLevel::Info,
+                                "print::config",
+                                "config.reloaded",
+                                "print.toml via kqueue",
+                            );
                         }
                         if live.reload_mcp_policy() {
-                            eprintln!("owo-printd: reloaded mcp-policy.toml via kqueue");
+                            log_msg(
+                                LogLevel::Info,
+                                "print::policy",
+                                "policy.reloaded",
+                                "mcp-policy.toml via kqueue",
+                            );
+                        }
+                        if live.reload_owo_logging() {
+                            log_msg(
+                                LogLevel::Info,
+                                "print::logging",
+                                "logging.reloaded",
+                                "owo.toml via kqueue",
+                            );
                         }
                     }
                     Ok(false) => {}
@@ -527,7 +667,12 @@ pub fn spawn_ctl_client(
 
     let join = thread::spawn(move || {
         if let Err(err) = set_current_thread_utility_qos() {
-            eprintln!("owo-printd: owod client qos: {err}");
+            log_msg(
+                LogLevel::Warn,
+                "print::ctl",
+                "ctl.qos_failed",
+                err.to_string(),
+            );
         }
         run_client_loop(live, config, phase_bg, shutdown_bg);
     });
@@ -588,8 +733,11 @@ fn run_client_loop(
             }
             Err(err) => {
                 if is_security_halt_error(&err) {
-                    eprintln!(
-                        "owo-printd: owod.sock client SecurityHalted (fail-closed, no retries): {err}"
+                    log_msg(
+                        LogLevel::Error,
+                        "print::ctl",
+                        "ctl.security_halted",
+                        err.to_string(),
                     );
                     set_phase(&phase, ClientPhase::SecurityHalted);
                     return;
@@ -631,13 +779,21 @@ fn run_client_loop(
             SessionOutcome::Disconnected(err) => {
                 if let Some(ref e) = err {
                     if is_security_halt_error(e) {
-                        eprintln!(
-                            "owo-printd: owod.sock session SecurityHalted (fail-closed, no retries): {e}"
+                        log_msg(
+                            LogLevel::Error,
+                            "print::ctl",
+                            "ctl.session_security_halted",
+                            e.to_string(),
                         );
                         set_phase(&phase, ClientPhase::SecurityHalted);
                         return;
                     }
-                    eprintln!("owo-printd: owod.sock disconnected: {e}");
+                    log_msg(
+                        LogLevel::Warn,
+                        "print::ctl",
+                        "ctl.disconnected",
+                        e.to_string(),
+                    );
                 }
                 set_phase(&phase, ClientPhase::WaitingForHub);
                 let _ = reconnect.on_failure();
@@ -824,7 +980,12 @@ fn run_connected_session(
     let writer_handle = thread::spawn(move || {
         while let Ok(env) = rx.recv() {
             if let Err(err) = write_frame(&mut writer, &env, max_frame_bytes) {
-                eprintln!("owo-printd: owod writer error: {err}");
+                log_msg(
+                    LogLevel::Warn,
+                    "print::ctl",
+                    "ctl.writer_error",
+                    err.to_string(),
+                );
                 writer_failed_bg.store(true, Ordering::Release);
                 break;
             }
@@ -833,10 +994,14 @@ fn run_connected_session(
 
     let mut next_req_id: u64 = 5;
 
-    // Subscribe to `config.print.changed` over `owod.sock` so owod's EVFILT_VNODE config broker
-    // drives hot-reloads with blake3 deduplication.
+    // Subscribe to `config.print.changed`, `config.owo.changed`, and `logging.changed` over
+    // `owod.sock` so owod's EVFILT_VNODE config broker drives hot-reloads with blake3 dedup.
     let sub = EventSubscribeParams {
-        topics: vec![CONFIG_PRINT_CHANGED_TOPIC.to_owned()],
+        topics: vec![
+            CONFIG_PRINT_CHANGED_TOPIC.to_owned(),
+            CONFIG_OWO_CHANGED_TOPIC.to_owned(),
+            LOGGING_CHANGED_TOPIC.to_owned(),
+        ],
     };
     if sub.validate().is_ok()
         && let Ok(params) = to_map(&sub)
@@ -863,7 +1028,12 @@ fn run_connected_session(
         owod_approvals.set_change_hook(Some(Arc::new(move |ev: ApprovalSyncEvent| {
             dirty_hook.store(true, Ordering::Release);
             if let Err(err) = emit_print_approval_changed(&tx_hook, &ev) {
-                eprintln!("owo-printd: dropped invalid print.approval.changed event: {err}");
+                log_msg(
+                    LogLevel::Warn,
+                    "print::ctl",
+                    "ctl.approval_event_dropped",
+                    err,
+                );
             }
         })));
     }
@@ -1007,26 +1177,55 @@ fn run_connected_session(
                 }
             }
             Envelope::Notify { method, params, .. } => match method.as_str() {
-                "config.changed" | "config.print.changed" => {
+                "config.changed" | "config.print.changed" | "config.owo.changed" => {
                     if let Ok(parsed) =
                         serde_json::from_value::<ConfigChangedParams>(Value::Object(params))
                         && parsed.validate().is_ok()
                         && live.handle_config_changed(&parsed)
                     {
-                        eprintln!("owo-printd: reloaded print.toml via {method}");
+                        let mut fields = Map::new();
+                        fields.insert("file".to_owned(), Value::String(parsed.file));
+                        fields.insert("via".to_owned(), Value::String(method));
+                        log_emit(LogLevel::Info, "print::config", "config.reloaded", fields);
+                    }
+                }
+                "logging.changed" => {
+                    if live.handle_logging_changed(&params) {
+                        log_msg(
+                            LogLevel::Info,
+                            "print::logging",
+                            "logging.reloaded",
+                            "via logging.changed",
+                        );
                     }
                 }
                 "event.emit" => {
                     if let Ok(ev) = serde_json::from_value::<EventEmitParams>(Value::Object(params))
-                        && (ev.topic == CONFIG_PRINT_CHANGED_TOPIC
+                    {
+                        if ev.topic == LOGGING_CHANGED_TOPIC {
+                            if live.handle_logging_changed(&ev.payload) {
+                                log_msg(
+                                    LogLevel::Info,
+                                    "print::logging",
+                                    "logging.reloaded",
+                                    "via event.emit logging.changed",
+                                );
+                            }
+                        } else if (ev.topic == CONFIG_PRINT_CHANGED_TOPIC
+                            || ev.topic == CONFIG_OWO_CHANGED_TOPIC
                             || ev.topic == "config.changed"
                             || ev.topic == "config.mcp_policy.changed")
-                        && let Ok(parsed) =
-                            serde_json::from_value::<ConfigChangedParams>(Value::Object(ev.payload))
-                        && parsed.validate().is_ok()
-                        && live.handle_config_changed(&parsed)
-                    {
-                        eprintln!("owo-printd: reloaded {} via {}", parsed.file, ev.topic);
+                            && let Ok(parsed) = serde_json::from_value::<ConfigChangedParams>(
+                                Value::Object(ev.payload),
+                            )
+                            && parsed.validate().is_ok()
+                            && live.handle_config_changed(&parsed)
+                        {
+                            let mut fields = Map::new();
+                            fields.insert("file".to_owned(), Value::String(parsed.file));
+                            fields.insert("via".to_owned(), Value::String(ev.topic));
+                            log_emit(LogLevel::Info, "print::config", "config.reloaded", fields);
+                        }
                     }
                 }
                 "hub.draining" => {
@@ -1445,7 +1644,7 @@ fn dispatch_async_job(
         }
 
         if let Err(err) = emit_print_job_state(&tx, payload) {
-            eprintln!("owo-printd: dropped invalid print.job.state event: {err}");
+            log_msg(LogLevel::Warn, "print::ctl", "ctl.job_event_dropped", err);
         }
     });
 }
@@ -1737,7 +1936,10 @@ fn make_error(code: ErrorCode, msg: impl AsRef<str>) -> ErrorObject {
 
 fn send_frame(tx: &Sender<Envelope>, frame: Envelope, context: &str) -> bool {
     if let Err(err) = tx.send(frame) {
-        eprintln!("owo-printd: owod-ctl outbound channel closed while sending {context}: {err}");
+        let mut fields = Map::new();
+        fields.insert("context".to_owned(), Value::String(context.to_owned()));
+        fields.insert("error".to_owned(), Value::String(err.to_string()));
+        log_emit(LogLevel::Warn, "print::ctl", "ctl.outbound_closed", fields);
         return false;
     }
     true

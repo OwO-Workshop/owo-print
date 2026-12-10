@@ -81,21 +81,37 @@ pub fn serve_next(
 ) -> Result<Option<JoinHandle<()>>, IpcError> {
     let (stream, peer) = listener.accept_verified()?;
     let Some(permit) = gate.try_enter() else {
-        eprintln!(
-            "owo-printd: refused peer pid={:?}: connection limit reached",
-            peer.pid
+        let mut fields = serde_json::Map::new();
+        fields.insert("pid".to_owned(), serde_json::Value::from(peer.pid));
+        crate::logging::emit(
+            owo_ctl::logging::LogLevel::Warn,
+            "print::ipc",
+            "ipc.peer_refused_limit",
+            fields,
         );
         return Ok(None);
     };
     stream.set_read_timeout(Some(io_timeout))?;
     stream.set_write_timeout(Some(io_timeout))?;
     // uid is omitted: verify_peer already pinned it to euid.
-    eprintln!("owo-printd: peer pid={:?}", peer.pid);
+    let mut fields = serde_json::Map::new();
+    fields.insert("pid".to_owned(), serde_json::Value::from(peer.pid));
+    crate::logging::emit(
+        owo_ctl::logging::LogLevel::Debug,
+        "print::ipc",
+        "ipc.peer_connected",
+        fields,
+    );
     let service = Arc::clone(service);
     Ok(Some(thread::spawn(move || {
         let _permit = permit;
         if let Err(err) = serve_rpc_connection(stream, &peer, service.as_ref()) {
-            eprintln!("owo-printd: connection closed: {err}");
+            crate::logging::emit_msg(
+                owo_ctl::logging::LogLevel::Debug,
+                "print::ipc",
+                "ipc.connection_closed",
+                err.to_string(),
+            );
         }
     })))
 }

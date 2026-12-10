@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use owo_ctl::logging::LogLevel;
 use owo_ctl::{PollInterest, wait_ready};
 use owo_print_cli::approval_store::OwodApprovalQueue;
 use owo_print_cli::ctl_client::{
@@ -22,6 +23,7 @@ use owo_print_cli::daemon::{
 use owo_print_cli::fleet_cmd;
 use owo_print_cli::ipc::{LAUNCHD_CONTROL_SOCKET_NAME, UnixIpcListener};
 use owo_print_cli::launchagent::{install_aqua_launchagent, logs_dir, render_aqua_plist};
+use owo_print_cli::logging::{emit as log_emit, emit_msg as log_msg, init_global_logger};
 use owo_print_cli::mux_bridge::spawn_mux_bridge_with_gate;
 use owo_print_cli::paths::Paths;
 use owo_print_cli::service::{PrintService, load_fleet};
@@ -200,13 +202,19 @@ fn run() -> Result<(), String> {
         DaemonAction::Serve { launchd } => launchd,
     };
     let paths = Paths::from_env().map_err(|err| err.to_string())?;
+    let _logger = init_global_logger(&paths);
     let (fleet, config_error) = load_fleet(&paths.print_config());
     // A bad socket_path stops the daemon rather than binding somewhere the user didn't ask.
     let paths = paths
         .with_socket_path(fleet.daemon.socket_path.as_deref())
         .map_err(|err| err.to_string())?;
     if let Some(ref err) = config_error {
-        eprintln!("owo-printd: {err}");
+        log_msg(
+            LogLevel::Warn,
+            "print::config",
+            "config.load_error",
+            err.clone(),
+        );
     }
     let credentials: Arc<dyn CredentialStore> = Arc::new(MacOsKeychainStore::new());
     let owod_connected = Arc::new(AtomicBool::new(false));
@@ -223,11 +231,24 @@ fn run() -> Result<(), String> {
     );
     service.config_error = config_error;
     for skipped in service.register_backends(Arc::clone(&credentials)) {
-        eprintln!("owo-printd: {skipped}");
+        log_msg(LogLevel::Warn, "print::fleet", "printer.skipped", skipped);
     }
     match slicer_from_config(&service.fleet.slicer) {
-        Ok(slicer) => service.slicer = Some(Arc::new(slicer)),
-        Err(err) => eprintln!("owo-printd: slicing disabled: {err}"),
+        Ok(slicer) => {
+            service.slicer = Some(Arc::new(slicer));
+            log_msg(
+                LogLevel::Info,
+                "print::slicer",
+                "slicer.ready",
+                "slicer backend initialized",
+            );
+        }
+        Err(err) => log_msg(
+            LogLevel::Warn,
+            "print::slicer",
+            "slicer.disabled",
+            err.to_string(),
+        ),
     }
 
     let listener = if launchd {
@@ -236,7 +257,17 @@ fn run() -> Result<(), String> {
     } else {
         UnixIpcListener::bind(&paths.socket()).map_err(|err| err.to_string())?
     };
-    eprintln!("owo-printd: listening on {}", listener.path().display());
+    let mut listen_fields = serde_json::Map::new();
+    listen_fields.insert(
+        "socket_path".to_owned(),
+        serde_json::Value::String(listener.path().display().to_string()),
+    );
+    log_emit(
+        LogLevel::Info,
+        "print::daemon",
+        "daemon.listening",
+        listen_fields,
+    );
 
     let service = Arc::new(service);
     let live = Arc::new(LiveService::new_with_owod(
@@ -254,7 +285,12 @@ fn run() -> Result<(), String> {
         let stop = Arc::clone(&shutdown);
         thread::spawn(move || {
             if let Err(err) = set_current_thread_utility_qos() {
-                eprintln!("owo-printd: idle reaper qos: {err}");
+                log_msg(
+                    LogLevel::Warn,
+                    "print::reaper",
+                    "reaper.qos_failed",
+                    err.to_string(),
+                );
             }
             let mut last = None;
             while !stop.load(Ordering::Acquire) {
@@ -264,7 +300,7 @@ fn run() -> Result<(), String> {
                 }
                 let svc = reaper.snapshot();
                 if let Some(err) = new_error(&mut last, svc.disconnect_idle(idle).err()) {
-                    eprintln!("owo-printd: idle reaper: {err}");
+                    log_msg(LogLevel::Warn, "print::reaper", "reaper.error", err);
                 }
             }
         });
@@ -274,7 +310,12 @@ fn run() -> Result<(), String> {
     let watch_stop = Arc::clone(&shutdown);
     thread::spawn(move || {
         if let Err(err) = set_current_thread_utility_qos() {
-            eprintln!("owo-printd: plate watch qos: {err}");
+            log_msg(
+                LogLevel::Warn,
+                "print::plate",
+                "plate_watch.qos_failed",
+                err.to_string(),
+            );
         }
         let (mut last, mut last_printers) = (None, None);
         while !watch_stop.load(Ordering::Acquire) {
@@ -290,10 +331,15 @@ fn run() -> Result<(), String> {
                 .filter(|s| !s.printer_errors.is_empty())
                 .map(|s| s.printer_errors.join("; "));
             if let Some(err) = new_error(&mut last, sweep.err()) {
-                eprintln!("owo-printd: plate watch: {err}");
+                log_msg(LogLevel::Warn, "print::plate", "plate_watch.error", err);
             }
             if let Some(err) = new_error(&mut last_printers, printers) {
-                eprintln!("owo-printd: plate watch for {err}");
+                log_msg(
+                    LogLevel::Warn,
+                    "print::plate",
+                    "plate_watch.printer_error",
+                    err,
+                );
             }
         }
     });
@@ -306,7 +352,12 @@ fn run() -> Result<(), String> {
             Arc::clone(&shutdown),
         )),
         Err(err) => {
-            eprintln!("owo-printd: owod.sock client disabled (standalone mode): {err}");
+            log_msg(
+                LogLevel::Info,
+                "print::ctl",
+                "ctl.standalone_mode",
+                err.to_string(),
+            );
             None
         }
     };
@@ -335,19 +386,34 @@ fn run() -> Result<(), String> {
                 if let Err(err) =
                     serve_next(&listener, &current_service, &gate, CONNECTION_IO_TIMEOUT)
                 {
-                    eprintln!("owo-printd: rejected connection: {err}");
+                    log_msg(
+                        LogLevel::Warn,
+                        "print::ipc",
+                        "ipc.connection_rejected",
+                        err.to_string(),
+                    );
                     // Avoid a hot loop if accept keeps failing (e.g. fd exhaustion).
                     thread::sleep(Duration::from_millis(50));
                 }
             }
             Ok(_) => {}
             Err(err) => {
-                eprintln!("owo-printd: accept poll error: {err}");
+                log_msg(
+                    LogLevel::Warn,
+                    "print::ipc",
+                    "ipc.accept_poll_error",
+                    err.to_string(),
+                );
                 thread::sleep(Duration::from_millis(50));
             }
         }
     }
-    eprintln!("owo-printd: drained cleanly, exiting 0");
+    log_msg(
+        LogLevel::Info,
+        "print::daemon",
+        "daemon.shutdown",
+        "drained cleanly, exiting 0",
+    );
     Ok(())
 }
 

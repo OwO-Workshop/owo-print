@@ -338,9 +338,11 @@ pub(super) fn prune_older_than(dir: &Path, age: Duration) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) => {
-            eprintln!(
-                "owo-printd: could not list {} for pruning: {err}",
-                dir.display()
+            crate::logging::emit_msg(
+                owo_ctl::logging::LogLevel::Warn,
+                "print::storage",
+                "storage.prune_list_failed",
+                format!("{}: {err}", dir.display()),
             );
             return;
         }
@@ -350,9 +352,11 @@ pub(super) fn prune_older_than(dir: &Path, age: Duration) {
             m.is_file() && m.modified().ok().and_then(|t| t.elapsed().ok()) > Some(age)
         });
         if stale && let Err(err) = fs::remove_file(entry.path()) {
-            eprintln!(
-                "owo-printd: could not prune {}: {err}",
-                entry.path().display()
+            crate::logging::emit_msg(
+                owo_ctl::logging::LogLevel::Warn,
+                "print::storage",
+                "storage.prune_remove_failed",
+                format!("{}: {err}", entry.path().display()),
             );
         }
     }

@@ -85,6 +85,18 @@ impl Paths {
         self.config_dir().join("mcp-policy.toml")
     }
 
+    /// `~/.config/owo/owo.toml` (shared OwO Control hub configuration including `[logging]`).
+    #[must_use]
+    pub fn owo_config(&self) -> PathBuf {
+        self.config_dir().join("owo.toml")
+    }
+
+    /// `~/Library/Logs/OwO` (canonical `0700` structured JSONL log directory).
+    #[must_use]
+    pub fn logs_dir(&self) -> PathBuf {
+        self.home.join("Library").join("Logs").join("OwO")
+    }
+
     /// `~/Library/Application Support/owo`, shared by every OwO product.
     fn support_dir(&self) -> PathBuf {
         self.home

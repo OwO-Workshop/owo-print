@@ -348,7 +348,7 @@ impl PrintService {
             if let Some(backend) = self.backends.get(id)
                 && let Err(err) = rt.block_on(backend.disconnect())
             {
-                eprintln!("owo-printd: idle disconnect of '{id}' failed: {err}");
+                crate::logging::warn("print::reaper", "idle_disconnect", format!("{id}: {err}"));
             }
         }
         Ok(stale.len())
