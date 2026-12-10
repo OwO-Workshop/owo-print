@@ -405,14 +405,15 @@ where
 
 #[cfg(target_os = "macos")]
 fn discover_usb_serial_candidates() -> Vec<UsbSerialCandidate> {
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    use std::ffi::{CString, c_char, c_void};
     use std::ptr;
 
     const IO_MAIN_PORT_DEFAULT: u32 = 0;
     const IO_RETURN_SUCCESS: i32 = 0;
     const IO_REGISTRY_ITERATE_PARENTS_RECURSIVELY: u32 = 0x0000_0003;
-    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const CF_NUMBER_SINT32_TYPE: isize = 3;
 
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
@@ -439,28 +440,6 @@ fn discover_usb_serial_candidates() -> Vec<UsbSerialCandidate> {
         ) -> *const c_void;
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFStringCreateWithBytes(
-            alloc: *const c_void,
-            bytes: *const u8,
-            num_bytes: isize,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> *const c_void;
-        fn CFStringGetTypeID() -> usize;
-        fn CFNumberGetTypeID() -> usize;
-        fn CFGetTypeID(cf: *const c_void) -> usize;
-        fn CFStringGetCString(
-            the_string: *const c_void,
-            buffer: *mut c_char,
-            buffer_size: isize,
-            encoding: u32,
-        ) -> u8;
-        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
-        fn CFRelease(cf: *const c_void);
-    }
-
     struct IoGuard(u32);
     impl Drop for IoGuard {
         fn drop(&mut self) {
@@ -473,69 +452,15 @@ fn discover_usb_serial_candidates() -> Vec<UsbSerialCandidate> {
         }
     }
 
-    struct CfGuard(*const c_void);
-    impl Drop for CfGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned CoreFoundation reference acquired via Create/Search.
-                unsafe {
-                    CFRelease(self.0);
-                }
-            }
-        }
+    fn cf_to_string(cf: Option<CFType>) -> Option<String> {
+        cf.and_then(|obj| obj.downcast::<CFString>())
+            .map(|s| s.to_string())
     }
 
-    fn make_cf_string(s: &str) -> Option<CfGuard> {
-        let len = isize::try_from(s.len()).ok()?;
-        // SAFETY: `s.as_ptr()` is valid for `len` UTF-8 bytes; returned CFString is owned.
-        let ptr = unsafe {
-            CFStringCreateWithBytes(ptr::null(), s.as_ptr(), len, CF_STRING_ENCODING_UTF8, 0)
-        };
-        (!ptr.is_null()).then_some(CfGuard(ptr))
-    }
-
-    fn cf_to_string(cf: *const c_void) -> Option<String> {
-        if cf.is_null() {
-            return None;
-        }
-        // SAFETY: `cf` is non-null; check CoreFoundation runtime type before calling CFStringGetCString.
-        unsafe {
-            if CFGetTypeID(cf) != CFStringGetTypeID() {
-                return None;
-            }
-            let mut buf = [0u8; 512];
-            let ok = CFStringGetCString(
-                cf,
-                buf.as_mut_ptr().cast::<c_char>(),
-                isize::try_from(buf.len()).ok()?,
-                CF_STRING_ENCODING_UTF8,
-            );
-            if ok == 0 {
-                return None;
-            }
-            CStr::from_ptr(buf.as_ptr().cast::<c_char>())
-                .to_str()
-                .ok()
-                .map(str::to_owned)
-        }
-    }
-
-    fn cf_to_u16(cf: *const c_void) -> Option<u16> {
-        if cf.is_null() {
-            return None;
-        }
-        // SAFETY: `cf` is non-null; check CoreFoundation runtime type before reading SInt32.
-        unsafe {
-            if CFGetTypeID(cf) != CFNumberGetTypeID() {
-                return None;
-            }
-            let mut val: i32 = 0;
-            let ok = CFNumberGetValue(cf, CF_NUMBER_SINT32_TYPE, (&raw mut val).cast::<c_void>());
-            if ok == 0 {
-                return None;
-            }
-            u16::try_from(val).ok()
-        }
+    fn cf_to_u16(cf: Option<CFType>) -> Option<u16> {
+        cf.and_then(|obj| obj.downcast::<CFNumber>())
+            .and_then(|n| n.to_i32())
+            .and_then(|v| u16::try_from(v).ok())
     }
 
     let Ok(class_name) = CString::new("IOSerialBSDClient") else {
@@ -544,14 +469,10 @@ fn discover_usb_serial_candidates() -> Vec<UsbSerialCandidate> {
     let Ok(plane_name) = CString::new("IOService") else {
         return Vec::new();
     };
-    let (Some(callout_key), Some(vid_key), Some(pid_key), Some(prod_key)) = (
-        make_cf_string("IOCalloutDevice"),
-        make_cf_string("idVendor"),
-        make_cf_string("idProduct"),
-        make_cf_string("USB Product Name"),
-    ) else {
-        return Vec::new();
-    };
+    let callout_key = CFString::new("IOCalloutDevice");
+    let vid_key = CFString::new("idVendor");
+    let pid_key = CFString::new("idProduct");
+    let prod_key = CFString::new("USB Product Name");
 
     let mut iterator: u32 = 0;
     // SAFETY: `IOServiceMatching` transfers ownership of the matching dict to `IOServiceGetMatchingServices`.
@@ -576,45 +497,50 @@ fn discover_usb_serial_candidates() -> Vec<UsbSerialCandidate> {
         }
         let entry_guard = IoGuard(entry);
 
-        // SAFETY: `entry_guard.0` and CF keys are valid; returned CF objects are wrapped in `CfGuard`.
-        let path = unsafe {
-            let cf = IORegistryEntryCreateCFProperty(entry_guard.0, callout_key.0, ptr::null(), 0);
-            let guard = CfGuard(cf);
-            cf_to_string(guard.0)
+        // SAFETY: `entry_guard.0` and `callout_key` are valid; non-null return is owned under the Create Rule.
+        let path_cf = unsafe {
+            let ptr = IORegistryEntryCreateCFProperty(
+                entry_guard.0,
+                callout_key.as_concrete_TypeRef().cast::<c_void>(),
+                ptr::null(),
+                0,
+            );
+            (!ptr.is_null()).then(|| CFType::wrap_under_create_rule(ptr))
         };
-        let Some(path) = path else {
+        let Some(path) = cf_to_string(path_cf) else {
             continue;
         };
 
-        // SAFETY: recursive parent search on `IOService` plane; returned CF objects wrapped in `CfGuard`.
-        let (vid, pid, product) = unsafe {
-            let vid_cf = CfGuard(IORegistryEntrySearchCFProperty(
+        // SAFETY: recursive parent search on `IOService` plane; non-null returns are owned under the Create Rule.
+        let (vid_cf, pid_cf, prod_cf) = unsafe {
+            let vid_ptr = IORegistryEntrySearchCFProperty(
                 entry_guard.0,
                 plane_name.as_ptr(),
-                vid_key.0,
+                vid_key.as_concrete_TypeRef().cast::<c_void>(),
                 ptr::null(),
                 IO_REGISTRY_ITERATE_PARENTS_RECURSIVELY,
-            ));
-            let pid_cf = CfGuard(IORegistryEntrySearchCFProperty(
+            );
+            let pid_ptr = IORegistryEntrySearchCFProperty(
                 entry_guard.0,
                 plane_name.as_ptr(),
-                pid_key.0,
+                pid_key.as_concrete_TypeRef().cast::<c_void>(),
                 ptr::null(),
                 IO_REGISTRY_ITERATE_PARENTS_RECURSIVELY,
-            ));
-            let prod_cf = CfGuard(IORegistryEntrySearchCFProperty(
+            );
+            let prod_ptr = IORegistryEntrySearchCFProperty(
                 entry_guard.0,
                 plane_name.as_ptr(),
-                prod_key.0,
+                prod_key.as_concrete_TypeRef().cast::<c_void>(),
                 ptr::null(),
                 IO_REGISTRY_ITERATE_PARENTS_RECURSIVELY,
-            ));
+            );
             (
-                cf_to_u16(vid_cf.0),
-                cf_to_u16(pid_cf.0),
-                cf_to_string(prod_cf.0),
+                (!vid_ptr.is_null()).then(|| CFType::wrap_under_create_rule(vid_ptr)),
+                (!pid_ptr.is_null()).then(|| CFType::wrap_under_create_rule(pid_ptr)),
+                (!prod_ptr.is_null()).then(|| CFType::wrap_under_create_rule(prod_ptr)),
             )
         };
+        let (vid, pid, product) = (cf_to_u16(vid_cf), cf_to_u16(pid_cf), cf_to_string(prod_cf));
         if let (Some(vid), Some(pid)) = (vid, pid) {
             out.push(UsbSerialCandidate {
                 path,

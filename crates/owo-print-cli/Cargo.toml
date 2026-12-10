@@ -34,6 +34,9 @@ toml.workspace = true
 toml_edit.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation.workspace = true
+
 [dev-dependencies]
 async-trait.workspace = true
 owo-print-core = { workspace = true, features = ["test-loopback"] }
