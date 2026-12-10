@@ -1,0 +1,7 @@
+{
+  "max_unsafe_blocks": 47,
+  "max_handrolled_md5_cf": 2,
+  "max_silent_tx_drops": 11,
+  "max_rtsps_file_loc": 2679,
+  "max_service_file_loc": 2482
+}
