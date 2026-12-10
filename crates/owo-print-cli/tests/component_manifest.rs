@@ -177,6 +177,36 @@ fn component_manifest_conforms_to_spec_schema_and_runtime_paths() -> TestResult 
     assert_eq!(config_schema_path, "share/owo/schemas/print.schema.json");
     assert!(!has_parent_traversal(config_schema_path));
 
+    // ui_surface declares canonical OwO Print surface metadata for One Master UI Shell discovery
+    let ui_surface_obj = manifest["ui_surface"]
+        .as_object()
+        .ok_or("ui_surface must be an object")?;
+    assert_no_additional_properties(ui_surface_obj, &schema["$defs"]["uiSurface"], "ui_surface")?;
+    let ui_surface = ui_surface_obj["surface"]
+        .as_str()
+        .ok_or("ui_surface.surface must be a string")?;
+    assert_eq!(ui_surface, "print");
+    assert!(is_valid_component_slug(ui_surface));
+    let ui_title = ui_surface_obj["title"]
+        .as_str()
+        .ok_or("ui_surface.title must be a string")?;
+    assert_eq!(ui_title, "OwO Print");
+    assert!(!ui_title.is_empty() && ui_title.len() <= 64);
+    let ui_desc = ui_surface_obj["description"]
+        .as_str()
+        .ok_or("ui_surface.description must be a string")?;
+    assert!(!ui_desc.is_empty() && ui_desc.len() <= 256);
+    let ui_bundle_dir = ui_surface_obj["bundle_dir"]
+        .as_str()
+        .ok_or("ui_surface.bundle_dir must be a string")?;
+    assert!(!ui_bundle_dir.is_empty() && ui_bundle_dir.len() <= 512);
+    assert!(!has_parent_traversal(ui_bundle_dir));
+    let ui_icon = ui_surface_obj["icon"]
+        .as_str()
+        .ok_or("ui_surface.icon must be a string")?;
+    assert_eq!(ui_icon, "owo-print.svg");
+    assert!(!has_parent_traversal(ui_icon));
+
     // default_policy_tier is default-open ("allow") and valid per schema enum
     let tier = manifest["default_policy_tier"]
         .as_str()
