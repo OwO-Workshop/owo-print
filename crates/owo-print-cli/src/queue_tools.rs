@@ -195,6 +195,18 @@ impl PrintService {
         let printer = &record.action.printer_id;
         let was = QueueStore::new(self.queue_file.clone())
             .update(|q| q.confirm_plate_cleared(printer, record.id.as_str()))?;
+        let mut fields = serde_json::Map::new();
+        fields.insert("printer_id".to_owned(), Value::String(printer.to_string()));
+        fields.insert(
+            "previous_state".to_owned(),
+            Value::String(was.label().to_owned()),
+        );
+        crate::logging::emit(
+            owo_ctl::logging::LogLevel::Info,
+            "print::plate",
+            "plate.cleared",
+            fields,
+        );
         Ok(format!(
             "plate on {printer} confirmed clear ({} -> ready)",
             was.label()
@@ -269,12 +281,29 @@ impl PrintService {
                     // The printer reported the start (or its end): a plate-clear may follow.
                     if changed {
                         self.in_flight().remove(id);
+                        let mut fields = serde_json::Map::new();
+                        fields.insert("printer_id".to_owned(), Value::String(id.to_string()));
+                        fields.insert(
+                            "gcode_state".to_owned(),
+                            Value::String(state.as_str().to_owned()),
+                        );
+                        crate::logging::emit(
+                            owo_ctl::logging::LogLevel::Info,
+                            "print::plate",
+                            "plate.state_changed",
+                            fields,
+                        );
                     }
                 }),
             None => Ok(()),
         });
         if let Err(err) = observed {
-            eprintln!("owo-printd: plate gate for '{id}': {err}");
+            crate::logging::emit_msg(
+                owo_ctl::logging::LogLevel::Warn,
+                "print::plate",
+                "plate.observe_failed",
+                format!("{id}: {err}"),
+            );
         }
         true
     }
@@ -446,7 +475,12 @@ impl PrintService {
             .ok_or("staged card has no upload")?;
         if upload.sha256_hex != job.sha256_hex || upload.size_bytes != job.size_bytes {
             if let Err(err) = self.resolve_approval(&id, ApprovalDecision::Deny, false) {
-                eprintln!("owo-printd: could not deny mismatched card {id}: {err}");
+                crate::logging::emit_msg(
+                    owo_ctl::logging::LogLevel::Warn,
+                    "print::queue",
+                    "queue.deny_mismatched_failed",
+                    format!("{id}: {err}"),
+                );
             }
             return Err(restore(format!(
                 "{} changed since it was queued (sha256 mismatch); card {id} denied, remove and re-add it",

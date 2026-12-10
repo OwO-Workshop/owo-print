@@ -122,7 +122,12 @@ impl PrintService {
                                 .is_none_or(|at| at.elapsed() > MAX_TELEMETRY_AGE) =>
                         {
                             if let Err(err) = self.refresh_telemetry(profile) {
-                                eprintln!("owo-printd: stale telemetry not refreshed: {err}");
+                                crate::logging::emit_msg(
+                                    owo_ctl::logging::LogLevel::Warn,
+                                    "print::approvals",
+                                    "telemetry.refresh_failed",
+                                    err,
+                                );
                             }
                         }
                         Some(_) => {}
@@ -202,7 +207,12 @@ impl PrintService {
             // The printer already acted, so a lost outcome is logged rather than reported as a
             // failure the human might "retry".
             if let Err(err) = self.approvals.record_outcome(&id, outcome) {
-                eprintln!("owo-printd: could not record outcome for {id}: {err}");
+                crate::logging::emit_msg(
+                    owo_ctl::logging::LogLevel::Warn,
+                    "print::approvals",
+                    "approvals.record_outcome_failed",
+                    format!("{id}: {err}"),
+                );
             }
             result.map(|_| ())
         } else {
@@ -443,7 +453,12 @@ impl PrintService {
                         .is_none_or(|at| at.elapsed() > MAX_TELEMETRY_AGE) =>
                 {
                     if let Err(err) = self.refresh_telemetry(profile) {
-                        eprintln!("owo-printd: stale telemetry not refreshed: {err}");
+                        crate::logging::emit_msg(
+                            owo_ctl::logging::LogLevel::Warn,
+                            "print::approvals",
+                            "telemetry.refresh_failed",
+                            err,
+                        );
                     }
                 }
                 Some(_) => {}
@@ -757,7 +772,12 @@ impl PrintService {
             && let Err(err) = fs::remove_file(&upload.local_path)
             && err.kind() != io::ErrorKind::NotFound
         {
-            eprintln!("owo-printd: could not remove closed upload copy: {err}");
+            crate::logging::emit_msg(
+                owo_ctl::logging::LogLevel::Warn,
+                "print::approvals",
+                "upload.cleanup_failed",
+                err.to_string(),
+            );
         }
     }
 

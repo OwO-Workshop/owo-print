@@ -26,6 +26,12 @@ pub const PRINT_APPROVAL_CHANGED_TOPIC: &str = "print.approval.changed";
 /// Canonical `owod` config change topic for `print.toml`.
 pub const CONFIG_PRINT_CHANGED_TOPIC: &str = "config.print.changed";
 
+/// Canonical `owod` config change topic for `owo.toml`.
+pub const CONFIG_OWO_CHANGED_TOPIC: &str = "config.owo.changed";
+
+/// Canonical `owod` topic emitted when `[logging]` levels change.
+pub const LOGGING_CHANGED_TOPIC: &str = "logging.changed";
+
 /// Capabilities advertised by `owo-printd` in `hello` and `register`.
 pub const PRINT_CAPABILITIES: &[&str] = &[
     "abilities.register",

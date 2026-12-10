@@ -256,7 +256,12 @@ fn test(config: &Path, id: &str, credentials: Arc<dyn CredentialStore>) -> Resul
         rt.block_on(backend.disconnect())
             .map_err(|err| err.to_string())
     }) {
-        eprintln!("warning: disconnect from '{}' failed: {err}", profile.id);
+        crate::logging::emit_msg(
+            owo_ctl::logging::LogLevel::Warn,
+            "print::fleet",
+            "fleet.disconnect_failed",
+            format!("{}: {err}", profile.id),
+        );
     }
     let telemetry = probe.map_err(|err| format!("printer '{}': {err}", profile.id))?;
     Ok(format!(

@@ -229,7 +229,12 @@ where
     let client = match UnixMuxControlClient::from_config(paths, &config) {
         Ok(client) => client,
         Err(err) => {
-            eprintln!("owo-printd: mux_bridge disabled: {err}");
+            crate::logging::emit_msg(
+                owo_ctl::logging::LogLevel::Warn,
+                "print::mux_bridge",
+                "mux_bridge.disabled",
+                err.to_string(),
+            );
             return None;
         }
     };
@@ -237,7 +242,12 @@ where
     let mut controller = MuxBridgeController::new(config, client);
     Some(thread::spawn(move || {
         if let Err(err) = set_current_thread_utility_qos() {
-            eprintln!("owo-printd: mux_bridge qos: {err}");
+            crate::logging::emit_msg(
+                owo_ctl::logging::LogLevel::Warn,
+                "print::mux_bridge",
+                "mux_bridge.qos_failed",
+                err.to_string(),
+            );
         }
         let mut last_err = None;
         while !shutdown.load(Ordering::Acquire) {
@@ -254,7 +264,12 @@ where
             let inputs = snapshot_bridge_inputs(&service);
             let err = controller.sync(&inputs, now);
             if let Some(msg) = new_error(&mut last_err, err) {
-                eprintln!("owo-printd: mux_bridge: {msg}");
+                crate::logging::emit_msg(
+                    owo_ctl::logging::LogLevel::Warn,
+                    "print::mux_bridge",
+                    "mux_bridge.sync_error",
+                    msg,
+                );
             }
             thread::sleep(poll_interval);
         }

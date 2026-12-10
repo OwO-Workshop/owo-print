@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod camera;
 pub mod ftps;
+mod logging;
 pub mod moonraker;
 pub mod mqtt;
 pub mod tls;

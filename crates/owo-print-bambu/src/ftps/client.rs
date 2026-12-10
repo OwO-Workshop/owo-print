@@ -236,6 +236,26 @@ impl BambuFtpsUploader {
         drop(data_tls);
         self.finish_transfer(session, "STOR completion").await?;
 
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "addr".to_owned(),
+            serde_json::Value::String(self.config.addr.to_string()),
+        );
+        fields.insert(
+            "remote_path".to_owned(),
+            serde_json::Value::String(resolved.remote_path.clone()),
+        );
+        fields.insert(
+            "bytes_written".to_owned(),
+            serde_json::Value::from(bytes_written),
+        );
+        crate::logging::emit(
+            owo_ctl::logging::LogLevel::Info,
+            "print::ftps",
+            "ftps.upload_completed",
+            fields,
+        );
+
         Ok(UploadedProjectFile {
             remote_path: resolved.remote_path,
             project_url: resolved.project_url,

@@ -331,6 +331,25 @@ impl BambuCameraStreamer {
             *guard = Some(fp);
         }
 
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "addr".to_owned(),
+            serde_json::Value::String(self.config.addr.to_string()),
+        );
+        fields.insert(
+            "protocol".to_owned(),
+            serde_json::Value::String(match self.resolved_protocol() {
+                ResolvedCameraProtocol::Rtsps322 => "rtsps_322".to_owned(),
+                ResolvedCameraProtocol::LegacyJpeg6000 => "legacy_6000".to_owned(),
+            }),
+        );
+        crate::logging::emit(
+            owo_ctl::logging::LogLevel::Info,
+            "print::camera",
+            "camera.stream_started",
+            fields,
+        );
+
         Ok(stream)
     }
 }
