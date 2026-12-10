@@ -18,14 +18,15 @@ use std::time::{Duration, Instant};
 
 use common::{FLEET_TOML, SimBackend, TestDir, TestResult, fleet};
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult,
-    ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode,
-    ErrorObject, EventEmitParams, HelloParams, HelloResult, HelloSnapshot, MAX_EVENT_PAYLOAD_BYTES,
-    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION_STR, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, ProtocolCompat,
-    ProtocolVersion, RegisterParams, RegisterResult, RiskTier, ServerConfig, ThemePreset,
-    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, read_frame,
-    write_frame,
+    AbilityManifest, BackoffConfig, CAPABILITY_LIFECYCLE, ClientIdentity, CommandInvokeParams,
+    CommandInvokeResult, ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener,
+    Envelope, ErrorCode, ErrorObject, EventEmitParams, HelloParams, HelloResult, HelloSnapshot,
+    LifecycleCloseWindowsParams, LifecycleCloseWindowsResult, LifecycleQuitParams,
+    LifecycleQuitResult, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    MIN_PROTOCOL_VERSION_STR, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    PeerAuthPolicy, PeerRole, ProtocolCompat, ProtocolVersion, RegisterParams, RegisterResult,
+    RiskTier, ServerConfig, ThemePreset, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
+    UpdatePrepareResult, read_frame, write_frame,
 };
 use owo_print_cli::ctl_client::{
     ClientPhase, CtlClientConfig, LiveService, spawn_config_watcher, spawn_ctl_client,
@@ -1411,5 +1412,342 @@ fn ctl_handshake_rejects_incompatible_hub_without_register() -> TestResult {
     assert_ne!(handle.phase(), ClientPhase::Connected);
 
     handle.stop();
+    Ok(())
+}
+
+#[test]
+fn hello_and_register_advertise_lifecycle_capability_and_close_windows_preserves_telemetry()
+-> TestResult {
+    let dir = TestDir::new()?;
+    let owod_sock = dir.path().join("o.sock");
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+    let sim = Arc::new(SimBackend::new(
+        Some(PrinterTelemetry::default()),
+        Vec::new(),
+    ));
+    let (live, _paths) = make_live_service(&dir, Some(Arc::clone(&sim)), None)?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_ctl_client(
+        Arc::clone(&live),
+        ctl_config_for(owod_sock),
+        Arc::clone(&shutdown),
+    );
+
+    let (stream, peer) = listener.accept_verified()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut session = CtlServerSession::new(stream, peer);
+    let hello = session.accept_hello(
+        &ServerConfig::default(),
+        "ses_0123456789abcdef0123456789abcdef".to_owned(),
+        HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        },
+    )?;
+    assert!(
+        hello.capabilities.iter().any(|c| c == CAPABILITY_LIFECYCLE),
+        "hello.capabilities must advertise 'lifecycle', got {:?}",
+        hello.capabilities
+    );
+
+    let mut stream = session.into_inner();
+    let frame = read_frame(&mut stream, MAX_FRAME_BYTES)?;
+    let (reg_id, reg_params) = match frame {
+        Envelope::Req { id, method, params } => {
+            assert_eq!(method, "register");
+            let reg: RegisterParams = serde_json::from_value(Value::Object(params))?;
+            reg.validate()?;
+            (id, reg)
+        }
+        other => return Err(format!("expected register req, got {other:?}").into()),
+    };
+    assert!(
+        reg_params
+            .capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_LIFECYCLE),
+        "register.capabilities must advertise 'lifecycle', got {:?}",
+        reg_params.capabilities
+    );
+    let reg_res = RegisterResult {
+        registered: true,
+        service_id: reg_params.service_id,
+        registry_rev: 1,
+    };
+    let Value::Object(res_map) = serde_json::to_value(&reg_res)? else {
+        return Err("register result not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::ResOk {
+            id: reg_id,
+            result: res_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    // Valid lifecycle.close_windows with all=true -> { closed_count: 0 }.
+    let close_all = LifecycleCloseWindowsParams {
+        surface: None,
+        all: Some(true),
+    };
+    let Value::Object(params) = serde_json::to_value(&close_all)? else {
+        return Err("close_all params not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 10,
+            method: "lifecycle.close_windows".to_owned(),
+            params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (resp, _) = read_until_response(&mut stream, 10)?;
+    match resp {
+        Envelope::ResOk { result, .. } => {
+            let parsed: LifecycleCloseWindowsResult =
+                serde_json::from_value(Value::Object(result))?;
+            parsed.validate()?;
+            assert_eq!(parsed.closed_count, 0);
+        }
+        other => {
+            return Err(format!("expected lifecycle.close_windows ResOk, got {other:?}").into());
+        }
+    }
+
+    // Valid lifecycle.close_windows targeting surface="print" -> { closed_count: 0 }.
+    let close_surface = LifecycleCloseWindowsParams {
+        surface: Some("print".to_owned()),
+        all: None,
+    };
+    let Value::Object(params) = serde_json::to_value(&close_surface)? else {
+        return Err("close_surface params not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 12,
+            method: "lifecycle.close_windows".to_owned(),
+            params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (resp, _) = read_until_response(&mut stream, 12)?;
+    match resp {
+        Envelope::ResOk { result, .. } => {
+            let parsed: LifecycleCloseWindowsResult =
+                serde_json::from_value(Value::Object(result))?;
+            assert_eq!(parsed.closed_count, 0);
+        }
+        other => return Err(format!("expected surface close_windows ResOk, got {other:?}").into()),
+    }
+
+    // Invalid lifecycle.close_windows (empty object) fails closed with InvalidParams.
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 14,
+            method: "lifecycle.close_windows".to_owned(),
+            params: Map::new(),
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (resp, _) = read_until_response(&mut stream, 14)?;
+    match resp {
+        Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::InvalidParams),
+        other => return Err(format!("expected InvalidParams, got {other:?}").into()),
+    }
+
+    // Active printer telemetry and session must remain uninterrupted.
+    assert!(!shutdown.load(Ordering::Acquire));
+    assert_eq!(handle.phase(), ClientPhase::Connected);
+    let invoke = CommandInvokeParams {
+        command: "print.get_status".to_owned(),
+        arguments: Map::from_iter([("printer_id".to_owned(), json!("h2c-desk"))]),
+        approval_token: None,
+        timeout_ms: None,
+    };
+    let Value::Object(params) = serde_json::to_value(&invoke)? else {
+        return Err("invoke params not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 16,
+            method: "command.invoke".to_owned(),
+            params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (resp, _) = read_until_response(&mut stream, 16)?;
+    assert!(
+        matches!(resp, Envelope::ResOk { .. }),
+        "telemetry query after lifecycle.close_windows must succeed, got {resp:?}"
+    );
+
+    handle.stop();
+    Ok(())
+}
+
+#[test]
+fn lifecycle_quit_flushes_ack_before_shutdown_and_exits_owo_printd_cleanly() -> TestResult {
+    let dir = TestDir::new()?;
+    let owod_sock = dir.path().join("o.sock");
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+
+    // Part 1: In-process ctl_client ACK-before-shutdown + invalid params check.
+    let (live, _paths) = make_live_service(&dir, None, None)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_ctl_client(
+        Arc::clone(&live),
+        ctl_config_for(owod_sock.clone()),
+        Arc::clone(&shutdown),
+    );
+    let (mut stream, _reg) = accept_and_register(&listener)?;
+
+    // Out-of-range deadline_ms must fail closed without triggering shutdown.
+    let bad_quit = LifecycleQuitParams {
+        reason: Some("bad".to_owned()),
+        deadline_ms: Some(10),
+    };
+    let Value::Object(bad_params) = serde_json::to_value(&bad_quit)? else {
+        return Err("bad_quit params not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 20,
+            method: "lifecycle.quit".to_owned(),
+            params: bad_params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (resp, _) = read_until_response(&mut stream, 20)?;
+    match resp {
+        Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::InvalidParams),
+        other => {
+            return Err(format!("expected InvalidParams for bad deadline, got {other:?}").into());
+        }
+    }
+    assert!(!shutdown.load(Ordering::Acquire));
+
+    // Valid lifecycle.quit flushes { accepted: true, exiting: true } before shutdown.
+    let quit = LifecycleQuitParams {
+        reason: Some("component.stop".to_owned()),
+        deadline_ms: Some(5000),
+    };
+    let Value::Object(params) = serde_json::to_value(&quit)? else {
+        return Err("quit params not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 22,
+            method: "lifecycle.quit".to_owned(),
+            params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (resp, _) = read_until_response(&mut stream, 22)?;
+    match resp {
+        Envelope::ResOk { result, .. } => {
+            let parsed: LifecycleQuitResult = serde_json::from_value(Value::Object(result))?;
+            parsed.validate()?;
+            assert!(parsed.accepted);
+            assert!(parsed.exiting);
+        }
+        other => return Err(format!("expected lifecycle.quit ResOk, got {other:?}").into()),
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !shutdown.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        shutdown.load(Ordering::Acquire),
+        "lifecycle.quit must set shutdown after flushing ACK"
+    );
+    handle.stop();
+    drop(stream);
+
+    // Part 2: Real owo-printd subprocess receives lifecycle.quit, flushes ACK before EOF, exits 0.
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let proc_dir = TestDir::new()?;
+    let proc_paths = Paths::rooted_at(proc_dir.path());
+    let control_sock = proc_dir.path().join("c.sock");
+    let print_toml = format!(
+        "schema_version = 1\n\n[daemon]\nsocket_path = \"{}\"\n",
+        control_sock.display()
+    );
+    write_atomic_private(&proc_paths.print_config(), print_toml.as_bytes())?;
+    let exe = env!("CARGO_BIN_EXE_owo-printd");
+    let mut child = ChildGuard(
+        std::process::Command::new(exe)
+            .env(owo_print_cli::paths::ENV_PRINT_HOME, proc_dir.path())
+            .env_remove(owo_print_cli::paths::ENV_CONFIG_DIR)
+            .env("OWO_CTL_SOCK", &owod_sock)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?,
+    );
+
+    let (mut proc_stream, proc_reg) = accept_and_register(&listener)?;
+    assert!(
+        proc_reg
+            .capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_LIFECYCLE),
+        "owo-printd register must advertise 'lifecycle'"
+    );
+
+    let Value::Object(params) = serde_json::to_value(&quit)? else {
+        return Err("quit params not object".into());
+    };
+    write_frame(
+        &mut proc_stream,
+        &Envelope::Req {
+            id: 24,
+            method: "lifecycle.quit".to_owned(),
+            params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let (resp, _) = read_until_response(&mut proc_stream, 24)?;
+    match resp {
+        Envelope::ResOk { result, .. } => {
+            let parsed: LifecycleQuitResult = serde_json::from_value(Value::Object(result))?;
+            parsed.validate()?;
+            assert!(parsed.accepted);
+            assert!(parsed.exiting);
+        }
+        other => {
+            return Err(format!("expected owo-printd lifecycle.quit ResOk, got {other:?}").into());
+        }
+    }
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.0.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= exit_deadline {
+            return Err("owo-printd did not exit within 5s after lifecycle.quit".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "owo-printd must exit cleanly with code 0 after lifecycle.quit"
+    );
     Ok(())
 }

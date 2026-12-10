@@ -67,7 +67,7 @@ pub fn render_aqua_plist(binary_path: &Path, logs_dir: &Path) -> Result<String, 
             "  <key>RunAtLoad</key>\n",
             "  <true/>\n",
             "  <key>KeepAlive</key>\n",
-            "  <true/>\n",
+            "  <false/>\n",
             "  <key>ProcessType</key>\n",
             "  <string>Standard</string>\n",
             "  <key>ExitTimeOut</key>\n",
@@ -232,12 +232,16 @@ mod tests {
             "<string>/opt/owo/bin/owo-printd</string>",
             "<key>LimitLoadToSessionType</key>\n  <string>Aqua</string>",
             "<key>RunAtLoad</key>\n  <true/>",
-            "<key>KeepAlive</key>\n  <true/>",
+            "<key>KeepAlive</key>\n  <false/>",
             "<string>/opt/owo/logs &amp; more/owo-printd.out.log</string>",
             "<string>/opt/owo/logs &amp; more/owo-printd.err.log</string>",
         ] {
             assert!(plist.contains(expected), "missing {expected} in:\n{plist}");
         }
+        assert!(
+            !plist.contains("<key>KeepAlive</key>\n  <true/>"),
+            "Aqua plist must set KeepAlive=false so component.stop / lifecycle.quit never triggers respawn"
+        );
         assert!(
             !plist.contains("--launchd"),
             "Aqua RunAtLoad plist must not pass --launchd socket-activation flag"

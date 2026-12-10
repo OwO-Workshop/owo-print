@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,11 +19,12 @@ use owo_ctl::{
     BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult, ConfigChangedParams,
     CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams,
     EventSubscribeParams, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HelloResult,
-    HubDrainingParams, MAX_FRAME_BYTES, PING_INTERVAL_MS, PeerAuthPolicy, PeerRole, PollInterest,
-    ProtocolVersion, ReadinessState, ReconnectMachine, ReconnectState, ServiceHealthStatus,
-    SplitStream, SubsystemHealth, UnsupportedVersionData, UpdateDrainParams, UpdateDrainResult,
-    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame,
-    resolve_socket_path, wait_ready, write_frame,
+    HubDrainingParams, LifecycleCloseWindowsParams, LifecycleCloseWindowsResult,
+    LifecycleQuitParams, LifecycleQuitResult, MAX_FRAME_BYTES, PING_INTERVAL_MS, PeerAuthPolicy,
+    PeerRole, PollInterest, ProtocolVersion, ReadinessState, ReconnectMachine, ReconnectState,
+    ServiceHealthStatus, SplitStream, SubsystemHealth, UnsupportedVersionData, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
+    WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready, write_frame,
 };
 use owo_print_core::{
     ApprovalQueue, CredentialStore, LanIpValidator, MAX_CONFIG_TOML_BYTES, PrinterId,
@@ -974,12 +975,12 @@ fn run_connected_session(
     };
     let _ = writer.set_write_timeout(Some(Duration::from_millis(WRITE_TIMEOUT_MS)));
 
-    let (tx, rx) = mpsc::channel::<Envelope>();
+    let (tx, rx) = mpsc::channel::<OutboundFrame>();
     let writer_failed = Arc::new(AtomicBool::new(false));
     let writer_failed_bg = Arc::clone(&writer_failed);
     let writer_handle = thread::spawn(move || {
-        while let Ok(env) = rx.recv() {
-            if let Err(err) = write_frame(&mut writer, &env, max_frame_bytes) {
+        while let Ok(msg) = rx.recv() {
+            if let Err(err) = write_frame(&mut writer, &msg.envelope, max_frame_bytes) {
                 log_msg(
                     LogLevel::Warn,
                     "print::ctl",
@@ -988,6 +989,16 @@ fn run_connected_session(
                 );
                 writer_failed_bg.store(true, Ordering::Release);
                 break;
+            }
+            if let Some(done) = msg.flushed
+                && let Err(err) = done.send(())
+            {
+                log_msg(
+                    LogLevel::Debug,
+                    "print::ctl",
+                    "ctl.flush_waiter_dropped",
+                    err.to_string(),
+                );
             }
         }
     });
@@ -1164,6 +1175,26 @@ fn run_connected_session(
                             break SessionOutcome::Shutdown;
                         }
                     }
+                    "lifecycle.close_windows" => {
+                        let res = handle_lifecycle_close_windows(params);
+                        send_result(&tx, id, res);
+                    }
+                    "lifecycle.quit" => match handle_lifecycle_quit(params) {
+                        Ok(result) => {
+                            // Normative [LIFE-01] ACK-before-exit contract: flush `{ accepted: true,
+                            // exiting: true }` onto `owod.sock` before signalling shutdown or teardown.
+                            send_result_and_flush(
+                                &tx,
+                                id,
+                                result,
+                                Duration::from_millis(WRITE_TIMEOUT_MS),
+                            );
+                            set_phase(phase, ClientPhase::Draining);
+                            shutdown.store(true, Ordering::Release);
+                            break SessionOutcome::Shutdown;
+                        }
+                        Err(err) => send_err(&tx, id, err),
+                    },
                     _ => {
                         send_err(
                             &tx,
@@ -1281,7 +1312,7 @@ fn compute_health_readiness_key(service: &PrintService) -> (ServiceHealthStatus,
 }
 
 fn publish_health_and_readiness(
-    tx: &Sender<Envelope>,
+    tx: &Sender<OutboundFrame>,
     service: &PrintService,
 ) -> (ServiceHealthStatus, ReadinessState) {
     let (status, readiness) = compute_health_readiness_key(service);
@@ -1386,7 +1417,7 @@ fn handle_update_prepare(
 fn handle_update_drain(
     raw_params: Map<String, Value>,
     service: &PrintService,
-    tx: &Sender<Envelope>,
+    tx: &Sender<OutboundFrame>,
     phase: &Arc<AtomicU8>,
     shutdown: &Arc<AtomicBool>,
 ) -> (Result<Map<String, Value>, ErrorObject>, bool) {
@@ -1453,13 +1484,43 @@ fn handle_update_drain(
     (to_map(&result).map_err(|err| err.to_error_object()), true)
 }
 
+fn handle_lifecycle_close_windows(
+    raw_params: Map<String, Value>,
+) -> Result<Map<String, Value>, ErrorObject> {
+    let params: LifecycleCloseWindowsParams = serde_json::from_value(Value::Object(raw_params))
+        .map_err(|err| {
+            make_error(
+                ErrorCode::InvalidParams,
+                format!("lifecycle.close_windows: {err}"),
+            )
+        })?;
+    params.validate().map_err(|err| err.to_error_object())?;
+    let result = LifecycleCloseWindowsResult {
+        closed_count: 0,
+        hidden: None,
+    };
+    result.validate().map_err(|err| err.to_error_object())?;
+    to_map(&result).map_err(|err| err.to_error_object())
+}
+
+fn handle_lifecycle_quit(
+    raw_params: Map<String, Value>,
+) -> Result<Map<String, Value>, ErrorObject> {
+    let params: LifecycleQuitParams = serde_json::from_value(Value::Object(raw_params))
+        .map_err(|err| make_error(ErrorCode::InvalidParams, format!("lifecycle.quit: {err}")))?;
+    params.validate().map_err(|err| err.to_error_object())?;
+    let result = LifecycleQuitResult::ack();
+    result.validate().map_err(|err| err.to_error_object())?;
+    to_map(&result).map_err(|err| err.to_error_object())
+}
+
 fn handle_command_invoke(
     id: u64,
     raw_params: Map<String, Value>,
     service: &Arc<PrintService>,
     live: &Arc<LiveService>,
     ledger: &Arc<ApprovalTokenLedger>,
-    tx: &Sender<Envelope>,
+    tx: &Sender<OutboundFrame>,
 ) {
     let started = Instant::now();
     let params: CommandInvokeParams = match serde_json::from_value(Value::Object(raw_params)) {
@@ -1553,7 +1614,7 @@ fn dispatch_async_job(
     id: u64,
     params: CommandInvokeParams,
     service: Arc<PrintService>,
-    tx: Sender<Envelope>,
+    tx: Sender<OutboundFrame>,
 ) {
     let Some(legacy_tool) = command_to_legacy_tool(&params.command) else {
         send_err(
@@ -1651,7 +1712,7 @@ fn dispatch_async_job(
 
 /// Validates and emits a metadata-only `owo-ctl/v1` `event.emit` (`<= 4_096` B, `RULE-036`-scanned).
 fn emit_event(
-    tx: &Sender<Envelope>,
+    tx: &Sender<OutboundFrame>,
     topic: &str,
     payload: Map<String, Value>,
 ) -> Result<(), String> {
@@ -1663,21 +1724,27 @@ fn emit_event(
     };
     event.validate().map_err(|err| err.to_string())?;
     let params = to_map(&event).map_err(|err| err.to_string())?;
-    tx.send(Envelope::Notify {
-        method: "event.emit".to_owned(),
-        seq: None,
-        ts_ms: Some(system_unix_ms()),
-        params,
+    tx.send(OutboundFrame {
+        envelope: Envelope::Notify {
+            method: "event.emit".to_owned(),
+            seq: None,
+            ts_ms: Some(system_unix_ms()),
+            params,
+        },
+        flushed: None,
     })
     .map_err(|err| format!("send event.emit: {err}"))
 }
 
-fn emit_print_job_state(tx: &Sender<Envelope>, payload: Map<String, Value>) -> Result<(), String> {
+fn emit_print_job_state(
+    tx: &Sender<OutboundFrame>,
+    payload: Map<String, Value>,
+) -> Result<(), String> {
     emit_event(tx, PRINT_JOB_STATE_TOPIC, payload)
 }
 
 fn emit_print_approval_changed(
-    tx: &Sender<Envelope>,
+    tx: &Sender<OutboundFrame>,
     ev: &ApprovalSyncEvent,
 ) -> Result<(), String> {
     emit_event(tx, PRINT_APPROVAL_CHANGED_TOPIC, ev.to_payload_map())
@@ -1934,8 +2001,17 @@ fn make_error(code: ErrorCode, msg: impl AsRef<str>) -> ErrorObject {
     ErrorObject::new(code, bounded)
 }
 
-fn send_frame(tx: &Sender<Envelope>, frame: Envelope, context: &str) -> bool {
-    if let Err(err) = tx.send(frame) {
+struct OutboundFrame {
+    envelope: Envelope,
+    flushed: Option<SyncSender<()>>,
+}
+
+fn send_frame(tx: &Sender<OutboundFrame>, frame: Envelope, context: &str) -> bool {
+    let msg = OutboundFrame {
+        envelope: frame,
+        flushed: None,
+    };
+    if let Err(err) = tx.send(msg) {
         let mut fields = Map::new();
         fields.insert("context".to_owned(), Value::String(context.to_owned()));
         fields.insert("error".to_owned(), Value::String(err.to_string()));
@@ -1945,7 +2021,37 @@ fn send_frame(tx: &Sender<Envelope>, frame: Envelope, context: &str) -> bool {
     true
 }
 
-fn send_result(tx: &Sender<Envelope>, id: u64, res: Result<Map<String, Value>, ErrorObject>) {
+fn send_result_and_flush(
+    tx: &Sender<OutboundFrame>,
+    id: u64,
+    result: Map<String, Value>,
+    timeout: Duration,
+) {
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let msg = OutboundFrame {
+        envelope: Envelope::ResOk { id, result },
+        flushed: Some(done_tx),
+    };
+    if let Err(err) = tx.send(msg) {
+        log_msg(
+            LogLevel::Warn,
+            "print::ctl",
+            "ctl.quit_ack_send_failed",
+            err.to_string(),
+        );
+        return;
+    }
+    if let Err(err) = done_rx.recv_timeout(timeout) {
+        log_msg(
+            LogLevel::Warn,
+            "print::ctl",
+            "ctl.quit_ack_flush_timeout",
+            err.to_string(),
+        );
+    }
+}
+
+fn send_result(tx: &Sender<OutboundFrame>, id: u64, res: Result<Map<String, Value>, ErrorObject>) {
     match res {
         Ok(result) => {
             let _sent = send_frame(tx, Envelope::ResOk { id, result }, "response ok");
@@ -1954,7 +2060,7 @@ fn send_result(tx: &Sender<Envelope>, id: u64, res: Result<Map<String, Value>, E
     }
 }
 
-fn send_err(tx: &Sender<Envelope>, id: u64, error: ErrorObject) {
+fn send_err(tx: &Sender<OutboundFrame>, id: u64, error: ErrorObject) {
     let _sent = send_frame(tx, Envelope::ResErr { id, error }, "response err");
 }
 

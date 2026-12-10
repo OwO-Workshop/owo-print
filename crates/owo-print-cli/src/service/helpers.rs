@@ -18,8 +18,27 @@ use owo_print_core::{
 use owo_print_slicer::MAX_ARCHIVE_FILE_BYTES;
 use sha2::{Digest, Sha256};
 
-use super::MAX_ARTIFACT_NAME_BYTES;
 use super::args::StartArgs;
+use super::{MAX_ARTIFACT_NAME_BYTES, PrintService};
+
+impl PrintService {
+    /// Disconnects every registered printer backend cleanly (signalling MQTT / Moonraker
+    /// shutdown channels) during graceful daemon shutdown (`lifecycle.quit` / `update.drain`).
+    pub fn disconnect_all(&self) {
+        let Ok(rt) = runtime() else {
+            return;
+        };
+        for (id, backend) in &self.backends {
+            if let Err(err) = rt.block_on(backend.disconnect()) {
+                crate::logging::warn(
+                    "print::daemon",
+                    "shutdown_disconnect",
+                    format!("{id}: {err}"),
+                );
+            }
+        }
+    }
+}
 
 /// Process-wide runtime that owns every backend's background tasks (MQTT event loops).
 static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
