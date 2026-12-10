@@ -235,6 +235,9 @@ pub struct PlateObject {
 pub struct ModelExtruderBinding {
     /// Parent object ID attribute from `<object id="...">`.
     pub object_id: String,
+    /// Object or part name from `<metadata key="name" value="..."/>` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_name: Option<String>,
     /// Optional child part ID when the extruder binding overrides a specific `<part id="...">`.
     pub part_id: Option<String>,
     /// 1-based plate index resolved from `<plate>` / `<model_instance>` mapping when available.
@@ -1368,8 +1371,12 @@ fn json_string_vec(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Vec<S
 struct ModelSettingsState {
     /// Active `<object id="...">` identifier while inside an `<object>` element.
     current_object_id: Option<String>,
+    /// Active `<metadata key="name"/>` on the enclosing `<object>`.
+    current_object_name: Option<String>,
     /// Active `<part id="...">` identifier while inside a `<part>` element.
     current_part_id: Option<String>,
+    /// Active `<metadata key="name"/>` on the enclosing `<part>`.
+    current_part_name: Option<String>,
     /// Whether the parser is currently inside a `<plate>` element.
     in_plate: bool,
     /// Whether the parser is currently inside a `<model_instance>` under `<plate>`.
@@ -1378,12 +1385,14 @@ struct ModelSettingsState {
     current_plate_id: Option<u32>,
     /// Collected object and part extruder bindings.
     bindings: Vec<ModelExtruderBinding>,
+    /// Mapping from `object_id` to `<object>` name, backfilled if `name` follows `extruder`.
+    object_names: HashMap<String, String>,
     /// Mapping from `object_id` to `plater_id` used to backfill `plate_index` after parsing.
     object_plate_map: HashMap<String, u32>,
 }
 
 impl ModelSettingsState {
-    /// Applies a `<metadata>` element to record extruder bindings or object-to-plate mappings.
+    /// Applies a `<metadata>` element to record extruder bindings, names, or object-to-plate mappings.
     fn apply_metadata(
         &mut self,
         entry_name: &str,
@@ -1394,7 +1403,14 @@ impl ModelSettingsState {
             return Ok(());
         };
 
-        if key == "extruder"
+        if key == "name" {
+            if self.current_part_id.is_some() {
+                self.current_part_name = Some(value.clone());
+            } else if let Some(obj_id) = self.current_object_id.as_deref() {
+                self.current_object_name = Some(value.clone());
+                self.object_names.insert(obj_id.to_owned(), value.clone());
+            }
+        } else if key == "extruder"
             && let (Some(obj_id), Ok(extruder)) = (
                 self.current_object_id.as_deref(),
                 value.trim().parse::<u32>(),
@@ -1402,6 +1418,10 @@ impl ModelSettingsState {
         {
             self.bindings.push(ModelExtruderBinding {
                 object_id: obj_id.to_owned(),
+                object_name: self
+                    .current_part_name
+                    .clone()
+                    .or_else(|| self.current_object_name.clone()),
                 part_id: self.current_part_id.clone(),
                 plate_index: None,
                 extruder,
@@ -1482,9 +1502,14 @@ fn parse_model_settings_xml(
                 match tag.as_str() {
                     "object" => {
                         state.current_object_id = None;
+                        state.current_object_name = None;
                         state.current_part_id = None;
+                        state.current_part_name = None;
                     }
-                    "part" => state.current_part_id = None,
+                    "part" => {
+                        state.current_part_id = None;
+                        state.current_part_name = None;
+                    }
                     "model_instance" => state.in_model_instance = false,
                     "plate" => {
                         state.in_plate = false;
@@ -1514,6 +1539,11 @@ fn parse_model_settings_xml(
     }
 
     for binding in &mut state.bindings {
+        if binding.object_name.is_none()
+            && let Some(name) = state.object_names.get(&binding.object_id)
+        {
+            binding.object_name = Some(name.clone());
+        }
         if binding.plate_index.is_none()
             && let Some(&plate_idx) = state.object_plate_map.get(&binding.object_id)
         {

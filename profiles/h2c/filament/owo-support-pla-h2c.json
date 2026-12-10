@@ -4,5 +4,7 @@
   "inherits": "Bambu Support For PLA @BBL H2C 0.4 nozzle",
   "from": "User",
   "instantiation": "true",
+  "compatible_printers": ["Bambu Lab H2C 0.4 nozzle"],
+  "filament_colour": ["#FFFFFF"],
   "filament_settings_id": ["OwO Support-PLA @H2C"]
 }

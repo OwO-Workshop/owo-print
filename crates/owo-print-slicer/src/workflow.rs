@@ -237,20 +237,37 @@ fn plan_plate(
         }
     };
     let filaments = plate_filaments(plate, manifest.project_settings.as_ref())?;
-    // The slicer may ignore model_settings.config; a filament it never used must not pass.
-    // shortcut: checks each assigned filament is used, not which object uses it; match the
-    // sliced model_settings bindings per object once a real slicer run shows its id mapping.
-    if let Some(part) = request
-        .part_filaments
-        .iter()
-        .find(|part| !filaments.iter().any(|f| f.slot == part.filament))
-    {
-        return Err(PlateError::PlateLayout {
-            detail: format!(
-                "the slicer did not use filament {} assigned to '{}'",
-                part.filament, part.object
-            ),
+    // The slicer may ignore or reassign model_settings.config; verify every requested object
+    // kept its assigned filament on this plate and that filament was actually sliced.
+    for part in &request.part_filaments {
+        if !filaments.iter().any(|f| f.slot == part.filament) {
+            return Err(PlateError::PlateLayout {
+                detail: format!(
+                    "the slicer did not use filament {} assigned to '{}'",
+                    part.filament, part.object
+                ),
+            });
+        }
+        let mut matched = manifest.model_extruder_bindings.iter().filter(|b| {
+            b.plate_index.is_none_or(|idx| idx == plate.index)
+                && b.object_name.as_deref() == Some(part.object.as_str())
         });
+        let Some(first) = matched.next() else {
+            return Err(PlateError::PlateLayout {
+                detail: format!(
+                    "the slicer did not record an extruder binding for '{}' (expected filament {})",
+                    part.object, part.filament
+                ),
+            });
+        };
+        if first.extruder != part.filament || matched.any(|b| b.extruder != part.filament) {
+            return Err(PlateError::PlateLayout {
+                detail: format!(
+                    "the slicer bound '{}' to filament {} instead of {}",
+                    part.object, first.extruder, part.filament
+                ),
+            });
+        }
     }
     let slot_plan = plan_filament_slots(
         &request.topology,

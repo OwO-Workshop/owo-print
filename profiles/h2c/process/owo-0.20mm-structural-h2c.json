@@ -4,6 +4,7 @@
   "inherits": "0.20mm Standard @BBL H2C",
   "from": "User",
   "instantiation": "true",
+  "compatible_printers": ["Bambu Lab H2C 0.4 nozzle"],
   "print_settings_id": "OwO 0.20mm Structural @H2C",
   "wall_loops": "4",
   "top_shell_layers": "5",

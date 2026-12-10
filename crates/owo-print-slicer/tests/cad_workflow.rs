@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use owo_print_core::PrinterModel;
 use owo_print_slicer::{
     CadInput, CadToPlateRequest, FeedSide, FilamentUsage, FlowClass, HotendSlot, LoadedTray,
-    McadManifest, MockSlicerBackend, ModelInfo, NozzleMaterial, PlateError, PlateWorkflow,
-    PrinterToolheadTopology, ProjectSettingsSummary, SliceOutput, SliceRequest,
+    McadManifest, MockSlicerBackend, ModelExtruderBinding, ModelInfo, NozzleMaterial, PlateError,
+    PlateWorkflow, PrinterToolheadTopology, ProjectSettingsSummary, SliceOutput, SliceRequest,
     SlicedArchiveManifest, SlicedPlateManifest, SlicerBackend, SlicerError, SlicerKind,
     SlicerProbe, TraySource, build_volume_mm, check_build_volume, resolve_confined,
 };
@@ -476,7 +476,36 @@ fn part_filaments_slice_a_private_annotated_copy_and_must_be_used() -> TestResul
     );
     request.loaded_trays = trays();
     request.part_filaments = vec!["body=1".parse()?, "lid=2".parse()?];
-    let backend = mock_backend(Some([20.0, 20.0, 20.0]));
+    // Real BambuStudio renumbers <object id> on slice while preserving <metadata key="name"/>.
+    let mut with_bindings = sliced_manifest();
+    with_bindings.model_extruder_bindings = vec![
+        ModelExtruderBinding {
+            object_id: "4".to_owned(),
+            object_name: Some("body".to_owned()),
+            part_id: None,
+            plate_index: Some(1),
+            extruder: 1,
+        },
+        ModelExtruderBinding {
+            object_id: "2".to_owned(),
+            object_name: Some("lid".to_owned()),
+            part_id: None,
+            plate_index: Some(1),
+            extruder: 2,
+        },
+    ];
+    let backend = MockSlicerBackend::new(
+        probe(),
+        ModelInfo {
+            input_path: PathBuf::new(),
+            raw_output: String::new(),
+            bounding_box_mm: Some([20.0, 20.0, 20.0]),
+            volume_cm3: None,
+            triangle_count: None,
+            manifold: None,
+        },
+        with_bindings,
+    );
     let workflow = PlateWorkflow { backend: &backend };
     let plan = workflow.run(&request)?;
     assert_eq!(plan.parts.len(), 1);
@@ -496,6 +525,24 @@ fn part_filaments_slice_a_private_annotated_copy_and_must_be_used() -> TestResul
         "the staged copy is removed after the slice"
     );
 
+    // Swapped per-object assignments must fail closed even though both filaments 1 & 2 are used.
+    request.part_filaments = vec!["body=2".parse()?, "lid=1".parse()?];
+    assert!(matches!(
+        workflow.run(&request),
+        Err(PlateError::PlateLayout { ref detail }) if detail.contains("bound 'body'")
+    ));
+
+    // A slicer that drops model_settings bindings entirely must also fail closed.
+    let no_bindings_backend = mock_backend(Some([20.0, 20.0, 20.0]));
+    request.part_filaments = vec!["body=1".parse()?, "lid=2".parse()?];
+    assert!(matches!(
+        PlateWorkflow {
+            backend: &no_bindings_backend
+        }
+        .run(&request),
+        Err(PlateError::PlateLayout { ref detail }) if detail.contains("extruder binding for 'body'")
+    ));
+
     request.part_filaments = vec!["lid=3".parse()?];
     assert!(matches!(
         workflow.run(&request),
@@ -508,7 +555,7 @@ fn part_filaments_slice_a_private_annotated_copy_and_must_be_used() -> TestResul
     ));
     assert_eq!(
         backend.recorded_requests()?.len(),
-        2,
+        3,
         "unmatched names never slice"
     );
     Ok(())

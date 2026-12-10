@@ -4,5 +4,7 @@
   "inherits": "Bambu PA-CF @BBL H2C 0.4 nozzle",
   "from": "User",
   "instantiation": "true",
+  "compatible_printers": ["Bambu Lab H2C 0.4 nozzle"],
+  "filament_colour": ["#2E2E2E"],
   "filament_settings_id": ["OwO PA-CF @H2C"]
 }

@@ -146,12 +146,20 @@ fn malformed_presets_fail_closed() -> TestResult {
             r#"{"type":"machine","name":"m","machine_start_gcode":"M104 S500"}"#,
         ),
         (
+            "gcode-after-comment.json",
+            r#"{"type":"filament","name":"f","filament_start_gcode":["; header\nM104 S500"]}"#,
+        ),
+        (
             "machine-no-area.json",
             r#"{"type":"machine","name":"m","printable_height":"250"}"#,
         ),
         (
             "machine-no-height.json",
             r#"{"type":"machine","name":"m","printable_area":["0x0","256x0","256x256","0x256"]}"#,
+        ),
+        (
+            "machine-inherits-bad-point.json",
+            r#"{"type":"machine","name":"m","inherits":"base","printable_area":["0x0","bad","256x256"]}"#,
         ),
         (
             "machine-bad-point.json",
@@ -181,6 +189,18 @@ fn machine_bed_shapes_upstream_uses_are_read() -> TestResult {
         r#"{"type":"machine","name":"m","inherits":"Bambu Lab H2C 0.4 nozzle"}"#,
     )?;
     assert_eq!(load_preset(&inherited)?.build_volume_mm, None);
+    let partial_inherited = write(
+        &dir,
+        "partial-inherited.json",
+        r#"{"type":"machine","name":"Bambu Lab H2C 0.4 nozzle","inherits":"fdm_bbl_3dp_002_common","printable_area":["0x0","330x0","330x320","0x320"]}"#,
+    )?;
+    assert_eq!(load_preset(&partial_inherited)?.build_volume_mm, None);
+    let comment_gcode = write(
+        &dir,
+        "comment-gcode.json",
+        r#"{"type":"filament","name":"Bambu PLA Basic @BBL H2C","inherits":"Bambu PLA Basic @base","filament_start_gcode":["; filament start gcode\n"],"filament_end_gcode":["; filament end gcode \n"]}"#,
+    )?;
+    assert_eq!(load_preset(&comment_gcode)?.kind, PresetKind::Filament);
     let below_zero = write(
         &dir,
         "below-zero.json",

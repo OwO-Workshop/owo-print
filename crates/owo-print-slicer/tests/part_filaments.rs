@@ -198,12 +198,18 @@ fn staged_copy_carries_the_bindings_the_inspector_reads_back() -> TestResult {
         ..InspectOptions::default()
     };
     let manifest = inspect_3mf_with_options(&dest, &options)?;
-    let bindings: Vec<(String, u32)> = manifest
+    let bindings: Vec<(String, Option<String>, u32)> = manifest
         .model_extruder_bindings
         .iter()
-        .map(|b| (b.object_id.clone(), b.extruder))
+        .map(|b| (b.object_id.clone(), b.object_name.clone(), b.extruder))
         .collect();
-    assert_eq!(bindings, vec![("1".to_owned(), 1), ("2".to_owned(), 3)]);
+    assert_eq!(
+        bindings,
+        vec![
+            ("1".to_owned(), Some("body".to_owned()), 1),
+            ("2".to_owned(), Some("lid & latch".to_owned()), 3),
+        ]
+    );
     assert_eq!(
         build_objects(&dest)?.len(),
         2,
