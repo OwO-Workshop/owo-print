@@ -13,7 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{TestDir, TestResult};
-use owo_ctl::MAX_SUN_PATH_BYTES;
+use owo_ctl::{
+    MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION_STR, PROTOCOL_VERSION_STR, ProtocolVersion,
+};
 use owo_print_cli::ipc::RpcClient;
 use owo_print_cli::paths::{DEFAULT_SOCKET_DISPLAY, ENV_CONFIG_DIR, ENV_PRINT_HOME, Paths};
 use owo_print_core::DEFAULT_KEYCHAIN_SERVICE;
@@ -98,6 +100,27 @@ fn component_manifest_conforms_to_spec_schema_and_runtime_paths() -> TestResult 
     assert_eq!(
         manifest["schema_version"], schema["properties"]["schema_version"]["const"],
         "schema_version must match schema const"
+    );
+
+    // protocol_version and min_protocol_version declare strict SemVer 2.0.0 matching owo-ctl
+    let protocol_version = manifest["protocol_version"]
+        .as_str()
+        .ok_or("protocol_version must be a string")?;
+    let min_protocol_version = manifest["min_protocol_version"]
+        .as_str()
+        .ok_or("min_protocol_version must be a string")?;
+    assert_eq!(protocol_version, PROTOCOL_VERSION_STR);
+    assert_eq!(min_protocol_version, MIN_PROTOCOL_VERSION_STR);
+    let parsed_ver = ProtocolVersion::parse(protocol_version)?;
+    let parsed_min = ProtocolVersion::parse(min_protocol_version)?;
+    assert!(
+        parsed_min <= parsed_ver,
+        "min_protocol_version ({parsed_min}) must be <= protocol_version ({parsed_ver})"
+    );
+    assert!(
+        schema["properties"].get("protocol_version").is_some()
+            && schema["properties"].get("min_protocol_version").is_some(),
+        "component-manifest.schema.json must define protocol_version and min_protocol_version"
     );
 
     // service_id matches filename stem and slug pattern
