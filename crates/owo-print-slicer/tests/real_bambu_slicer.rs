@@ -46,10 +46,51 @@ impl Drop for TestTempDir {
     }
 }
 
-/// Discovers an installed real BambuStudio binary, or returns `None` on hosts without it.
-fn real_bambu_backend(staging: &Path) -> Option<CliSlicerBackend> {
-    let binary = discover_slicer(SlicerKind::BambuStudio, None).ok()?;
-    Some(CliSlicerBackend::new(binary).with_staging_root(staging.to_path_buf()))
+/// Env var that turns missing live BambuStudio binaries or bundled profiles into a hard error.
+const LIVE_SLICER_ENV: &str = "OWO_PRINT_LIVE_SLICER";
+
+/// Returns true when the caller explicitly requested fail-closed live slicer verification.
+fn require_live_slicer() -> bool {
+    std::env::var(LIVE_SLICER_ENV).as_deref() == Ok("1")
+}
+
+/// Applies the fail-closed `OWO_PRINT_LIVE_SLICER=1` policy to a slicer discovery result.
+fn resolve_live_slicer_result<T, E: std::fmt::Display>(
+    require_live: bool,
+    discovered: Result<T, E>,
+) -> Result<Option<T>, Box<dyn std::error::Error>> {
+    match discovered {
+        Ok(val) => Ok(Some(val)),
+        Err(err) if require_live => Err(format!(
+            "{LIVE_SLICER_ENV}=1 requires BambuStudio CLI, but discovery failed: {err}"
+        )
+        .into()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Discovers an installed real BambuStudio binary.
+///
+/// When `OWO_PRINT_LIVE_SLICER=1` is set, missing binaries fail closed with an error
+/// instead of silently skipping. When unset, hosts without BambuStudio skip cleanly.
+fn real_bambu_backend(
+    staging: &Path,
+) -> Result<Option<CliSlicerBackend>, Box<dyn std::error::Error>> {
+    let discovered = discover_slicer(SlicerKind::BambuStudio, None)
+        .map(|binary| CliSlicerBackend::new(binary).with_staging_root(staging.to_path_buf()));
+    resolve_live_slicer_result(require_live_slicer(), discovered)
+}
+
+#[test]
+fn live_slicer_gate_fails_closed_when_required_and_skips_otherwise() -> TestResult {
+    let skipped = resolve_live_slicer_result::<(), _>(false, Err("not installed"))?;
+    assert!(skipped.is_none());
+
+    let err = resolve_live_slicer_result::<(), _>(true, Err("not installed"))
+        .err()
+        .ok_or("expected fail-closed error when OWO_PRINT_LIVE_SLICER=1")?;
+    assert!(err.to_string().contains(LIVE_SLICER_ENV));
+    Ok(())
 }
 
 fn repo_h2c_bundle() -> PathBuf {
@@ -262,7 +303,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
 #[test]
 fn real_bambu_slices_all_bundled_h2c_presets() -> TestResult {
     let dir = TestTempDir::new("h2c-bundled")?;
-    let Some(backend) = real_bambu_backend(&dir.path) else {
+    let Some(backend) = real_bambu_backend(&dir.path)? else {
         return Ok(());
     };
     let data_dir = dir.path.join("bs-data");
@@ -330,7 +371,7 @@ fn real_bambu_slices_all_bundled_h2c_presets() -> TestResult {
 #[test]
 fn real_bambu_slices_official_bundled_h2c_presets() -> TestResult {
     let dir = TestTempDir::new("h2c-official")?;
-    let Some(backend) = real_bambu_backend(&dir.path) else {
+    let Some(backend) = real_bambu_backend(&dir.path)? else {
         return Ok(());
     };
     let Some(bbl) = backend
@@ -346,6 +387,13 @@ fn real_bambu_slices_official_bundled_h2c_presets() -> TestResult {
     let process = bbl.join("process/0.20mm Standard @BBL H2C.json");
     let filament = bbl.join("filament/Bambu PLA Basic @BBL H2C.json");
     if !machine.is_file() || !process.is_file() || !filament.is_file() {
+        if require_live_slicer() {
+            return Err(format!(
+                "{LIVE_SLICER_ENV}=1 requires official BBL H2C profiles under {}",
+                bbl.display()
+            )
+            .into());
+        }
         return Ok(());
     }
 
@@ -376,7 +424,7 @@ fn real_bambu_slices_official_bundled_h2c_presets() -> TestResult {
 #[test]
 fn real_bambu_preserves_per_object_extruders_in_cad_to_plate() -> TestResult {
     let dir = TestTempDir::new("per-object")?;
-    let Some(backend) = real_bambu_backend(&dir.path) else {
+    let Some(backend) = real_bambu_backend(&dir.path)? else {
         return Ok(());
     };
     let data_dir = dir.path.join("bs-data");

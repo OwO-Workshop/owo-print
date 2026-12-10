@@ -4,8 +4,12 @@
 //! - H2C / H2D / X1 RTSPS (`:322`) TCP-interleaved TLS demuxer + Apple Silicon VideoToolbox decode
 //! - P1 / A1 fallback custom `:6000` 80-byte auth + 16-byte-header JPEG-over-TLS framing.
 
+mod auth;
+mod decoder;
 pub mod legacy_6000;
+mod rtp;
 pub mod rtsps;
+mod sdp;
 
 use std::fmt;
 use std::path::{Component, PathBuf};
