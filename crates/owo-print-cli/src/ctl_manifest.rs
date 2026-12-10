@@ -7,8 +7,8 @@
 //! declares the `print.job.state` metadata event and `print` / `print/<printer_id>` surfaces.
 
 use owo_ctl::{
-    AbilityManifest, CommandSpec, EventSpec, MAX_SUN_PATH_BYTES, RegisterParams, RiskTier,
-    SurfaceSpec,
+    AbilityManifest, CAPABILITY_LIFECYCLE, CommandSpec, EventSpec, MAX_SUN_PATH_BYTES,
+    RegisterParams, RiskTier, SurfaceSpec,
 };
 use owo_print_core::FleetConfig;
 use serde_json::{Map, Value, json};
@@ -43,6 +43,7 @@ pub const PRINT_CAPABILITIES: &[&str] = &[
     "config.changed",
     "theme.set",
     "update.lifecycle",
+    CAPABILITY_LIFECYCLE,
 ];
 
 /// Exact set of 10 physical hardware and build-plate gate commands that ALWAYS declare

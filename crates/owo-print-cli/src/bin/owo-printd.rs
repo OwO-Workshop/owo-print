@@ -408,6 +408,7 @@ fn run() -> Result<(), String> {
             }
         }
     }
+    live.snapshot().disconnect_all();
     log_msg(
         LogLevel::Info,
         "print::daemon",

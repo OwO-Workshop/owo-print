@@ -41,13 +41,17 @@ fn install_aqua_launchagent_writes_valid_0600_plist_and_refuses_symlinks() -> Te
         format!("<string>{}</string>", bin.display()),
         "<key>LimitLoadToSessionType</key>\n  <string>Aqua</string>".to_owned(),
         "<key>RunAtLoad</key>\n  <true/>".to_owned(),
-        "<key>KeepAlive</key>\n  <true/>".to_owned(),
+        "<key>KeepAlive</key>\n  <false/>".to_owned(),
     ] {
         assert!(
             contents.contains(&required),
             "installed plist missing {required}:\n{contents}"
         );
     }
+    assert!(
+        !contents.contains("<key>KeepAlive</key>\n  <true/>"),
+        "installed plist must set KeepAlive=false to prevent launchd respawn after component.stop"
+    );
 
     // Validate XML syntax with macOS `plutil -lint`.
     #[cfg(target_os = "macos")]
@@ -122,6 +126,26 @@ fn owo_printd_cli_print_and_install_launchagent_flags() -> TestResult {
         expected.is_file(),
         "expected plist at {}",
         expected.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn checked_in_launchd_plist_preserves_keepalive_false_and_socket_activation() -> TestResult {
+    let plist_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../launchd/dev.constdecimalserrno.owo-printd.plist");
+    let contents = fs::read_to_string(&plist_path)?;
+    assert!(
+        contents.contains("<key>KeepAlive</key>\n  <false/>"),
+        "launchd plist must keep KeepAlive=false"
+    );
+    assert!(
+        contents.contains("<string>--launchd</string>"),
+        "launchd plist must pass --launchd so UnixIpcListener never unlinks the inherited socket"
+    );
+    assert!(
+        contents.contains("<key>OwoPrintControlSocket</key>"),
+        "launchd plist must declare OwoPrintControlSocket"
     );
     Ok(())
 }
