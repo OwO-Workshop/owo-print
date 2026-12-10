@@ -177,7 +177,7 @@ fn component_manifest_conforms_to_spec_schema_and_runtime_paths() -> TestResult 
     assert_eq!(config_schema_path, "share/owo/schemas/print.schema.json");
     assert!(!has_parent_traversal(config_schema_path));
 
-    // default_policy_tier is fail-closed ("off") and valid per schema enum
+    // default_policy_tier is default-open ("allow") and valid per schema enum
     let tier = manifest["default_policy_tier"]
         .as_str()
         .ok_or("default_policy_tier must be a string")?;
@@ -188,7 +188,10 @@ fn component_manifest_conforms_to_spec_schema_and_runtime_paths() -> TestResult 
         allowed_tiers.iter().any(|v| v.as_str() == Some(tier)),
         "default_policy_tier '{tier}' not in schema enum"
     );
-    assert_eq!(tier, "off", "default_policy_tier must fail closed as 'off'");
+    assert_eq!(
+        tier, "allow",
+        "default_policy_tier must be default-open 'allow'"
+    );
 
     // purge_metadata conforms to schema and matches credentials.rs + Paths
     let purge_obj = manifest["purge_metadata"]

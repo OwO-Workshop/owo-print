@@ -45,7 +45,7 @@ fn ok_json(result: &owo_print_cli::ipc::ToolCallResult) -> BoxResult<Value> {
 
 fn service_with_sim(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
     let paths = Paths::rooted_at(dir.path());
-    let mut service = PrintService::new(fleet()?, &paths);
+    let mut service = PrintService::new(common::prompt_user_fleet()?, &paths);
     let sim = Arc::new(SimBackend::new(
         Some(h2c_telemetry()),
         vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9],

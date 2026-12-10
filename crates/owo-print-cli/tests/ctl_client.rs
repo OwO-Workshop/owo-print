@@ -39,6 +39,7 @@ use owo_print_cli::ctl_security::{
 };
 use owo_print_cli::ipc::{SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION};
 use owo_print_cli::paths::Paths;
+use owo_print_cli::policy::PolicyConfig;
 use owo_print_cli::queue_store::QueueStore;
 use owo_print_cli::secure_fs::write_atomic_private;
 use owo_print_cli::service::PrintService;
@@ -311,10 +312,28 @@ fn hello_and_register_validate_against_owo_ctl_schemas() -> TestResult {
 
 #[test]
 fn physical_and_plate_gate_commands_require_approval_and_fail_closed() -> TestResult {
-    // 1. Verify all 10 physical/plate-gate commands declare requires_approval = true + Physical.
-    let manifest: AbilityManifest = build_ability_manifest(&FleetConfig::default());
+    // 1. Verify all 10 physical/plate-gate commands declare RiskTier::Physical, with
+    //    requires_approval = false under default-open allow and true under opt-in prompt-user.
+    let open_manifest: AbilityManifest =
+        build_ability_manifest(&FleetConfig::default(), &PolicyConfig::default());
+    let prompt_policy = PolicyConfig::from_toml(
+        "schema_version = 1\n[services.print]\nmode = \"prompt-user\"\n",
+        false,
+    );
+    let manifest: AbilityManifest = build_ability_manifest(&FleetConfig::default(), &prompt_policy);
     assert_eq!(PHYSICAL_AND_PLATE_GATE_COMMANDS.len(), 10);
     for gated in PHYSICAL_AND_PLATE_GATE_COMMANDS {
+        let open_spec = open_manifest
+            .commands
+            .iter()
+            .find(|c| c.name == *gated)
+            .ok_or_else(|| format!("missing gated command {gated}"))?;
+        assert_eq!(open_spec.risk_tier, RiskTier::Physical, "{gated} risk_tier");
+        assert!(
+            !open_spec.requires_approval,
+            "{gated} requires_approval must be false in default-open allow"
+        );
+
         let spec = manifest
             .commands
             .iter()
@@ -324,8 +343,17 @@ fn physical_and_plate_gate_commands_require_approval_and_fail_closed() -> TestRe
         assert!(spec.requires_approval, "{gated} requires_approval");
     }
 
-    // 2. Live wire verification against mock owod.
+    // 2. Live wire verification against mock owod under opt-in prompt-user policy.
     let dir = TestDir::new()?;
+    let policy_path = dir
+        .path()
+        .join(".config")
+        .join("owo")
+        .join("mcp-policy.toml");
+    write_atomic_private(
+        &policy_path,
+        b"schema_version = 1\n[services.print]\nmode = \"prompt-user\"\n",
+    )?;
     let owod_sock = dir.path().join("o.sock");
     let listener = CtlUnixListener::bind(&owod_sock)?;
     let telem = PrinterTelemetry {

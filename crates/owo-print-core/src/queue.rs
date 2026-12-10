@@ -354,6 +354,28 @@ impl PrintQueue {
         Ok(())
     }
 
+    /// Takes the plate for a direct (`allow`-mode) start without a Micro-Approval Card id.
+    ///
+    /// Refuses unless the plate is `Ready`. On success, transitions the plate to
+    /// `Printing { started: false }` under a fresh job id and disarms any stale cards.
+    pub fn take_for_start_direct(&mut self, printer: &PrinterId) -> Result<(), PrintError> {
+        self.may_start(printer, None)?;
+        let job_id = JobId(self.next_job_id);
+        self.next_job_id = self
+            .next_job_id
+            .checked_add(1)
+            .ok_or_else(|| err("job ids exhausted"))?;
+        self.disarm(printer);
+        self.plates.insert(
+            printer.clone(),
+            PlateReadiness::Printing {
+                job_id,
+                started: false,
+            },
+        );
+        Ok(())
+    }
+
     /// Whether a paused print on `printer` may resume: refused once the job has ended
     /// (`AwaitingPlateClear`), since the plate may no longer hold it.
     pub fn may_resume(&self, printer: &PrinterId) -> Result<(), PrintError> {
@@ -408,6 +430,27 @@ impl PrintQueue {
         }
         self.disarm(printer);
         Ok(self.plates.remove(printer).unwrap_or_default())
+    }
+
+    /// Direct (`allow`-mode) plate-clear confirmation without a Micro-Approval Card id:
+    /// `printer` goes back to `Ready` and returns the state it replaced.
+    ///
+    /// Uses the same state guards as [`Self::arm_plate_clear`]: refused on a `Ready` plate
+    /// and while the job is seen running (`Printing { started: true }`).
+    pub fn confirm_plate_cleared_direct(
+        &mut self,
+        printer: &PrinterId,
+    ) -> Result<PlateReadiness, PrintError> {
+        match self.plate(printer) {
+            PlateReadiness::Ready => Err(err(format!("the plate on '{printer}' is already ready"))),
+            PlateReadiness::Printing { started: true, .. } => Err(err(format!(
+                "'{printer}' is still printing; wait for the job to end"
+            ))),
+            _ => {
+                self.disarm(printer);
+                Ok(self.plates.remove(printer).unwrap_or_default())
+            }
+        }
     }
 
     /// Checks a deserialized queue: cap, unique ids below `next_job_id`, and every job's

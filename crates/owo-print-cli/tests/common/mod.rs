@@ -85,9 +85,17 @@ backend = "bambu-lan"
 lan_ip = "10.0.0.20"
 "#;
 
-/// Parses [`FLEET_TOML`].
+/// Parses [`FLEET_TOML`] with default-open safety settings (`allow` mode).
 pub fn fleet() -> Result<FleetConfig, PrintError> {
     FleetConfig::from_toml(FLEET_TOML)
+}
+
+/// Parses [`FLEET_TOML`] with opt-in `prompt-user` approvals and live bed frame enabled.
+pub fn prompt_user_fleet() -> Result<FleetConfig, PrintError> {
+    let mut cfg = fleet()?;
+    cfg.safety.require_approval_for_physical_actions = true;
+    cfg.safety.require_live_bed_frame = true;
+    Ok(cfg)
 }
 
 /// Sim backend that records every mutating call so tests can prove none happened.
@@ -263,10 +271,24 @@ pub fn h2c_telemetry() -> PrinterTelemetry {
     telemetry
 }
 
-/// Service over [`fleet`] with a [`SimBackend`] on `h2c-desk` serving a minimal JPEG.
+/// Service over [`prompt_user_fleet`] (opt-in Micro-Approval Cards) with a [`SimBackend`]
+/// on `h2c-desk` serving a minimal JPEG.
 ///
 /// `p1s-shelf` gets no backend.
 pub fn service_with_sim(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
+    let mut service = PrintService::new(prompt_user_fleet()?, &Paths::rooted_at(dir.path()));
+    let sim = Arc::new(SimBackend::new(
+        Some(h2c_telemetry()),
+        vec![0xFF, 0xD8, 0xFF, 0xD9],
+    ));
+    service
+        .backends
+        .insert(PrinterId::parse("h2c-desk")?, sim.clone());
+    Ok((service, sim))
+}
+
+/// Service over default-open [`fleet`] (`allow` mode) with a [`SimBackend`] on `h2c-desk`.
+pub fn service_with_sim_open(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>)> {
     let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
     let sim = Arc::new(SimBackend::new(
         Some(h2c_telemetry()),

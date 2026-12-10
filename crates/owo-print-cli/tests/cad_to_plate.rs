@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use common::{BoxResult, SimBackend, TestDir, TestResult, fleet, sliced_archive, write_file};
+use common::{BoxResult, SimBackend, TestDir, TestResult, sliced_archive, write_file};
 use owo_print_bambu::build_command_json;
 use owo_print_cli::ipc::ToolCallResult;
 use owo_print_cli::paths::Paths;
@@ -159,7 +159,8 @@ fn loaded_h2c() -> PrinterTelemetry {
 /// Service on `dir` with a loaded sim H2C as `h2c-desk`, a [`PlateSlicer`], and the pad
 /// manifest fixture under `dir/hw/owo-pad`.
 fn setup(dir: &TestDir) -> BoxResult<(PrintService, Arc<SimBackend>, Arc<PlateSlicer>)> {
-    let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+    let mut service =
+        PrintService::new(common::prompt_user_fleet()?, &Paths::rooted_at(dir.path()));
     let sim = Arc::new(SimBackend::new(
         Some(loaded_h2c()),
         vec![0xFF, 0xD8, 0xFF, 0xD9],

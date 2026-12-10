@@ -185,7 +185,7 @@ pub fn build_print_state_entries(service: &PrintService) -> Vec<BuiltStateEntry>
         .unwrap_or_else(|_| PrintQueue::default());
 
     let mut entries = Vec::with_capacity(service.fleet.printers.len() + 1);
-    let mut fleet_summary = if service.config_error.is_some() {
+    let mut fleet_summary = if service.is_degraded() {
         SummaryState::Alert
     } else if service.fleet.printers.is_empty() {
         SummaryState::Idle
@@ -341,7 +341,7 @@ pub fn build_print_state_entries(service: &PrintService) -> Vec<BuiltStateEntry>
         }
     }
 
-    let config_degraded = service.config_error.is_some();
+    let config_degraded = service.is_degraded();
     let mut fleet_payload = build_fleet_payload(
         service.fleet.printers.len(),
         active_prints,

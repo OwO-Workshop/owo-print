@@ -79,6 +79,12 @@ impl Paths {
         self.config_dir().join("print.toml")
     }
 
+    /// `~/.config/owo/mcp-policy.toml` (opt-in unified MCP permissions policy).
+    #[must_use]
+    pub fn mcp_policy(&self) -> PathBuf {
+        self.config_dir().join("mcp-policy.toml")
+    }
+
     /// `~/Library/Application Support/owo`, shared by every OwO product.
     fn support_dir(&self) -> PathBuf {
         self.home

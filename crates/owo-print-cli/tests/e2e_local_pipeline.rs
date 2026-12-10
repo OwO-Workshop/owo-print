@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{BoxResult, TestDir, TestResult, fleet, sliced_archive};
+use common::{BoxResult, TestDir, TestResult, sliced_archive};
 use ftps_mock::{MockFtpsServer, MockPasvBehavior, TEST_ACCESS_CODE};
 use mqtt_mock::{BrokerEvent, MockTlsMqttBroker, generate_self_signed_acceptor};
 use owo_print_bambu::{
@@ -382,7 +382,8 @@ impl Rig {
         )?;
 
         let dir = TestDir::new()?;
-        let mut service = PrintService::new(fleet()?, &Paths::rooted_at(dir.path()));
+        let mut service =
+            PrintService::new(common::prompt_user_fleet()?, &Paths::rooted_at(dir.path()));
         service.slicer = Some(slicer);
         service
             .backends
