@@ -263,7 +263,7 @@ fn rpc_round_trip_ping_health_describe_and_tools_call() -> TestResult {
         Some(SERVICE_RPC_SEMVER)
     );
     assert_eq!(describe.protocol_semver.as_deref(), Some("2.0.0"));
-    assert_eq!(describe.tools.len(), 27);
+    assert_eq!(describe.tools.len(), 37);
 
     let listed = client.call_tool("owo_print_list_printers", json!({}))?;
     assert!(!listed.is_error);

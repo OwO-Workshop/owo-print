@@ -163,6 +163,13 @@ impl Paths {
         self.support_dir().join("print").join("uploads")
     }
 
+    /// Private `0700` dir holding ephemeral `0600` `ArtifactRef` files (camera frames, plate
+    /// thumbnails) returned over `owod.sock` so bulk image bytes never traverse the control plane.
+    #[must_use]
+    pub fn artifacts_dir(&self) -> PathBuf {
+        self.support_dir().join("print").join("artifacts")
+    }
+
     /// `~/Library/Application Support/owo/print/queue.json` (local print queue and plate gate).
     #[must_use]
     pub fn queue_file(&self) -> PathBuf {

@@ -4,17 +4,30 @@
 //! and Pillar 5 single-use `approval_token` binding/replay protection for `owo-ctl/v1`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use owo_ctl::{ErrorCode, ErrorObject, MAX_EVENT_PAYLOAD_BYTES, is_valid_approval_id};
+use owo_ctl::{ArtifactRef, ErrorCode, ErrorObject, MAX_EVENT_PAYLOAD_BYTES, is_valid_approval_id};
 use owo_print_core::{
     ApprovalId, ApprovalRecord, ApprovalStatus, LightMode, PrinterCommand, SpeedProfile,
-    StagedAction,
+    StagedAction, system_unix_ms,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::paths::find_symlink_ancestor;
+use crate::secure_fs::{ensure_private_dir, write_new_private};
 use crate::service::{PrintService, hex};
+use crate::ui_tools::decode_base64;
+
+/// Retention TTL for ephemeral `0600` `ArtifactRef` files written for `owod.sock` responses.
+pub const ARTIFACT_TTL: Duration = Duration::from_secs(600);
+
+/// Monotonic counter disambiguating ephemeral `ArtifactRef` IDs within one process.
+static ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Secret key names forbidden in `owo-ctl/v1` payloads (`RULE-036`).
 const FORBIDDEN_SECRET_KEYS: &[&str] = &[
@@ -146,24 +159,111 @@ pub(crate) fn check_no_data_plane_blobs(value: &Value) -> Result<(), String> {
     }
 }
 
-/// Strips data-plane image payloads from `owod.sock` command responses so `owod.sock` carries
-/// opaque metadata/identifiers only (`SPEC.md` §7).
-pub fn sanitize_ctl_output(command: &str, mut output: Map<String, Value>) -> Map<String, Value> {
+/// Replaces inline data-plane image payloads (`data_url`, `thumbnail`, `thumbnail_data_url`)
+/// with validated `0600` local [`ArtifactRef`] handles under `artifacts_dir` so `owod.sock`
+/// carries control-plane metadata only (`SPEC.md` §7) while agents can read the image bytes.
+///
+/// Fails closed if `artifacts_dir` (or any ancestor) is a symlink, has insecure permissions,
+/// or if the data URL fails decoding or validation.
+pub fn sanitize_ctl_output(
+    command: &str,
+    mut output: Map<String, Value>,
+    artifacts_dir: &Path,
+) -> Result<Map<String, Value>, String> {
     if command == "print.get_camera_frame" {
-        let had_frame = output.remove("data_url").is_some();
-        output.insert("data_plane_omitted".to_owned(), json!(had_frame));
-        output.insert(
-            "notice".to_owned(),
-            json!(
-                "Camera JPEG bytes are never sent over owod.sock; fetch via direct control.sock or owo ui print."
-            ),
-        );
+        if let Some(raw) = output.remove("data_url")
+            && let Some(data_url) = raw.as_str()
+        {
+            let artifact = persist_data_url_artifact(data_url, artifacts_dir)?;
+            let val = serde_json::to_value(&artifact)
+                .map_err(|err| format!("serialize ArtifactRef: {err}"))?;
+            output.insert("artifact".to_owned(), val);
+        }
     } else if command == "print.get_plate_preview" {
-        let had_thumb =
-            output.remove("thumbnail").is_some() || output.remove("thumbnail_data_url").is_some();
-        output.insert("thumbnail_omitted".to_owned(), json!(had_thumb));
+        let thumb = output
+            .remove("thumbnail")
+            .or_else(|| output.remove("thumbnail_data_url"));
+        output.remove("thumbnail_data_url");
+        if let Some(raw) = thumb
+            && let Some(data_url) = raw.as_str()
+        {
+            let artifact = persist_data_url_artifact(data_url, artifacts_dir)?;
+            let val = serde_json::to_value(&artifact)
+                .map_err(|err| format!("serialize ArtifactRef: {err}"))?;
+            output.insert("artifact".to_owned(), val);
+        }
     }
-    output
+    Ok(output)
+}
+
+/// Decodes a `data:image/{jpeg,png};base64,...` URL and writes the raw bytes atomically as a
+/// `0600` non-symlink file inside `0700` `artifacts_dir`, returning a validated [`ArtifactRef`].
+fn persist_data_url_artifact(data_url: &str, artifacts_dir: &Path) -> Result<ArtifactRef, String> {
+    let (mime_type, ext, b64) = if let Some(rest) = data_url.strip_prefix("data:image/jpeg;base64,")
+    {
+        ("image/jpeg", "jpg", rest)
+    } else if let Some(rest) = data_url.strip_prefix("data:image/png;base64,") {
+        ("image/png", "png", rest)
+    } else {
+        return Err("unsupported data URL MIME type for ArtifactRef".to_owned());
+    };
+    let bytes = decode_base64(b64)?;
+    if bytes.is_empty() {
+        return Err("empty image payload cannot be persisted as ArtifactRef".to_owned());
+    }
+
+    if let Some(link) = find_symlink_ancestor(artifacts_dir) {
+        return Err(format!(
+            "artifacts directory runs through symlink {}",
+            link.display()
+        ));
+    }
+    ensure_private_dir(artifacts_dir).map_err(|err| format!("artifacts directory: {err}"))?;
+    prune_stale_artifacts(artifacts_dir, ARTIFACT_TTL);
+
+    let sha256 = hex(&Sha256::digest(&bytes));
+    let seq = ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sha_prefix = sha256.get(..16).unwrap_or(&sha256);
+    let artifact_id = format!("art_{:x}_{:x}_{sha_prefix}", std::process::id(), seq);
+    let dest = artifacts_dir.join(format!("{artifact_id}.{ext}"));
+    write_new_private(&dest, &bytes).map_err(|err| format!("write ArtifactRef file: {err}"))?;
+
+    let now_ms = system_unix_ms();
+    let ttl_ms = u64::try_from(ARTIFACT_TTL.as_millis()).unwrap_or(u64::MAX);
+    let artifact = ArtifactRef {
+        artifact_id,
+        path: dest.to_string_lossy().into_owned(),
+        mime_type: mime_type.to_owned(),
+        byte_len: bytes.len() as u64,
+        sha256,
+        expires_at_unix_ms: Some(now_ms.saturating_add(ttl_ms)),
+    };
+    artifact
+        .validate()
+        .map_err(|err| format!("invalid ArtifactRef: {err}"))?;
+    Ok(artifact)
+}
+
+/// Removes stale regular files in `dir` older than `age` without following symlinks.
+fn prune_stale_artifacts(dir: &Path, age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_regular = entry.file_type().is_ok_and(|ft| ft.is_file());
+        if !is_regular {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > age);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Computes a deterministic canonical JSON SHA-256 digest (hex) for `command` + `arguments`.

@@ -2,8 +2,7 @@
 
 //! `owo-ctl/v1` `AbilityManifest` and `RegisterParams` builder for `owo-printd`.
 //!
-//! Maps all 27 `owo_print_*` Service RPC tools to canonical `print.<action>` commands,
-//! adds the 7 lifecycle/fleet actions required by the unified `owo print <action>` CLI,
+//! Maps all 37 `owo_print_*` Service RPC tools 1:1 to canonical `print.<action>` commands,
 //! tags `risk_tier` and `requires_approval` on all 10 physical/plate-gate commands, and
 //! declares the `print.job.state` metadata event and `print` / `print/<printer_id>` surfaces.
 
@@ -80,30 +79,12 @@ pub fn is_async_job_command(command: &str) -> bool {
     ASYNC_JOB_COMMANDS.contains(&command)
 }
 
-/// Maps a canonical `print.<action>` command name to its legacy `owo_print_<action>` tool name,
-/// if it is backed by one of the 27 Service RPC tools.
+/// Maps a canonical `print.<action>` command name to its `owo_print_<action>` Service RPC tool
+/// name (1:1 parity across `owod.sock` and `control.sock`).
 #[must_use]
 pub fn command_to_legacy_tool(command: &str) -> Option<String> {
     let action = command.strip_prefix("print.")?;
-    if is_lifecycle_or_fleet_action(action) {
-        return None;
-    }
     Some(format!("owo_print_{action}"))
-}
-
-/// Returns `true` if `action` is one of the 7 lifecycle/fleet actions not in `catalog::tools()`.
-#[must_use]
-fn is_lifecycle_or_fleet_action(action: &str) -> bool {
-    matches!(
-        action,
-        "version"
-            | "health"
-            | "fleet_list"
-            | "fleet_set_default"
-            | "fleet_test"
-            | "validate_ip"
-            | "validate_id"
-    )
 }
 
 /// Builds the full `owo-ctl/v1` [`RegisterParams`] for `owo-printd`.
@@ -134,9 +115,10 @@ pub fn build_register_params(
 /// Builds the canonical `AbilityManifest` (`commands[]`, `events[]`, `surfaces[]`) for `print`.
 #[must_use]
 pub fn build_ability_manifest(fleet: &FleetConfig, policy: &PolicyConfig) -> AbilityManifest {
-    let mut commands = Vec::with_capacity(34);
+    let catalog_tools = catalog::tools();
+    let mut commands = Vec::with_capacity(catalog_tools.len());
 
-    for def in catalog::tools() {
+    for def in catalog_tools {
         let action = def.name.strip_prefix("owo_print_").unwrap_or(&def.name);
         let name = format!("{SERVICE_NAME}.{action}");
         let is_physical = is_physical_or_plate_gate(&name);
@@ -152,7 +134,7 @@ pub fn build_ability_manifest(fleet: &FleetConfig, policy: &PolicyConfig) -> Abi
         let output_schema = output_schema_for(&name);
 
         let async_job = is_async_job_command(&name);
-        let idempotent = risk_tier == RiskTier::ReadOnly;
+        let idempotent = risk_tier == RiskTier::ReadOnly || name == "print.fleet_set_default";
         commands.push(CommandSpec {
             name,
             description: truncate_chars(&def.description, 512),
@@ -166,8 +148,6 @@ pub fn build_ability_manifest(fleet: &FleetConfig, policy: &PolicyConfig) -> Abi
             since_version: None,
         });
     }
-
-    commands.extend(lifecycle_and_fleet_commands());
 
     let events = vec![
         EventSpec {
@@ -248,175 +228,6 @@ pub fn build_ability_manifest(fleet: &FleetConfig, policy: &PolicyConfig) -> Abi
     }
 }
 
-/// Builds the 7 lifecycle and fleet commands exposed for unified `owo print <action>` CLI parity.
-fn lifecycle_and_fleet_commands() -> Vec<CommandSpec> {
-    let empty_obj = value_to_object(json!({
-        "type": "object",
-        "properties": {},
-        "required": [],
-        "additionalProperties": false
-    }));
-    let printer_id_schema = value_to_object(json!({
-        "type": "object",
-        "properties": {
-            "printer_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" }
-        },
-        "required": ["printer_id"],
-        "additionalProperties": false
-    }));
-    let generic_out = value_to_object(json!({ "type": "object" }));
-
-    vec![
-        CommandSpec {
-            name: "print.version".to_owned(),
-            description: "Return owo-printd version and protocol compatibility metadata.".to_owned(),
-            input_schema: empty_obj.clone(),
-            output_schema: value_to_object(json!({
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string" },
-                    "version": { "type": "string" },
-                    "pid": { "type": "integer", "minimum": 1 },
-                    "protocol_semver": { "type": "string" },
-                    "min_protocol_semver": { "type": "string" },
-                    "negotiated_semver": { "type": ["string", "null"] },
-                    "service_rpc_version": { "type": "integer", "minimum": 1 },
-                    "service_rpc_semver": { "type": "string" }
-                },
-                "required": [
-                    "service",
-                    "version",
-                    "pid",
-                    "protocol_semver",
-                    "min_protocol_semver",
-                    "negotiated_semver",
-                    "service_rpc_version",
-                    "service_rpc_semver"
-                ]
-            })),
-            risk_tier: RiskTier::ReadOnly,
-            requires_approval: false,
-            async_job: false,
-            idempotent: true,
-            deprecated: false,
-            since_version: None,
-        },
-        CommandSpec {
-            name: "print.health".to_owned(),
-            description: "Return owo-printd health status, uptime, fleet counts, and slicer availability.".to_owned(),
-            input_schema: empty_obj.clone(),
-            output_schema: value_to_object(json!({
-                "type": "object",
-                "properties": {
-                    "status": { "type": "string" },
-                    "service": { "type": "string" },
-                    "version": { "type": "string" },
-                    "uptime_secs": { "type": "integer", "minimum": 0 },
-                    "printers": { "type": "integer", "minimum": 0 },
-                    "backends_connected": { "type": "integer", "minimum": 0 },
-                    "slicer_available": { "type": "boolean" },
-                    "negotiated_semver": { "type": ["string", "null"] }
-                },
-                "required": ["status", "service", "version", "uptime_secs"]
-            })),
-            risk_tier: RiskTier::ReadOnly,
-            requires_approval: false,
-            async_job: false,
-            idempotent: true,
-            deprecated: false,
-            since_version: None,
-        },
-        CommandSpec {
-            name: "print.fleet_list".to_owned(),
-            description: "List configured printers from ~/.config/owo/print.toml (never returns access codes).".to_owned(),
-            input_schema: empty_obj,
-            output_schema: generic_out.clone(),
-            risk_tier: RiskTier::ReadOnly,
-            requires_approval: false,
-            async_job: false,
-            idempotent: true,
-            deprecated: false,
-            since_version: None,
-        },
-        CommandSpec {
-            name: "print.fleet_set_default".to_owned(),
-            description: "Set default_printer in ~/.config/owo/print.toml atomically under flock.".to_owned(),
-            input_schema: printer_id_schema.clone(),
-            output_schema: generic_out.clone(),
-            risk_tier: RiskTier::Write,
-            requires_approval: false,
-            async_job: false,
-            idempotent: true,
-            deprecated: false,
-            since_version: None,
-        },
-        CommandSpec {
-            name: "print.fleet_test".to_owned(),
-            description: "Connect to a configured LAN printer, verify credentials/TLS, and print a short status summary.".to_owned(),
-            input_schema: printer_id_schema,
-            output_schema: generic_out,
-            risk_tier: RiskTier::ReadOnly,
-            requires_approval: false,
-            async_job: false,
-            idempotent: true,
-            deprecated: false,
-            since_version: None,
-        },
-        CommandSpec {
-            name: "print.validate_ip".to_owned(),
-            description: "Validate that an IPv4 literal is a pinned RFC 1918 or link-local LAN printer IP.".to_owned(),
-            input_schema: value_to_object(json!({
-                "type": "object",
-                "properties": {
-                    "ip": { "type": "string", "minLength": 1, "maxLength": 64 }
-                },
-                "required": ["ip"],
-                "additionalProperties": false
-            })),
-            output_schema: value_to_object(json!({
-                "type": "object",
-                "properties": {
-                    "valid": { "type": "boolean" },
-                    "ip": { "type": "string" }
-                },
-                "required": ["valid"]
-            })),
-            risk_tier: RiskTier::ReadOnly,
-            requires_approval: false,
-            async_job: false,
-            idempotent: true,
-            deprecated: false,
-            since_version: None,
-        },
-        CommandSpec {
-            name: "print.validate_id".to_owned(),
-            description: "Validate a canonical printer profile ID.".to_owned(),
-            input_schema: value_to_object(json!({
-                "type": "object",
-                "properties": {
-                    "printer_id": { "type": "string", "minLength": 1, "maxLength": 64 }
-                },
-                "required": ["printer_id"],
-                "additionalProperties": false
-            })),
-            output_schema: value_to_object(json!({
-                "type": "object",
-                "properties": {
-                    "valid": { "type": "boolean" },
-                    "printer_id": { "type": "string" }
-                },
-                "required": ["valid"]
-            })),
-            risk_tier: RiskTier::ReadOnly,
-            requires_approval: false,
-            async_job: false,
-            idempotent: true,
-            deprecated: false,
-            since_version: None,
-        },
-    ]
-}
-
 fn output_schema_for(command: &str) -> Map<String, Value> {
     if is_async_job_command(command) {
         return value_to_object(json!({
@@ -429,7 +240,62 @@ fn output_schema_for(command: &str) -> Map<String, Value> {
             "required": ["job_id", "status"]
         }));
     }
-    value_to_object(json!({ "type": "object" }))
+    match command {
+        "print.version" => value_to_object(json!({
+            "type": "object",
+            "properties": {
+                "service": { "type": "string" },
+                "version": { "type": "string" },
+                "pid": { "type": "integer", "minimum": 1 },
+                "protocol_semver": { "type": "string" },
+                "min_protocol_semver": { "type": "string" },
+                "negotiated_semver": { "type": ["string", "null"] },
+                "service_rpc_version": { "type": "integer", "minimum": 1 },
+                "service_rpc_semver": { "type": "string" }
+            },
+            "required": [
+                "service",
+                "version",
+                "pid",
+                "protocol_semver",
+                "min_protocol_semver",
+                "negotiated_semver",
+                "service_rpc_version",
+                "service_rpc_semver"
+            ]
+        })),
+        "print.health" => value_to_object(json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string" },
+                "service": { "type": "string" },
+                "version": { "type": "string" },
+                "uptime_secs": { "type": "integer", "minimum": 0 },
+                "printers": { "type": "integer", "minimum": 0 },
+                "backends_connected": { "type": "integer", "minimum": 0 },
+                "slicer_available": { "type": "boolean" },
+                "negotiated_semver": { "type": ["string", "null"] }
+            },
+            "required": ["status", "service", "version", "uptime_secs"]
+        })),
+        "print.validate_ip" => value_to_object(json!({
+            "type": "object",
+            "properties": {
+                "valid": { "type": "boolean" },
+                "ip": { "type": "string" }
+            },
+            "required": ["valid"]
+        })),
+        "print.validate_id" => value_to_object(json!({
+            "type": "object",
+            "properties": {
+                "valid": { "type": "boolean" },
+                "printer_id": { "type": "string" }
+            },
+            "required": ["valid"]
+        })),
+        _ => value_to_object(json!({ "type": "object" })),
+    }
 }
 
 fn value_to_object(value: Value) -> Map<String, Value> {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The 27 `owo_print_*` tools advertised over `service/describe` and `owo mcp --service print`.
+//! The 37 `owo_print_*` tools advertised over `service/describe` and `owo mcp --service print`.
 //!
 //! Read tools are `read_only: true, destructive: false`. Physical tools are
 //! `read_only: false, destructive: false`: calling one only stages a Micro-Approval Card. The
@@ -18,6 +18,12 @@ pub const MAX_PATH_ARG_BYTES: usize = 1024;
 /// Upper bound for each list of slice input, settings or filament files, so one call
 /// cannot fan out into an unbounded slicer argv.
 pub const MAX_SLICE_FILES: usize = 16;
+
+/// Upper bound, in seconds, for a per-request `owo_print_slice_model` timeout (30 min).
+pub const MAX_SLICE_TIMEOUT_SECS: u64 = 1800;
+
+/// Upper bound for 1-based plate indices accepted by slice and preview tools.
+pub const MAX_PLATE_INDEX: u32 = 64;
 
 /// JSON Schema for a `printer_id`: the `PrinterId` charset and 32-byte length cap.
 fn printer_id() -> Value {
@@ -65,8 +71,13 @@ fn tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> 
     }
 }
 
-/// Every tool in wire order: 13 read tools, 8 physical (approval-staging) tools, then the 6
-/// local queue tools (`owo_print_queue_list` is the only read-only one).
+/// JSON Schema for an async slice/CAD job id (`job.schema.json#/$defs/jobId`).
+fn async_job_id() -> Value {
+    json!({ "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" })
+}
+
+/// Every tool in wire order: read/slicer/inspection tools, physical (approval-staging) tools,
+/// local queue tools, and lifecycle/fleet tools (exact 1:1 parity with `AbilityManifest`).
 #[must_use]
 pub fn tools() -> Vec<ServiceToolDef> {
     let temp = json!({ "type": "number", "minimum": 0, "maximum": 350 });
@@ -149,9 +160,39 @@ pub fn tools() -> Vec<ServiceToolDef> {
                     "output_path": path(),
                     "settings_files": paths(0),
                     "filament_files": paths(0),
+                    "bed_type": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "orient": { "type": "boolean" },
+                    "arrange": { "type": "boolean" },
+                    "ensure_on_bed": { "type": "boolean" },
+                    "plate_target": { "type": "integer", "minimum": 0, "maximum": MAX_PLATE_INDEX },
+                    "filament_ids": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "maxItems": MAX_SLICE_FILES,
+                    },
+                    "allow_newer_file": { "type": "boolean" },
+                    "timeout": { "type": "integer", "minimum": 1, "maximum": MAX_SLICE_TIMEOUT_SECS },
                 }),
                 &["input_models", "output_path"],
             ),
+            true,
+        ),
+        tool(
+            "owo_print_get_job",
+            "Poll an asynchronous slice_model or cad_to_plate job by job_id; returns status (queued, running, completed, failed) and full result payload including output_path, manifest, and start_print_args when completed.",
+            schema(json!({ "job_id": async_job_id() }), &["job_id"]),
+            true,
+        ),
+        tool(
+            "owo_print_probe_slicer",
+            "Probe the configured local OrcaSlicer/BambuStudio CLI binary and return its flavor, canonical path, and version.",
+            schema(json!({}), &[]),
+            true,
+        ),
+        tool(
+            "owo_print_inspect_model",
+            "Inspect an input mesh (.stl/.step/.3mf) via the local slicer --info flag; returns bounding box, volume, triangle count, and manifold status.",
+            schema(json!({ "path": path() }), &["path"]),
             true,
         ),
         tool(
@@ -339,6 +380,54 @@ pub fn tools() -> Vec<ServiceToolDef> {
             "Stage a Micro-Approval Card with a live bed frame asking a human to confirm the build plate is clear; only the human's approval unlocks the next queued job.",
             printer_only(),
             false,
+        ),
+        tool(
+            "owo_print_version",
+            "Return owo-printd version and protocol compatibility metadata.",
+            schema(json!({}), &[]),
+            true,
+        ),
+        tool(
+            "owo_print_health",
+            "Return owo-printd health status, uptime, fleet counts, and slicer availability.",
+            schema(json!({}), &[]),
+            true,
+        ),
+        tool(
+            "owo_print_fleet_list",
+            "List configured printers from ~/.config/owo/print.toml (never returns access codes).",
+            schema(json!({}), &[]),
+            true,
+        ),
+        tool(
+            "owo_print_fleet_set_default",
+            "Set default_printer in ~/.config/owo/print.toml atomically under flock.",
+            printer_only(),
+            false,
+        ),
+        tool(
+            "owo_print_fleet_test",
+            "Connect to a configured LAN printer, verify credentials/TLS, and print a short status summary.",
+            printer_only(),
+            true,
+        ),
+        tool(
+            "owo_print_validate_ip",
+            "Validate that an IPv4 literal is a pinned RFC 1918 or link-local LAN printer IP.",
+            schema(
+                json!({ "ip": { "type": "string", "minLength": 1, "maxLength": 64 } }),
+                &["ip"],
+            ),
+            true,
+        ),
+        tool(
+            "owo_print_validate_id",
+            "Validate a canonical printer profile ID.",
+            schema(
+                json!({ "printer_id": { "type": "string", "minLength": 1, "maxLength": 64 } }),
+                &["printer_id"],
+            ),
+            true,
         ),
     ]
 }
