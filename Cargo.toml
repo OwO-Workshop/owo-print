@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/OwO-Workshop/owo-print"
@@ -48,9 +48,9 @@ toml_edit = "=0.22.27"
 zeroize = "=1.9.2"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Workspace crates
-owo-print-bambu = { version = "0.2.0", path = "crates/owo-print-bambu" }
-owo-print-core = { version = "0.2.0", path = "crates/owo-print-core" }
-owo-print-slicer = { version = "0.2.0", path = "crates/owo-print-slicer" }
+owo-print-bambu = { version = "0.3.0", path = "crates/owo-print-bambu" }
+owo-print-core = { version = "0.3.0", path = "crates/owo-print-core" }
+owo-print-slicer = { version = "0.3.0", path = "crates/owo-print-slicer" }
 
 [profile.release]
 opt-level = 3
