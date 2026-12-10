@@ -1055,7 +1055,8 @@ impl VideoDepacketizer {
 }
 
 /// Connects to `<lan_ip>:322` over pinned TLS, performs RFC 2326 RTSP negotiation with zeroized
-/// Basic auth headers, and streams decoded JPEG (VideoToolbox) or raw H.264 Annex-B `CameraFrame`s.
+/// Basic or RFC 2617 Digest auth headers, and streams decoded JPEG (VideoToolbox) or raw H.264
+/// Annex-B `CameraFrame`s.
 ///
 /// The Access Code and auth header are dropped once the handshake ends. Packets on channels other
 /// than the negotiated RTP channel are skipped. The task sends at most one error, then ends on EOF,
@@ -1923,9 +1924,10 @@ fn parse_digest_challenge(header_value: &str) -> Result<DigestChallenge, PrintEr
                             "unterminated escape in RTSPS Digest challenge".to_owned(),
                         ));
                     };
-                    if escaped.is_ascii_control() {
+                    if !escaped.is_ascii() || escaped.is_ascii_control() {
                         return Err(PrintError::ProtocolError(
-                            "RTSPS Digest challenge escape contains control character".to_owned(),
+                            "RTSPS Digest challenge escape contains non-ASCII or control character"
+                                .to_owned(),
                         ));
                     }
                     decoded.push(char::from(escaped));
@@ -2558,6 +2560,7 @@ mod tests {
             r#"Digest realm="LIVE555", nonce="abc", qop="auth-int""#,
             "Digest realm=\"LIVE555\r\nX-Injected: 1\", nonce=\"abc\"",
             "Digest realm=\"LIVE555\", nonce=\"abc\n\"",
+            "Digest realm=\"a\\\u{00e9}\", nonce=\"abc\"",
             r#"Digest realm="LIVE555, nonce="abc""#,
             r#"Digest realm="LIVE555", realm="dup", nonce="abc""#,
             r#"Digest realm="LIVE555", nonce="a", nonce="b""#,

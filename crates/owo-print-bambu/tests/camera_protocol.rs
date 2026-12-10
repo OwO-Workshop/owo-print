@@ -1242,6 +1242,9 @@ async fn rtsps_322_mock_tls_server_handles_live555_digest_auth_and_stale_nonce()
             );
         }
 
+        let expected_stream_uri = format!("rtsps://{lan_addr}/streaming/live/1");
+        let expected_control_uri = format!("rtsps://{lan_addr}/streaming/live/1/trackID=0");
+
         let describe_auth = reqs[2]
             .1
             .iter()
@@ -1258,6 +1261,10 @@ async fn rtsps_322_mock_tls_server_handles_live555_digest_auth_and_stale_nonce()
             Some("LIVE555 Streaming Media")
         );
         assert_eq!(extract_digest_param(describe_auth, "nonce"), Some(nonce_1));
+        assert_eq!(
+            extract_digest_param(describe_auth, "uri"),
+            Some(expected_stream_uri.as_str())
+        );
         let describe_resp = extract_digest_param(describe_auth, "response").ok_or_else(|| {
             PrintError::ProtocolError("missing Digest response on DESCRIBE".to_owned())
         })?;
@@ -1276,6 +1283,10 @@ async fn rtsps_322_mock_tls_server_handles_live555_digest_auth_and_stale_nonce()
                 PrintError::ProtocolError("missing Digest header on SETUP".to_owned())
             })?;
         assert_eq!(extract_digest_param(setup_auth, "nonce"), Some(nonce_1));
+        assert_eq!(
+            extract_digest_param(setup_auth, "uri"),
+            Some(expected_control_uri.as_str())
+        );
         let setup_resp = extract_digest_param(setup_auth, "response").ok_or_else(|| {
             PrintError::ProtocolError("missing Digest response on SETUP".to_owned())
         })?;
