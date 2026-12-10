@@ -23,7 +23,6 @@
     approvals: [],
     chamberLightOn: false,
     lastUpdatedMs: null,
-    previewMode: false,
     loading: false,
   };
 
@@ -149,9 +148,6 @@
   }
 
   async function printRpc(action, args) {
-    if (state.previewMode) {
-      return previewRpc(action, args || {});
-    }
     if (!window.OwOUI || typeof window.OwOUI.call !== 'function') {
       throw new Error('OwOUI runtime bridge unavailable');
     }
@@ -796,6 +792,8 @@
 
       if (!state.selectedSlice && state.slices.length > 0) {
         await loadPlatePreview(state.slices[0].name);
+      } else if (state.selectedSlice) {
+        await loadPlatePreview(state.selectedSlice);
       }
 
       state.lastUpdatedMs = Date.now();
@@ -831,115 +829,6 @@
     } catch (err) {
       notify(err.message, 'error');
     }
-  }
-
-  function previewRpc(action, args) {
-    const pid = args.printer_id || 'h2c-desk';
-    if (action === 'list_printers') {
-      return Promise.resolve({
-        printers: [
-          { id: 'h2c-desk', model: 'H2C', default: true },
-          { id: 'x1c-shop', model: 'X1C', default: false },
-        ],
-      });
-    }
-    if (action === 'get_status') {
-      return Promise.resolve({
-        status_pill: 'working',
-        subtask_name: 'cable_clip_v4.gcode.3mf',
-        progress_percent: 64,
-        layer_num: 115,
-        total_layer_num: 180,
-        remaining_time_mins: 42,
-        speed_profile: 'standard',
-        nozzles: [{ index: 0, is_active: true, temp_c: 220.4, target_temp_c: 220 }],
-        bed_temp_c: 60.1,
-        bed_target_temp_c: 60,
-        chamber_temp_c: 34.5,
-        chamber_target_temp_c: 35,
-        lights: { chamber_light: state.chamberLightOn ? 'on' : 'off' },
-        thermal_history: [
-          { nozzle_c: 218.0, bed_c: 59.5, chamber_c: 33.2 },
-          { nozzle_c: 219.4, bed_c: 59.8, chamber_c: 33.8 },
-          { nozzle_c: 220.1, bed_c: 60.0, chamber_c: 34.1 },
-          { nozzle_c: 220.4, bed_c: 60.1, chamber_c: 34.5 },
-        ],
-        alert_banners: [],
-      });
-    }
-    if (action === 'get_camera_frame') {
-      return Promise.resolve({ printer_id: pid, content_type: 'image/jpeg', data_url: null });
-    }
-    if (action === 'list_slices') {
-      return Promise.resolve({
-        slices: [
-          { name: 'cable_clip_v4.gcode.3mf', size_bytes: 1843200 },
-          { name: 'enclosure_hinge_set.gcode.3mf', size_bytes: 3294120 },
-        ],
-      });
-    }
-    if (action === 'get_plate_preview') {
-      return Promise.resolve({
-        file: args.slice_name || 'cable_clip_v4.gcode.3mf',
-        sha256_prefix: 'a4f9c210e8b3',
-        bed_type: 'Textured PEI Plate',
-        plate_count: 1,
-        plate: {
-          index: 1,
-          layer_count: 180,
-          prediction_secs: 6420,
-          weight_grams: 48.6,
-          object_count: 4,
-          gcode_nozzle_temp_c: 220,
-          gcode_bed_temp_c: 60,
-          filaments: [
-            { id: 1, type: 'PLA', color: 'C8A86BFF', used_g: 36.2 },
-            { id: 2, type: 'PETG', color: '2F3542FF', used_g: 12.4 },
-          ],
-        },
-        thumbnail: null,
-        warnings: [],
-      });
-    }
-    if (action === 'queue_list') {
-      return Promise.resolve({
-        plates: { [pid]: 'needs_clearing' },
-        jobs: [
-          { id: 'job-1', position: 1, printer_id: pid, title: 'enclosure_hinge_set.gcode.3mf', size_bytes: 3294120, sha256_hex: '9bc1028ef412' },
-          { id: 'job-2', position: 2, printer_id: pid, title: 'spool_holder_bracket.gcode.3mf', size_bytes: 1411008, sha256_hex: '44d819ae7701' },
-        ],
-      });
-    }
-    if (action === 'get_ams_vortek') {
-      return Promise.resolve({
-        printer_id: pid,
-        active_extruder: 0,
-        ams_units: [
-          {
-            id: 0,
-            humidity_level: 2,
-            temp_c: 26.4,
-            trays: [
-              { id: 0, material: 'PLA', color_rgba: 'C8A86BFF', remain_percent: 82, nozzle_temp_min_c: 190, nozzle_temp_max_c: 230 },
-              { id: 1, material: 'PETG', color_rgba: '2F3542FF', remain_percent: 54, nozzle_temp_min_c: 230, nozzle_temp_max_c: 260 },
-              { id: 2, material: 'PLA', color_rgba: 'ECEAE4FF', remain_percent: 91, nozzle_temp_min_c: 190, nozzle_temp_max_c: 230 },
-              { id: 3, material: 'ABS', color_rgba: 'FF6A5CFF', remain_percent: 28, nozzle_temp_min_c: 240, nozzle_temp_max_c: 270 },
-            ],
-          },
-        ],
-        vt_tray: { id: 254, material: 'TPU', color_rgba: '56D364FF', remain_percent: 65, nozzle_temp_min_c: 210, nozzle_temp_max_c: 235 },
-        vortek: {
-          slots: [
-            { slot_id: 1, nozzle_diameter_mm: 0.4, state: 'active' },
-            { slot_id: 2, nozzle_diameter_mm: 0.6, state: 'docked' },
-          ],
-        },
-      });
-    }
-    if (action === 'list_approvals') {
-      return Promise.resolve({ approvals: [] });
-    }
-    return Promise.resolve({ status: 'staged', approval_id: 'apr-preview' });
   }
 
   function wireEvents() {
@@ -1039,8 +928,8 @@
     const monitorBtn = $('btn-open-monitor');
     if (monitorBtn) {
       monitorBtn.addEventListener('click', () => {
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ type: 'owo:open-surface', surface: 'monitor' }, '*');
+        if (window.parent && window.parent !== window && window.location.origin && window.location.origin !== 'null') {
+          window.parent.postMessage({ type: 'owo:open-surface', surface: 'monitor' }, window.location.origin);
         }
         notify('Requested OwO Monitor', 'ok');
       });
@@ -1052,9 +941,6 @@
       window.OwOUI.syncEmbeddedMode();
     }
     const params = new URLSearchParams(window.location.search || '');
-    if (params.get('preview') === '1' && window.OwOUI && window.OwOUI.transport() === 'offline') {
-      state.previewMode = true;
-    }
     const initialTab = params.get('tab');
     if (initialTab && TABS.includes(initialTab)) {
       setActiveTab(initialTab);
@@ -1064,11 +950,9 @@
 
     wireEvents();
     void refreshAll();
-    if (!state.previewMode) {
-      setInterval(() => {
-        void refreshAll();
-      }, POLL_INTERVAL_MS);
-    }
+    setInterval(() => {
+      void refreshAll();
+    }, POLL_INTERVAL_MS);
   }
 
   if (document.readyState === 'loading') {
