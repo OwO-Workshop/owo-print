@@ -1059,3 +1059,382 @@ async fn bambu_lan_backend_streams_a_camera_frame_from_the_6000_mock() -> Result
     server_handle.abort();
     Ok(())
 }
+
+/// Extracts a quoted or unquoted `key=value` parameter from an `Authorization: Digest ...` header.
+fn extract_digest_param<'a>(auth_header: &'a str, key: &str) -> Option<&'a str> {
+    let rest = auth_header.strip_prefix("Authorization: Digest ")?;
+    for part in rest.split(',') {
+        let trimmed = part.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case(key) {
+            let val = v.trim();
+            return Some(
+                val.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(val),
+            );
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn rtsps_322_mock_tls_server_handles_live555_digest_auth_and_stale_nonce()
+-> Result<(), PrintError> {
+    let (acceptor, cert_sha) = generate_self_signed_acceptor()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let lan_addr =
+        LanGuard::allow_loopback_for_tests().validate_socket_addr(listener.local_addr()?)?;
+
+    let observed_requests = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let observed_task = Arc::clone(&observed_requests);
+
+    let nonce_1 = "1a2b3c4d5e6f708192a3b4c5d6e7f809";
+    let nonce_2 = "fedcba98765432100123456789abcdef";
+
+    let server_handle = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(tls) = acceptor.accept(tcp).await else {
+            return;
+        };
+        let mut reader = BufReader::new(tls);
+        let mut challenged_describe = false;
+        let mut challenged_play = false;
+
+        for _ in 0..8 {
+            let Ok((req_line, headers)) = read_rtsp_request(&mut reader).await else {
+                return;
+            };
+            let cseq = headers
+                .iter()
+                .find_map(|h| h.strip_prefix("CSeq:").or_else(|| h.strip_prefix("Cseq:")))
+                .map_or("1", str::trim)
+                .to_owned();
+            let auth_hdr = headers
+                .iter()
+                .find(|h| h.starts_with("Authorization:"))
+                .cloned()
+                .unwrap_or_default();
+            if let Ok(mut guard) = observed_task.lock() {
+                guard.push((req_line.clone(), headers));
+            }
+
+            if req_line.starts_with("OPTIONS ") {
+                let resp = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n"
+                );
+                if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+            } else if req_line.starts_with("DESCRIBE ") {
+                if !challenged_describe && !auth_hdr.starts_with("Authorization: Digest ") {
+                    challenged_describe = true;
+                    let resp = format!(
+                        "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\nWWW-Authenticate: Digest realm=\"LIVE555 Streaming Media\", nonce=\"{nonce_1}\"\r\n\r\n"
+                    );
+                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                } else {
+                    let sdp = concat!(
+                        "v=0\r\n",
+                        "o=- 0 0 IN IP4 127.0.0.1\r\n",
+                        "s=Bambu H2C\r\n",
+                        "m=video 0 RTP/AVP 96\r\n",
+                        "a=rtpmap:96 H264/90000\r\n",
+                        "a=control:trackID=0\r\n"
+                    );
+                    let resp = format!(
+                        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+                        sdp.len()
+                    );
+                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            } else if req_line.starts_with("SETUP ") {
+                if !auth_hdr.starts_with("Authorization: Digest ") {
+                    let resp = format!("RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n\r\n");
+                    let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                    let _ = reader.get_mut().flush().await;
+                    return;
+                }
+                let resp = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 998877;timeout=60\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+                );
+                if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+            } else if req_line.starts_with("PLAY ") {
+                if !challenged_play {
+                    challenged_play = true;
+                    let resp = format!(
+                        "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\nWWW-Authenticate: Digest realm=\"LIVE555 Streaming Media\", nonce=\"{nonce_2}\", qop=\"auth\", opaque=\"h2c-opaque-1\", stale=true\r\n\r\n"
+                    );
+                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                } else {
+                    let resp =
+                        format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 998877\r\n\r\n");
+                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = reader.get_mut().flush().await;
+                    let idr_nal = [0x65u8, 0x88, 0x84, 0x21];
+                    let pkt = build_interleaved_rtp_packet(0, true, 1, 90_000, &idr_nal);
+                    let _ = reader.get_mut().write_all(&pkt).await;
+                    let _ = reader.get_mut().flush().await;
+                    break;
+                }
+            }
+            let _ = reader.get_mut().flush().await;
+        }
+    });
+
+    let creds = test_credentials()?;
+    let mut config = BambuCameraConfig::new(
+        lan_addr,
+        TEST_SERIAL,
+        PrinterModel::H2C,
+        CameraProtocol::Rtsps322,
+        Some(cert_sha),
+    )?;
+    config.decoder_mode = RtspsDecoderMode::RawAnnexB;
+
+    let streamer = BambuCameraStreamer::new(config, creds)?;
+    let mut stream = streamer.start_stream().await?;
+
+    let frame = timeout(TEST_TIMEOUT, stream.recv())
+        .await
+        .map_err(|_| {
+            PrintError::ProtocolError("timed out waiting for Digest RTSPS frame".to_owned())
+        })?
+        .ok_or_else(|| {
+            PrintError::ProtocolError("Digest RTSPS stream closed early".to_owned())
+        })??;
+    assert_eq!(frame.format, CameraFrameFormat::H264AnnexB);
+    assert_eq!(
+        frame.bytes,
+        vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21]
+    );
+
+    {
+        let reqs = observed_requests
+            .lock()
+            .map_err(|_| PrintError::ProtocolError("observed requests lock poisoned".to_owned()))?;
+        // OPTIONS(1), DESCRIBE Basic(2), DESCRIBE Digest(3), SETUP Digest(4), PLAY stale(5), PLAY Digest qop=auth(6)
+        assert_eq!(reqs.len(), 6, "unexpected request sequence: {reqs:?}");
+
+        for (idx, (req_line, headers)) in reqs.iter().enumerate() {
+            assert!(
+                !req_line.contains(TEST_ACCESS_CODE),
+                "RTSP request line leaked access code: {req_line}"
+            );
+            let expected_cseq = format!("CSeq: {}", idx + 1);
+            assert!(
+                headers.iter().any(|h| h == &expected_cseq),
+                "expected {expected_cseq} in {headers:?}"
+            );
+        }
+
+        let describe_auth = reqs[2]
+            .1
+            .iter()
+            .find(|h| h.starts_with("Authorization: Digest "))
+            .ok_or_else(|| {
+                PrintError::ProtocolError("missing Digest header on DESCRIBE retry".to_owned())
+            })?;
+        assert_eq!(
+            extract_digest_param(describe_auth, "username"),
+            Some("bblp")
+        );
+        assert_eq!(
+            extract_digest_param(describe_auth, "realm"),
+            Some("LIVE555 Streaming Media")
+        );
+        assert_eq!(extract_digest_param(describe_auth, "nonce"), Some(nonce_1));
+        let describe_resp = extract_digest_param(describe_auth, "response").ok_or_else(|| {
+            PrintError::ProtocolError("missing Digest response on DESCRIBE".to_owned())
+        })?;
+        assert_eq!(describe_resp.len(), 32);
+        assert!(
+            describe_resp
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+
+        let setup_auth = reqs[3]
+            .1
+            .iter()
+            .find(|h| h.starts_with("Authorization: Digest "))
+            .ok_or_else(|| {
+                PrintError::ProtocolError("missing Digest header on SETUP".to_owned())
+            })?;
+        assert_eq!(extract_digest_param(setup_auth, "nonce"), Some(nonce_1));
+        let setup_resp = extract_digest_param(setup_auth, "response").ok_or_else(|| {
+            PrintError::ProtocolError("missing Digest response on SETUP".to_owned())
+        })?;
+        assert_ne!(
+            describe_resp, setup_resp,
+            "SETUP Digest response must differ from DESCRIBE response"
+        );
+
+        let play_retry_auth = reqs[5]
+            .1
+            .iter()
+            .find(|h| h.starts_with("Authorization: Digest "))
+            .ok_or_else(|| {
+                PrintError::ProtocolError("missing Digest header on PLAY retry".to_owned())
+            })?;
+        assert_eq!(
+            extract_digest_param(play_retry_auth, "nonce"),
+            Some(nonce_2)
+        );
+        assert_eq!(extract_digest_param(play_retry_auth, "qop"), Some("auth"));
+        assert_eq!(
+            extract_digest_param(play_retry_auth, "nc"),
+            Some("00000001")
+        );
+        assert_eq!(
+            extract_digest_param(play_retry_auth, "opaque"),
+            Some("h2c-opaque-1")
+        );
+        let cnonce = extract_digest_param(play_retry_auth, "cnonce")
+            .ok_or_else(|| PrintError::ProtocolError("missing cnonce on PLAY retry".to_owned()))?;
+        assert!(!cnonce.is_empty());
+    }
+
+    drop(stream);
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn rtsps_322_digest_auth_fails_closed_on_rejected_retry_and_malformed_challenge()
+-> Result<(), PrintError> {
+    let creds = test_credentials()?;
+
+    // Case 1: Server rejects both Basic and Digest retry with 401 -> must fail closed after 1 retry.
+    let (acceptor_1, cert_sha_1) = generate_self_signed_acceptor()?;
+    let listener_1 = TcpListener::bind("127.0.0.1:0").await?;
+    let lan_addr_1 =
+        LanGuard::allow_loopback_for_tests().validate_socket_addr(listener_1.local_addr()?)?;
+    let req_count = Arc::new(Mutex::new(0usize));
+    let req_count_task = Arc::clone(&req_count);
+    let server_1 = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener_1.accept().await else {
+            return;
+        };
+        let Ok(tls) = acceptor_1.accept(tcp).await else {
+            return;
+        };
+        let mut reader = BufReader::new(tls);
+        for _ in 0..5 {
+            let Ok((req_line, headers)) = read_rtsp_request(&mut reader).await else {
+                return;
+            };
+            if let Ok(mut g) = req_count_task.lock() {
+                *g += 1;
+            }
+            let cseq = headers
+                .iter()
+                .find_map(|h| h.strip_prefix("CSeq:"))
+                .map_or("1", str::trim)
+                .to_owned();
+            if req_line.starts_with("OPTIONS ") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n").as_bytes())
+                    .await;
+            } else {
+                let _ = reader
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\nWWW-Authenticate: Digest realm=\"LIVE555 Streaming Media\", nonce=\"secret-nonce-val\"\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+            let _ = reader.get_mut().flush().await;
+        }
+    });
+
+    let cfg_1 = BambuCameraConfig::new(
+        lan_addr_1,
+        TEST_SERIAL,
+        PrinterModel::H2C,
+        CameraProtocol::Rtsps322,
+        Some(cert_sha_1),
+    )?;
+    let streamer_1 = BambuCameraStreamer::new(cfg_1, Arc::clone(&creds))?;
+    let err_1 = match streamer_1.start_stream().await {
+        Ok(_) => {
+            return Err(PrintError::ProtocolError(
+                "expected error when Digest retry is rejected".to_owned(),
+            ));
+        }
+        Err(err) => err,
+    };
+    assert!(matches!(err_1, PrintError::ProtocolError(_)));
+    assert!(!format!("{err_1}").contains(TEST_ACCESS_CODE));
+    assert!(!format!("{err_1:?}").contains(TEST_ACCESS_CODE));
+    assert!(!format!("{err_1}").contains("secret-nonce-val"));
+    // OPTIONS + DESCRIBE (Basic) + DESCRIBE (Digest retry) = 3 requests total.
+    let count = *req_count
+        .lock()
+        .map_err(|_| PrintError::ProtocolError("req_count lock poisoned".to_owned()))?;
+    assert_eq!(count, 3, "client must retry Digest at most once");
+    server_1.abort();
+
+    // Case 2: Server sends unsupported algorithm=SHA-512 -> must fail closed without retrying.
+    let (acceptor_2, cert_sha_2) = generate_self_signed_acceptor()?;
+    let listener_2 = TcpListener::bind("127.0.0.1:0").await?;
+    let lan_addr_2 =
+        LanGuard::allow_loopback_for_tests().validate_socket_addr(listener_2.local_addr()?)?;
+    let server_2 = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener_2.accept().await else {
+            return;
+        };
+        let Ok(tls) = acceptor_2.accept(tcp).await else {
+            return;
+        };
+        let mut reader = BufReader::new(tls);
+        let _ = read_rtsp_request(&mut reader).await;
+        let _ = reader
+            .get_mut()
+            .write_all(
+                b"RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Digest realm=\"LIVE555\", nonce=\"abc\", algorithm=SHA-512\r\n\r\n",
+            )
+            .await;
+        let _ = reader.get_mut().flush().await;
+    });
+
+    let cfg_2 = BambuCameraConfig::new(
+        lan_addr_2,
+        TEST_SERIAL,
+        PrinterModel::H2C,
+        CameraProtocol::Rtsps322,
+        Some(cert_sha_2),
+    )?;
+    let streamer_2 = BambuCameraStreamer::new(cfg_2, creds)?;
+    let err_2 = match streamer_2.start_stream().await {
+        Ok(_) => {
+            return Err(PrintError::ProtocolError(
+                "expected error on unsupported Digest algorithm".to_owned(),
+            ));
+        }
+        Err(err) => err,
+    };
+    assert!(matches!(err_2, PrintError::ProtocolError(_)));
+    assert!(!format!("{err_2}").contains(TEST_ACCESS_CODE));
+    server_2.abort();
+
+    Ok(())
+}
