@@ -815,3 +815,191 @@ fn approval_cards_include_ams_mapping_diff_and_ttl_remaining_secs() -> TestResul
     assert_eq!(denied["remaining_secs"], json!(0));
     Ok(())
 }
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
+#[test]
+fn embedded_ui_bundle_exists_and_matches_component_manifest_bundle_dir() -> TestResult {
+    let root = repo_root();
+    let manifest_raw = fs::read_to_string(root.join("share/owo/components/print.json"))?;
+    let manifest: Value = serde_json::from_str(&manifest_raw)?;
+    let bundle_dir = manifest["ui_surface"]["bundle_dir"]
+        .as_str()
+        .ok_or("print.json missing ui_surface.bundle_dir")?;
+    assert_eq!(bundle_dir, "share/owo/ui/print");
+
+    let bundle = root.join(bundle_dir);
+    for required in ["index.html", "print.css", "print.js"] {
+        let path = bundle.join(required);
+        assert!(
+            path.is_file(),
+            "missing required embedded UI bundle file: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn embedded_ui_bundle_defines_four_tabs_bottom_bar_and_plate_cleared_gate() -> TestResult {
+    let root = repo_root();
+    let html = fs::read_to_string(root.join("share/owo/ui/print/index.html"))?;
+    let css = fs::read_to_string(root.join("share/owo/ui/print/print.css"))?;
+    let js = fs::read_to_string(root.join("share/owo/ui/print/print.js"))?;
+
+    // Canonical shared stylesheets & runtime helper from .owo-spec.
+    assert!(html.contains("/tokens/tokens.css"));
+    assert!(html.contains("/themes/themes.css"));
+    assert!(html.contains("/ui-kit/owo-ui.css"));
+    assert!(html.contains("/ui-kit/owo-ui.js"));
+
+    // All 4 Figma Page 06 tabs + panels.
+    for tab in [
+        ("data-tab=\"live\"", "Live Printer", "id=\"panel-live\""),
+        ("data-tab=\"plate\"", "3D Plate", "id=\"panel-plate\""),
+        ("data-tab=\"queue\"", "Queue", "id=\"panel-queue\""),
+        ("data-tab=\"ams\"", "AMS / Vortek", "id=\"panel-ams\""),
+    ] {
+        assert!(html.contains(tab.0), "index.html missing {}", tab.0);
+        assert!(html.contains(tab.1), "index.html missing label {}", tab.1);
+        assert!(html.contains(tab.2), "index.html missing {}", tab.2);
+    }
+
+    // Persistent bottom action bar controls + telemetry + OwO Monitor trigger.
+    for needle in [
+        "owo-print-bottombar",
+        "Pause",
+        "Resume",
+        "Stop",
+        "Chamber Light",
+        "Last updated",
+        "OwO Monitor",
+        "btn-confirm-plate-cleared",
+        "btn-queue-start-next",
+    ] {
+        assert!(
+            html.contains(needle),
+            "index.html missing bottom bar or plate gate element: {needle}"
+        );
+    }
+
+    // Embedded chrome contract in print.css.
+    assert!(
+        css.contains("html[data-owo-embedded=\"true\"] .owo-topbar"),
+        "print.css must explicitly suppress .owo-topbar in embedded mode"
+    );
+    assert!(
+        css.contains("html[data-owo-embedded=\"true\"] .owo-sidebar"),
+        "print.css must explicitly collapse .owo-sidebar into 32px inline sub-nav in embedded mode"
+    );
+    assert!(
+        css.contains("32px") && css.contains("padding: 0 12px"),
+        "print.css must lock embedded sub-nav to 32px with padding: 0 12px"
+    );
+
+    // RPC wiring in print.js for all 4 tabs, bottom bar, and Plate-Cleared safety gate.
+    for endpoint in [
+        "/api/svc/print/",
+        "list_printers",
+        "get_status",
+        "get_camera_frame",
+        "list_slices",
+        "get_plate_preview",
+        "get_ams_vortek",
+        "queue_list",
+        "queue_reorder",
+        "queue_remove",
+        "queue_start_next",
+        "queue_confirm_plate_cleared",
+        "pause_print",
+        "resume_print",
+        "stop_print",
+        "set_speed_profile",
+        "set_chamber_light",
+        "syncEmbeddedMode",
+    ] {
+        assert!(
+            js.contains(endpoint),
+            "print.js missing expected RPC/runtime wiring: {endpoint}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn embedded_ui_bundle_enforces_strict_csp_zero_network_and_zero_hardcoded_hexes() -> TestResult {
+    let root = repo_root();
+    let html = fs::read_to_string(root.join("share/owo/ui/print/index.html"))?;
+    let css = fs::read_to_string(root.join("share/owo/ui/print/print.css"))?;
+    let js = fs::read_to_string(root.join("share/owo/ui/print/print.js"))?;
+
+    // Zero external network fetches or CDN links across all bundle files.
+    for (name, content) in [
+        ("index.html", &html),
+        ("print.css", &css),
+        ("print.js", &js),
+    ] {
+        assert!(
+            !content.contains("http://") && !content.contains("https://"),
+            "{name} must not contain external http(s) URLs"
+        );
+    }
+
+    // Strict CSP: zero inline scripts, zero inline styles, zero inline event handlers, zero theme switcher.
+    assert!(
+        !html.contains("<style"),
+        "index.html must not contain inline <style> blocks"
+    );
+    for forbidden_attr in ["onclick=", "onchange=", "oninput=", "onload=", "style="] {
+        assert!(
+            !html.contains(forbidden_attr),
+            "index.html must not contain inline attribute {forbidden_attr}"
+        );
+    }
+    assert!(
+        !html.contains("theme-select") && !html.contains("applyTheme("),
+        "embedded print UI must not render a redundant theme switcher"
+    );
+
+    // Every <script> tag in index.html must load an external local file via src="...".
+    for chunk in html.split("<script").skip(1) {
+        let tag_end = chunk.find('>').unwrap_or(chunk.len());
+        let tag_head = &chunk[..tag_end];
+        assert!(
+            tag_head.contains("src=\""),
+            "inline <script> forbidden in index.html: <script{tag_head}>"
+        );
+    }
+
+    // Strict CSP in print.js: zero innerHTML, eval, or new Function.
+    for forbidden_js in ["innerHTML", "outerHTML", "eval(", "new Function"] {
+        assert!(
+            !js.contains(forbidden_js),
+            "print.js must not use forbidden CSP sink {forbidden_js}"
+        );
+    }
+
+    // Zero hardcoded hex color literals in print.css (must inherit host CSS tokens).
+    for (line_no, line) in css.lines().enumerate() {
+        let bytes = line.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes[i] == b'#' {
+                let hex_run = bytes[i + 1..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_hexdigit())
+                    .count();
+                assert!(
+                    !(hex_run == 3 || hex_run == 4 || hex_run == 6 || hex_run == 8),
+                    "print.css line {} contains hardcoded hex color: {line}",
+                    line_no + 1
+                );
+            }
+        }
+    }
+    Ok(())
+}

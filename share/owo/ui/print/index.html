@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en" data-owo-theme="owo_brass">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>OwO Print</title>
+  <link rel="stylesheet" href="/tokens/tokens.css">
+  <link rel="stylesheet" href="/themes/themes.css">
+  <link rel="stylesheet" href="/ui-kit/owo-ui.css">
+  <link rel="stylesheet" href="./print.css">
+  <script src="/ui-kit/owo-ui.js" defer></script>
+  <script src="./print.js" defer></script>
+</head>
+<body>
+  <div class="owo-shell owo-shell--app owo-print-shell">
+    <header class="owo-topbar" role="banner">
+      <div class="owo-topbar-title">
+        <span class="owo-display">OwO Print</span>
+        <span id="print-topbar-pill" class="owo-pill owo-pill--idle">idle</span>
+      </div>
+      <div class="owo-topbar-actions">
+        <button id="btn-refresh-top" type="button" class="owo-btn owo-btn-sm">Refresh</button>
+      </div>
+    </header>
+
+    <nav class="owo-sidebar owo-print-subnav" role="tablist" aria-label="OwO Print views">
+      <div class="owo-print-tabs">
+        <button
+          id="tab-live"
+          type="button"
+          class="owo-nav-item owo-print-tab is-active"
+          role="tab"
+          data-tab="live"
+          aria-selected="true"
+          aria-controls="panel-live"
+        >Live Printer</button>
+        <button
+          id="tab-plate"
+          type="button"
+          class="owo-nav-item owo-print-tab"
+          role="tab"
+          data-tab="plate"
+          aria-selected="false"
+          aria-controls="panel-plate"
+        >3D Plate</button>
+        <button
+          id="tab-queue"
+          type="button"
+          class="owo-nav-item owo-print-tab"
+          role="tab"
+          data-tab="queue"
+          aria-selected="false"
+          aria-controls="panel-queue"
+        >Queue</button>
+        <button
+          id="tab-ams"
+          type="button"
+          class="owo-nav-item owo-print-tab"
+          role="tab"
+          data-tab="ams"
+          aria-selected="false"
+          aria-controls="panel-ams"
+        >AMS / Vortek</button>
+      </div>
+      <div class="owo-print-subnav-meta">
+        <select
+          id="print-printer-select"
+          class="owo-select owo-print-printer-select"
+          aria-label="Select printer"
+        ></select>
+        <span id="print-status-pill" class="owo-pill owo-pill--idle">idle</span>
+      </div>
+    </nav>
+
+    <main class="owo-main owo-main--fluid owo-print-main" role="main">
+      <div id="print-alerts" class="owo-print-alerts" aria-live="polite" hidden></div>
+
+      <!-- Tab 1: Live Printer -->
+      <section
+        id="panel-live"
+        class="owo-print-panel"
+        role="tabpanel"
+        aria-labelledby="tab-live"
+      >
+        <div class="owo-print-live-grid">
+          <article class="owo-card owo-print-camera-card">
+            <div class="owo-card-header">
+              <div class="owo-row">
+                <h2>Live Bed Camera</h2>
+                <span id="camera-meta" class="owo-mono owo-muted">LAN feed</span>
+              </div>
+              <button id="btn-refresh-camera" type="button" class="owo-btn owo-btn-sm">Refresh Frame</button>
+            </div>
+            <div class="owo-card-body owo-print-camera-body">
+              <div class="owo-print-camera-stage">
+                <img
+                  id="print-camera-img"
+                  class="owo-print-camera-img"
+                  alt="Live printer bed camera frame"
+                  hidden
+                >
+                <div id="print-camera-empty" class="owo-empty owo-print-camera-empty">
+                  <div class="owo-empty-title">No live bed frame</div>
+                  <p class="owo-empty-desc">Connect a LAN printer or click Refresh Frame to capture the bed view.</p>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <div class="owo-stack owo-print-live-rail">
+            <article class="owo-card">
+              <div class="owo-card-header">
+                <h2>Active Job</h2>
+                <span id="live-job-state" class="owo-pill owo-pill--idle">idle</span>
+              </div>
+              <div class="owo-card-body">
+                <div class="owo-print-job-title-row">
+                  <span id="live-job-name" class="owo-print-job-name">No active print</span>
+                  <span id="live-job-percent" class="owo-mono">0%</span>
+                </div>
+                <div class="owo-print-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="live-progress-bar">
+                  <div id="live-progress-fill" class="owo-print-progress-fill"></div>
+                </div>
+                <dl class="owo-kv-list">
+                  <div class="owo-kv-row">
+                    <dt class="owo-kv-key">Layer</dt>
+                    <dd id="live-job-layer" class="owo-kv-val">—</dd>
+                  </div>
+                  <div class="owo-kv-row">
+                    <dt class="owo-kv-key">Remaining</dt>
+                    <dd id="live-job-eta" class="owo-kv-val">—</dd>
+                  </div>
+                  <div class="owo-kv-row">
+                    <dt class="owo-kv-key">Speed Profile</dt>
+                    <dd id="live-job-speed" class="owo-kv-val">—</dd>
+                  </div>
+                </dl>
+              </div>
+            </article>
+
+            <article class="owo-card">
+              <div class="owo-card-header">
+                <h2>Thermal Telemetry</h2>
+                <span class="owo-mono owo-muted">°C actual / target</span>
+              </div>
+              <div class="owo-card-body">
+                <div class="owo-print-thermal-grid">
+                  <div class="owo-print-thermal-cell">
+                    <span class="owo-kv-key">Nozzle</span>
+                    <span id="thermal-nozzle" class="owo-print-thermal-val owo-mono">— / —</span>
+                    <span id="thermal-nozzle-spark" class="owo-print-spark owo-mono" aria-hidden="true">—</span>
+                  </div>
+                  <div class="owo-print-thermal-cell">
+                    <span class="owo-kv-key">Bed</span>
+                    <span id="thermal-bed" class="owo-print-thermal-val owo-mono">— / —</span>
+                    <span id="thermal-bed-spark" class="owo-print-spark owo-mono" aria-hidden="true">—</span>
+                  </div>
+                  <div class="owo-print-thermal-cell">
+                    <span class="owo-kv-key">Chamber</span>
+                    <span id="thermal-chamber" class="owo-print-thermal-val owo-mono">— / —</span>
+                    <span id="thermal-chamber-spark" class="owo-print-spark owo-mono" aria-hidden="true">—</span>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: 3D Plate -->
+      <section
+        id="panel-plate"
+        class="owo-print-panel"
+        role="tabpanel"
+        aria-labelledby="tab-plate"
+        hidden
+      >
+        <div class="owo-print-plate-grid">
+          <article class="owo-card">
+            <div class="owo-card-header">
+              <div class="owo-row">
+                <h2>3D Plate Preview</h2>
+                <span id="plate-bed-type" class="owo-mono owo-muted">—</span>
+              </div>
+              <span id="plate-index-badge" class="owo-pill owo-pill--idle">Plate —</span>
+            </div>
+            <div class="owo-card-body">
+              <div class="owo-print-plate-stage">
+                <img
+                  id="plate-preview-img"
+                  class="owo-print-plate-img"
+                  alt="Sliced 3D build plate preview"
+                  hidden
+                >
+                <div id="plate-preview-empty" class="owo-empty">
+                  <div class="owo-empty-title">Select a sliced plate</div>
+                  <p class="owo-empty-desc">Choose a `.gcode.3mf` or `.3mf` file from Local Slices to inspect plate orientation, scale, and slicer telemetry.</p>
+                </div>
+              </div>
+              <div id="plate-warnings" class="owo-stack" hidden></div>
+            </div>
+          </article>
+
+          <div class="owo-stack">
+            <article class="owo-card">
+              <div class="owo-card-header">
+                <h2>Slicer Summary</h2>
+                <span id="plate-sha-prefix" class="owo-mono owo-muted">—</span>
+              </div>
+              <div class="owo-card-body">
+                <dl class="owo-kv-list">
+                  <div class="owo-kv-row">
+                    <dt class="owo-kv-key">Archive</dt>
+                    <dd id="plate-file-name" class="owo-kv-val">—</dd>
+                  </div>
+                  <div class="owo-kv-row">
+                    <dt class="owo-kv-key">Objects / Orientation</dt>
+                    <dd id="plate-objects" class="owo-kv-val">—</dd>
+                  </div>
+                  <div class="owo-kv-row">
+                    <dt class="owo-kv-key">Layers</dt>
+                    <dd id="plate-layers" class="owo-kv-val">—</dd>
+                  </div>
+                  <div class="owo-kv-row">
+                    <dt class="owo-kv-key">Estimated Time</dt>
+                    <dd id="plate-eta" class="owo-kv-val">—</dd>
+                  </div>
+                  <div class="owo-kv-row">
+                    <dt class="owo-kv-key">Filament Weight</dt>
+                    <dd id="plate-weight" class="owo-kv-val">—</dd>
+                  </div>
+                  <div class="owo-kv-row">
+                    <dt class="owo-kv-key">Nozzle / Bed Temp</dt>
+                    <dd id="plate-temps" class="owo-kv-val">—</dd>
+                  </div>
+                </dl>
+                <div id="plate-filaments" class="owo-print-filament-chips"></div>
+              </div>
+            </article>
+
+            <article class="owo-card">
+              <div class="owo-card-header">
+                <h2>Local Slices</h2>
+                <span id="slices-count" class="owo-mono owo-muted">0 files</span>
+              </div>
+              <div class="owo-card-body">
+                <div id="slices-list" class="owo-print-slices-list"></div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Queue & Plate-Cleared Gate -->
+      <section
+        id="panel-queue"
+        class="owo-print-panel"
+        role="tabpanel"
+        aria-labelledby="tab-queue"
+        hidden
+      >
+        <div class="owo-stack">
+          <article id="plate-gate-card" class="owo-card owo-plate-gate-card">
+            <div class="owo-card-header">
+              <div class="owo-row">
+                <h2>Build Plate Safety Gate</h2>
+                <span id="plate-readiness-pill" class="owo-pill owo-pill--idle">ready</span>
+              </div>
+              <span class="owo-mono owo-muted">Pillar 5 · Collision Guard</span>
+            </div>
+            <div class="owo-card-body owo-plate-gate-body">
+              <p id="plate-gate-message">
+                Verify the build plate is physically clear before unlocking the next queued job.
+              </p>
+              <div class="owo-row owo-plate-gate-actions">
+                <button
+                  id="btn-confirm-plate-cleared"
+                  type="button"
+                  class="owo-btn owo-btn-primary"
+                >Confirm Plate Cleared</button>
+                <button
+                  id="btn-queue-start-next"
+                  type="button"
+                  class="owo-btn"
+                >Start Next Job</button>
+              </div>
+            </div>
+          </article>
+
+          <article class="owo-card">
+            <div class="owo-card-header">
+              <h2>Ordered Print Queue</h2>
+              <span id="queue-count" class="owo-mono owo-muted">0 jobs</span>
+            </div>
+            <div class="owo-card-body">
+              <div id="queue-list-body" class="owo-stack"></div>
+            </div>
+          </article>
+
+          <article id="queue-approvals-card" class="owo-card" hidden>
+            <div class="owo-card-header">
+              <h2>Staged Micro-Approvals</h2>
+              <span class="owo-mono owo-muted">OwO Control → Approvals</span>
+            </div>
+            <div class="owo-card-body">
+              <div id="queue-approvals-body" class="owo-stack"></div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Tab 4: AMS / Vortek -->
+      <section
+        id="panel-ams"
+        class="owo-print-panel"
+        role="tabpanel"
+        aria-labelledby="tab-ams"
+        hidden
+      >
+        <div class="owo-stack">
+          <div id="ams-units-grid" class="owo-print-ams-grid"></div>
+
+          <div class="owo-split owo-split--equal">
+            <article class="owo-card">
+              <div class="owo-card-header">
+                <h2>External Spool</h2>
+                <span class="owo-mono owo-muted">vt_tray</span>
+              </div>
+              <div class="owo-card-body" id="external-spool-body"></div>
+            </article>
+
+            <article class="owo-card">
+              <div class="owo-card-header">
+                <h2>Vortek Nozzle Rack</h2>
+                <span id="vortek-extruder-badge" class="owo-mono owo-muted">—</span>
+              </div>
+              <div class="owo-card-body" id="vortek-rack-body"></div>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="owo-print-bottombar" role="contentinfo">
+      <div class="owo-print-bottombar-controls" role="toolbar" aria-label="Printer controls">
+        <button id="btn-pause" type="button" class="owo-btn owo-btn-sm">Pause</button>
+        <button id="btn-resume" type="button" class="owo-btn owo-btn-sm">Resume</button>
+        <button id="btn-stop" type="button" class="owo-btn owo-btn-sm owo-btn-danger">Stop</button>
+        <label class="owo-print-inline-control" for="select-speed-profile">
+          <span class="owo-mono owo-muted">Speed</span>
+          <select id="select-speed-profile" class="owo-select owo-print-compact-select" aria-label="Speed profile">
+            <option value="silent">Silent</option>
+            <option value="standard" selected>Standard</option>
+            <option value="sport">Sport</option>
+            <option value="ludicrous">Ludicrous</option>
+          </select>
+        </label>
+        <button id="btn-chamber-light" type="button" class="owo-btn owo-btn-sm" aria-pressed="false">
+          Chamber Light: Off
+        </button>
+      </div>
+      <div class="owo-print-bottombar-meta">
+        <span id="print-last-updated" class="owo-mono owo-muted">Last updated —</span>
+        <button id="btn-open-monitor" type="button" class="owo-btn owo-btn-sm owo-btn-ghost owo-print-monitor-btn">
+          OwO Monitor ↗
+        </button>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>
